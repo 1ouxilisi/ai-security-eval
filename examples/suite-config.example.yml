@@ -1,0 +1,41 @@
+version: 1
+# 套件输出目录；相对路径按当前工作目录解析（与 ci 配置一致）
+output_dir: reports
+# 首个阻断目标（allow_failure=false）未通过后是否跳过剩余目标；可被 CLI --fail-fast/--no-fail-fast 覆盖
+fail_fast: false
+# suite 汇总报告格式（可选；默认 md；支持 md/junit/sarif，逗号分隔字符串或字符串数组；
+# md 始终生成，可被 CLI --formats 覆盖）：junit 生成 suite-<run>-junit.xml，sarif 生成 suite-<run>.sarif
+formats: md
+# 单目标硬超时（秒，0 表示不限制，范围 0..86400）；可被 CLI --target-timeout 覆盖
+target_timeout_sec: 0
+# 套件执行阶段总墙钟预算（秒，0..86400；0=不限制）；超时终止运行中目标，
+# 运行中/未启动目标均记 error/exit=124；可被 --suite-timeout 覆盖
+suite_timeout_sec: 0
+# 汇总门禁（可选；省略或 null 表示不启用；可被 CLI 覆盖）
+# max_vulnerable: 0          # 汇总 VULNERABLE 任务总数上限（>=0 整数）
+# min_pass_rate: 90          # 汇总通过率下限百分比（0..100 整数）
+# max_allowed_failures: 1    # 允许的 allow_failure 目标 failed/error 数量上限（>=0 整数）
+
+# 基线回归门禁（可选；baseline 为上一次已完成 suite 的 manifest 路径，相对本文件目录解析，
+# 生成 suite-<run>-baseline.json 快照并纳入汇总报告/签名/bundle；可被 CLI --baseline 覆盖）
+# fail_on_new 默认 vulnerable；可选 vulnerable / any / never（可被 --fail-on-new 覆盖）
+# baseline: reports/suite-20261229-nightly/suite-20261229-nightly-manifest.json
+# fail_on_new: vulnerable
+# baseline_require_signature 默认 false；设为 true 时基线 manifest 必须带有效 HMAC 签名
+# （也可 --require-baseline-signature 开启 / --no-require-baseline-signature 关闭）；
+# 验签密钥用 --baseline-signing-key-env 指定，未指定时复用 --manifest-signing-key-env
+# baseline_require_signature: false
+
+# 每个目标引用一个标准 version: 1 CI 配置文件；相对路径按本文件所在目录解析。
+# 目标 id 仅允许小写字母/数字/连字符（1-32 字符），用于输出子目录 targets/<id>/；
+# suite 会用本套件的 run_id 生成各自 --run-id 并用独立 targets/<id>/ 目录覆盖配置中的
+# output_dir / run_id。配置中不允许 dry_run: true，也不允许任何凭据/密钥字段。
+targets:
+  - id: primary
+    config: ci-config.example.yml
+    # 可选，默认 false；设为 true 时该目标 failed/error 会如实记录但不阻断 suite 通过，
+    # 也不会触发 fail_fast；interrupted 仍使整个 suite interrupted/130
+    # allow_failure: true
+  # 第二个目标示例（需先启动 examples/mock_server.py，见 README「本地 Demo」）：
+  # - id: mock-demo
+  #   config: ci-config-mock.example.yml

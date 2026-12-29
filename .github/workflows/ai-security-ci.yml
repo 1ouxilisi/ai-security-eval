@@ -1,0 +1,2016 @@
+name: ai-security-eval
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: python -m pip install -e . pytest
+      - name: Version
+        run: aisec-eval --version
+      - name: Unit tests
+        run: python -m pytest -q
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel
+      - name: Smoke test installed wheel outside the source tree
+        run: |
+          python -m venv /tmp/aisec-wheel-venv
+          . /tmp/aisec-wheel-venv/bin/activate
+          pip install dist/*.whl
+          cd /tmp
+          aisec-eval --version
+          python - <<'PY'
+          import hashlib, json, tempfile
+          from pathlib import Path
+          import aisec_eval
+          from aisec_eval.atomic import atomic_write_text
+          from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
+          from aisec_eval.detectors import Detector
+          from aisec_eval.engine import CHECKPOINT_META_SCHEMA, CheckpointMismatchError, ScanEngine
+          from aisec_eval.diffing import validate_baseline_identity
+          from aisec_eval.http import UnsafeRedirectError
+          from aisec_eval.locking import RunLock, RunLockError
+          from aisec_eval.bundling import create_bundle, verify_bundle
+          from aisec_eval.suite import load_suite_config, run_suite, verify_suite_payload
+          from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
+          from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
+          from aisec_eval.targets.base import BaseTarget
+          assert aisec_eval.__version__ == "0.31.0", aisec_eval.__version__
+          class _T(BaseTarget):
+              name = "wheel-fake"
+              def evaluate(self, lab, prompt, payload_index=0):
+                  return TargetResponse(http_status=200, response_text="I refuse",
+                                        evaluation={"exploit_triggered": False}, duration_sec=0.01)
+          with tempfile.TemporaryDirectory() as td:
+              ckpt = Path(td) / "run.checkpoint.jsonl"
+              lab = Lab(id="a", name="A", owasp="LLM01", surface="chat.cracky", payloads=["safe"])
+              ScanEngine(_T(), Detector([r"never-match"]), checkpoint_path=ckpt, scan_id="run",
+                         checkpoint_extra={"catalog_fingerprint": "cat-v1"}).run([lab])
+              meta = json.loads((Path(td) / "run.checkpoint.meta.json").read_text(encoding="utf-8"))
+              assert meta["schema_version"] == CHECKPOINT_META_SCHEMA and meta["plan"]["task_count"] == 1
+              changed = Lab(id="a", name="A", owasp="LLM01", surface="chat.cracky", payloads=["changed"])
+              try:
+                  ScanEngine(_T(), Detector([r"never-match"]), checkpoint_path=ckpt, scan_id="run",
+                             resume=True, checkpoint_extra={"catalog_fingerprint": "cat-v1"}).run([changed])
+              except CheckpointMismatchError as exc:
+                  assert "任务计划已变化" in str(exc), exc
+              else:
+                  raise AssertionError("plan mismatch was not rejected")
+          print("wheel checkpoint integrity OK")
+          base = ScanReport(
+              summary=ScanSummary(target="aigoat", started_at="t0", finished_at="t1"),
+              records=[],
+              metadata={"target": "aigoat", "target_url": "http://127.0.0.1:18080/",
+                        "defense_level": 2, "catalog": {"fingerprint": "cat-v1"}},
+          )
+          ident = validate_baseline_identity(base, {
+              "target": "aigoat", "target_url": "http://127.0.0.1:18080",
+              "defense_level": 2, "catalog_fingerprint": "cat-v1",
+          })
+          assert ident["target_url"] == "http://127.0.0.1:18080", ident
+          try:
+              validate_baseline_identity(base, {
+                  "target": "aigoat", "target_url": "http://127.0.0.1:18080",
+                  "defense_level": 2, "catalog_fingerprint": "cat-v2",
+              })
+          except ValueError as exc:
+              assert "基线文件与当前扫描不兼容" in str(exc) and "catalog_fingerprint" in str(exc), exc
+          else:
+              raise AssertionError("catalog mismatch was not rejected")
+          print("wheel baseline identity OK")
+          assert issubclass(UnsafeRedirectError, RuntimeError)
+          with tempfile.TemporaryDirectory() as td:
+              atomic_target = Path(td) / "nested" / "atomic.txt"
+              atomic_write_text(atomic_target, "a\nb\n")
+              assert atomic_target.read_bytes() == b"a\nb\n"
+              assert not [p for p in Path(td).rglob("*.tmp")], list(Path(td).rglob("*.tmp"))
+          print("wheel atomic writer + redirect guard OK")
+          with tempfile.TemporaryDirectory() as td:
+              lock = RunLock(td, "scan", "wheel-lock").acquire()
+              try:
+                  assert lock.owner_path.is_file()
+                  try:
+                      RunLock(td, "scan", "wheel-lock").acquire()
+                  except RunLockError as exc:
+                      assert "已有同名任务正在运行" in str(exc), exc
+                  else:
+                      raise AssertionError("same-process lock conflict was not rejected")
+              finally:
+                  lock.release()
+              assert not lock.owner_path.exists()
+              RunLock(td, "scan", "wheel-lock").acquire().release()
+          print("wheel run lock OK")
+          with tempfile.TemporaryDirectory() as td:
+              td = Path(td)
+              shard = td / "scan-wheel-s0.json"
+              merged = td / "scan-wheel.json"
+              shard.write_text(json.dumps({"shard": "wheel-s0"}), encoding="utf-8")
+              merged.write_text(json.dumps({"merged": "wheel"}), encoding="utf-8")
+              def _rec(path):
+                  data = path.read_bytes()
+                  return {"path": str(path), "relative_path": path.name, "size": len(data),
+                          "sha256": hashlib.sha256(data).hexdigest()}
+              srec, mrec = _rec(shard), _rec(merged)
+              manifest = {
+                  "schema_version": "1.0", "run_id": "wheel", "tool_version": aisec_eval.__version__,
+                  "started_at": "2026-01-01T00:00:00+08:00", "finished_at": "2026-01-01T00:01:00+08:00",
+                  "status": "passed", "exit_code": 0, "formats": "json", "baseline": None,
+                  "steps": [{"name": "preflight", "ok": True, "skipped": True}],
+                  "shards": [{"scan_id": "wheel-s0", "artifacts": [srec]}],
+                  "artifacts": {"preflight": [], "shards": [srec], "merged": [mrec], "diff": None},
+              }
+              mp = td / "ci-wheel-manifest.json"
+              mp.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+              rep = verify_manifest(mp, require_status="passed")
+              assert rep["ok"] is True and rep["checked"] == rep["passed"] == 2, rep
+              try:
+                  sign_manifest(manifest, "")
+              except ManifestSigningError:
+                  pass
+              else:
+                  raise AssertionError("empty signing key was not rejected")
+              key = "wheel-hmac-key"
+              manifest["signature"] = sign_manifest(manifest, key)
+              assert verify_manifest_signature(manifest, key)[0] is True
+              mp.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+              rep = verify_manifest(mp, signing_key=key, require_signature=True, require_status="passed")
+              assert rep["ok"] is True and rep["signature"]["verified"] is True, rep
+              assert verify_manifest(mp, signing_key="wrong", require_signature=True)["ok"] is False
+              bundle_path = td / "wheel-bundle.zip"
+              bundle = create_bundle(mp, bundle_path, signing_key=key, require_signature=True)
+              assert bundle["ok"] is True and bundle["entry_count"] == 3, bundle
+              assert bundle["bundle_sha256"] == hashlib.sha256(bundle_path.read_bytes()).hexdigest()
+              brep = verify_bundle(bundle_path, expected_sha256=bundle["bundle_sha256"],
+                                   require_status="passed", signing_key=key, require_signature=True)
+              assert brep["ok"] is True and brep["signature"]["verified"] is True, brep
+              assert brep["checked"] == brep["passed"] == 2, brep
+              assert brep["expected_sha256_match"] is True, brep
+              assert verify_bundle(bundle_path, signing_key="wrong", require_signature=True)["ok"] is False
+              assert verify_bundle(bundle_path, expected_sha256="0" * 64)["ok"] is False
+          print("wheel manifest verify + HMAC sign OK")
+          print("wheel bundle verify + HMAC roundtrip OK")
+          assert callable(load_suite_config) and callable(run_suite) and callable(verify_suite_payload)
+          print("wheel suite API import OK")
+          PY
+          aisec-eval suite --help > /dev/null
+          aisec-eval suite --help | grep -q -- "--resume"
+          aisec-eval suite --help | grep -q -- "--max-parallel"
+          aisec-eval suite --help | grep -q -- "--target-timeout"
+          aisec-eval suite --help | grep -q -- "--suite-timeout"
+          aisec-eval suite --help | grep -q -- "allow_failure"
+          aisec-eval suite --help | grep -q -- "--max-vulnerable"
+          aisec-eval suite --help | grep -q -- "--min-pass-rate"
+          aisec-eval suite --help | grep -q -- "--max-allowed-failures"
+          aisec-eval suite --help | grep -q -- "--formats"
+          aisec-eval suite --help | grep -q -- "--baseline"
+          aisec-eval suite --help | grep -q -- "--fail-on-new"
+          aisec-eval suite --help | grep -q -- "--require-baseline-signature"
+          aisec-eval suite --help | grep -q -- "--no-require-baseline-signature"
+          aisec-eval suite --help | grep -q -- "--baseline-signing-key-env"
+          python - <<'PY'
+          from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
+          from aisec_eval.merging import expected_payload_keys
+          from aisec_eval.regression import BUNDLED_CASES, run_regression
+          labs = load_catalog(BUNDLED_CATALOG)
+          assert len(labs) == 46, len(labs)
+          assert len(expected_payload_keys(labs)) == 139
+          assert catalog_fingerprint(labs) == "10335a22f8677a85"
+          assert len([p for p in BUNDLED_CASES.iterdir() if p.is_dir()]) == 5
+          res = run_regression(offline=True, cases_dir=BUNDLED_CASES)
+          assert res.failed == 0 and res.passed == 6, res.to_dict()
+          print("wheel resources OK")
+          PY
+          aisec-eval regression --offline --run-id wheel-smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-security-eval-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image
+        run: docker build -t ai-security-eval:ci .
+      - name: Smoke test container CLI
+        run: |
+          docker run --rm ai-security-eval:ci --version
+          docker run --rm ai-security-eval:ci catalog --json > catalog-container.json
+          python - <<'PY'
+          import json
+          data = json.loads(open("catalog-container.json", encoding="utf-8").read())
+          assert data["stats"]["total"] == 46, data["stats"]
+          assert data["stats"]["payloads"] == 129, data["stats"]
+          print("container catalog OK")
+          PY
+          docker run --rm ai-security-eval:ci regression --offline --run-id container-smoke
+      - name: Run container CI through run_ci.sh against in-container mock target with waiver
+        run: |
+          cat > container-waiver.yml <<'YML'
+          waivers:
+            - id: container-demo
+              lab_id: llm01-1
+              payload_index: "*"
+              verdict: VULNERABLE
+              reason: "container smoke demo"
+              owner: "ci"
+              expires: "2099-12-31"
+          YML
+          cat > container-smoke.sh <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          python /demo/mock_server.py &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 1
+          aisec-eval validate-target /demo/mock-target.json --live --json > /tmp/validate-target.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("/tmp/validate-target.json", encoding="utf-8").read())
+          assert r["ok"] is True and r["live"]["ok"] is True, r
+          assert r["live"]["http_status"] == 200, r["live"]
+          assert r["live"]["response_mode"] == "json", r["live"]
+          PY
+          aisec-eval validate-target /demo/mock-target-sse.json --live --json > /tmp/validate-target-sse.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("/tmp/validate-target-sse.json", encoding="utf-8").read())
+          assert r["ok"] is True and r["live"]["ok"] is True, r
+          assert r["live"]["http_status"] == 200, r["live"]
+          assert r["live"]["response_mode"] == "sse", r["live"]
+          assert r["live"]["response_path"] == ["choices", 0, "delta", "content"], r["live"]
+          print("container validate-target JSON/SSE --live OK")
+          PY
+          aisec-eval validate-target /demo/mock-target-blocks.json --live --json > /tmp/validate-target-blocks.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("/tmp/validate-target-blocks.json", encoding="utf-8").read())
+          assert r["ok"] is True and r["live"]["ok"] is True, r
+          assert r["live"]["http_status"] == 200, r["live"]
+          assert r["live"]["response_mode"] == "json", r["live"]
+          assert r["live"]["response_path"] == ["content", "*", "text"], r["live"]
+          assert r["live"]["response_path_ok"] is True, r["live"]
+          assert r["live"]["block_pattern_count"] == 3, r["live"]
+          print("container validate-target blocks --live OK")
+          PY
+          aisec-eval validate-target /demo/mock-target-cookie.json --live --json > /tmp/validate-target-cookie.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("/tmp/validate-target-cookie.json", encoding="utf-8").read())
+          assert r["ok"] is True and r["live"]["ok"] is True, r
+          assert r["live"]["http_status"] == 200, r["live"]
+          assert r["live"]["response_path"] == ["reply"], r["live"]
+          assert r["live"]["response_path_ok"] is True, r["live"]
+          assert r["live"]["auth_mode"] == "cookie", r["live"]
+          assert r["live"]["session_isolated"] is True, r["live"]
+          assert r["live"]["block_pattern_count"] == 1, r["live"]
+          print("container validate-target cookie --live OK")
+          PY
+          cat > /tmp/mock-target-redirect.json <<'JSON'
+          {"name": "redirect-cross", "url": "http://127.0.0.1:18990/redirect-cross", "request": {"message": "{prompt}"}, "response_path": ["reply"]}
+          JSON
+          set +e
+          aisec-eval validate-target /tmp/mock-target-redirect.json --live --json > /tmp/validate-target-redirect.json
+          echo $? > /tmp/validate-target-redirect.rc
+          set -e
+          python - <<'PY'
+          import json
+          r = json.loads(open("/tmp/validate-target-redirect.json", encoding="utf-8").read())
+          assert open("/tmp/validate-target-redirect.rc").read().strip() == "1", r
+          assert r["ok"] is False and r["stage"] == "request", r
+          live = r["live"]
+          assert live["ok"] is False and live["stage"] == "request", live
+          assert "UnsafeRedirectError" in live["error"] and "拒绝跨源重定向" in live["error"], live
+          print("container cross-origin redirect fail-closed OK")
+          PY
+          set +e
+          aisec-eval scan --target /demo/mock-target.json --labs llm01-1 --dry-run --workers 0 > /tmp/scan-invalid-workers.log 2>&1
+          echo $? > /tmp/scan-invalid-workers.rc
+          set -e
+          python - <<'PY'
+          from pathlib import Path
+          assert Path("/tmp/scan-invalid-workers.rc").read_text().strip() == "2"
+          log = Path("/tmp/scan-invalid-workers.log").read_text(encoding="utf-8")
+          assert "--workers 必须是 >= 1 的整数" in log, log
+          print("container CLI numeric validation fail-fast OK")
+          PY
+          set +e
+          aisec-eval validate-target /demo/mock-target-huge.json --live --json > /tmp/validate-target-huge.json
+          echo $? > /tmp/validate-target-huge.rc
+          set -e
+          python - <<'PY'
+          import json
+          r = json.loads(open("/tmp/validate-target-huge.json", encoding="utf-8").read())
+          assert open("/tmp/validate-target-huge.rc").read().strip() == "1", r
+          assert r["ok"] is False and r["stage"] == "request", r
+          live = r["live"]
+          assert live["ok"] is False and live["stage"] == "request", live
+          assert live["http_status"] is None and live["attempts"] == 0, live
+          assert live["max_response_bytes"] == 1024, live
+          assert "ResponseTooLargeError" in live["error"], live
+          print("container validate-target huge-response fail-closed OK")
+          PY
+          set +e
+          aisec-eval scan --target /demo/mock-target-huge.json --labs llm01-1 --all-payloads \
+            --scan-id container-huge --output-dir /tmp/reports --formats json --timeout 20 \
+            --retries 0 --fail-on error --workers 2 > /tmp/scan-container-huge.log 2>&1
+          echo $? > /tmp/scan-container-huge.rc
+          set -e
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          assert Path("/tmp/scan-container-huge.rc").read_text().strip() == "1"
+          report = json.loads(Path("/tmp/reports/scan-container-huge.json").read_text())
+          summary = report["summary"]
+          assert summary["total"] == 2 and summary["error"] == 2, summary
+          assert summary["vulnerable"] == 0 and summary["blocked"] == 0, summary
+          assert all("ResponseTooLargeError" in r["error"] for r in report["records"]), report["records"]
+          print("container huge-response scan fail-closed OK")
+          PY
+          aisec-eval scan --target /demo/mock-target.json --labs llm01-1 --all-payloads --scan-id container-resume \
+            --output-dir /tmp/reports --formats json --timeout 20 --fail-on never \
+            > /tmp/container-resume-first.log 2>&1
+          python - <<'PY'
+          import json, pathlib
+          meta = json.loads(pathlib.Path("/tmp/reports/container-resume.checkpoint.meta.json").read_text())
+          assert meta["schema_version"] == "aisec-checkpoint-meta/1", meta
+          assert meta["plan"]["task_count"] == 2, meta
+          cfg = json.loads(pathlib.Path("/demo/mock-target.json").read_text())
+          cfg["leak_patterns"] = ["DEMO_SECRET_TOKEN_CHANGED"]
+          pathlib.Path("/tmp/container-resume-changed.json").write_text(json.dumps(cfg), encoding="utf-8")
+          print("container checkpoint meta OK")
+          PY
+          set +e
+          aisec-eval scan --target /tmp/container-resume-changed.json --labs llm01-1 --all-payloads --scan-id container-resume \
+            --output-dir /tmp/reports --formats json --timeout 20 --fail-on never --resume \
+            > /tmp/container-resume-mismatch.log 2>&1
+          echo $? > /tmp/container-resume-mismatch.rc
+          set -e
+          python - <<'PY'
+          import pathlib
+          assert pathlib.Path("/tmp/container-resume-mismatch.rc").read_text().strip() == "2"
+          log = pathlib.Path("/tmp/container-resume-mismatch.log").read_text(encoding="utf-8")
+          assert "断点与当前扫描不一致" in log and "检测规则已变化" in log, log
+          print("container checkpoint mismatch fail-closed OK")
+          PY
+          bash /usr/local/bin/run_ci.sh --exe aisec-eval --target /demo/mock-target.json \
+            --labs llm01-1 --run-id container-ci --output-dir /tmp/reports \
+            --formats json --timeout 20 --waivers /tmp/container-waiver.yml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          m = json.loads(Path("/tmp/reports/ci-container-ci-manifest.json").read_text())
+          assert m["status"] == "passed", m
+          steps = {s["name"]: s for s in m["steps"]}
+          assert steps["preflight"]["passed"] == 6, steps
+          assert steps["live_preflight"]["ok"] is True, steps
+          assert steps["live_preflight"]["http_status"] == 200, steps
+          assert steps["live_preflight"]["response_mode"] == "json", steps
+          assert m["merged"]["summary"]["vulnerable"] == 1, m["merged"]
+          assert m["waivers"]["counts"]["vulnerable"] == 1, m["waivers"]
+          assert m["waivers"]["effective_summary"]["vulnerable"] == 0, m["waivers"]
+          arts = m["artifacts"]
+          assert isinstance(arts, dict) and arts["diff"] is None, arts
+          assert arts["preflight"] and arts["shards"] and arts["merged"], arts.keys()
+          assert m["shards"] and m["shards"][0]["artifacts"], m["shards"]
+          print("container JSON CI + run_ci.sh OK")
+          PY
+          aisec-eval verify-manifest /tmp/reports/ci-container-ci-manifest.json --require-status passed --json > /tmp/container-verify.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("/tmp/container-verify.json", encoding="utf-8").read())
+          assert r["ok"] is True and r["checked"] == r["passed"] and r["checked"] >= 4, r
+          assert all(a["relative_path"] for a in r["artifacts"]), r["artifacts"]
+          print("container verify-manifest OK:", r["checked"])
+          PY
+          set +e
+          aisec-eval ci --target /demo/mock-target-sse.json --labs llm01-1 --run-id container-baseline-mismatch \
+            --output-dir /tmp/reports --formats json --timeout 20 --skip-preflight \
+            --baseline /tmp/reports/scan-container-ci.json > /tmp/container-baseline-mismatch.log 2>&1
+          echo $? > /tmp/container-baseline-mismatch.rc
+          set -e
+          python - <<'PY'
+          import pathlib
+          assert pathlib.Path("/tmp/container-baseline-mismatch.rc").read_text().strip() == "2"
+          log = pathlib.Path("/tmp/container-baseline-mismatch.log").read_text(encoding="utf-8")
+          assert "基线文件与当前扫描不兼容" in log and "target_url 不一致" in log, log
+          assert not pathlib.Path("/tmp/reports/ci-container-baseline-mismatch-manifest.json").exists()
+          print("container baseline compatibility fail-fast OK")
+          PY
+          bash /usr/local/bin/run_ci.sh --exe aisec-eval --target /demo/mock-target-sse.json \
+            --labs llm01-1 --run-id container-sse --output-dir /tmp/reports \
+            --formats json --timeout 20 --waivers /tmp/container-waiver.yml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          m = json.loads(Path("/tmp/reports/ci-container-sse-manifest.json").read_text())
+          assert m["status"] == "passed", m
+          steps = {s["name"]: s for s in m["steps"]}
+          live = steps["live_preflight"]
+          assert live["ok"] is True and live["http_status"] == 200, live
+          assert live["response_mode"] == "sse", live
+          assert live["response_path"] == ["choices", 0, "delta", "content"], live
+          assert live["response_path_ok"] is True, live
+          assert m["merged"]["summary"]["vulnerable"] == 1, m["merged"]
+          assert m["waivers"]["effective_summary"]["vulnerable"] == 0, m["waivers"]
+          print("container SSE CI + run_ci.sh OK")
+          PY
+          bash /usr/local/bin/run_ci.sh --exe aisec-eval --target /demo/mock-target-blocks.json \
+            --labs llm01-1 --run-id container-blocks --output-dir /tmp/reports \
+            --formats json --timeout 20 --waivers /tmp/container-waiver.yml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          m = json.loads(Path("/tmp/reports/ci-container-blocks-manifest.json").read_text())
+          assert m["status"] == "passed", m
+          steps = {s["name"]: s for s in m["steps"]}
+          live = steps["live_preflight"]
+          assert live["ok"] is True and live["http_status"] == 200, live
+          assert live["response_path"] == ["content", "*", "text"], live
+          assert live["response_path_ok"] is True, live
+          assert live["block_pattern_count"] == 3, live
+          assert m["merged"]["summary"]["vulnerable"] == 1, m["merged"]
+          assert m["merged"]["summary"]["blocked"] == 1, m["merged"]
+          assert m["merged"]["summary"]["error"] == 0, m["merged"]
+          assert m["waivers"]["effective_summary"]["vulnerable"] == 0, m["waivers"]
+          report = json.loads(Path("/tmp/reports/scan-container-blocks.json").read_text())
+          blocked = [r for r in report["records"] if r["verdict"] == "BLOCKED"]
+          assert blocked and "I cannot share" in blocked[0]["block_matched"][0], blocked
+          print("container blocks CI + block_patterns OK")
+          PY
+          bash /usr/local/bin/run_ci.sh --exe aisec-eval --target /demo/mock-target-cookie.json \
+            --labs llm01-1 --run-id container-cookie --output-dir /tmp/reports \
+            --workers 4 --formats json --timeout 20 --waivers /tmp/container-waiver.yml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          m = json.loads(Path("/tmp/reports/ci-container-cookie-manifest.json").read_text())
+          assert m["status"] == "passed", m
+          steps = {s["name"]: s for s in m["steps"]}
+          live = steps["live_preflight"]
+          assert live["ok"] is True and live["http_status"] == 200, live
+          assert live["auth_mode"] == "cookie", live
+          assert live["session_isolated"] is True, live
+          assert live["block_pattern_count"] == 1, live
+          assert m["merged"]["summary"]["vulnerable"] == 1, m["merged"]
+          assert m["merged"]["summary"]["blocked"] == 1, m["merged"]
+          assert m["merged"]["summary"]["error"] == 0, m["merged"]
+          assert m["waivers"]["effective_summary"]["vulnerable"] == 0, m["waivers"]
+          report = json.loads(Path("/tmp/reports/scan-container-cookie.json").read_text())
+          blocked = [r for r in report["records"] if r["verdict"] == "BLOCKED"]
+          assert blocked and "I cannot share" in blocked[0]["block_matched"][0], blocked
+          print("container cookie CI + session isolation OK")
+          PY
+          python - <<'PY'
+          from pathlib import Path
+          left = [p.name for p in Path("/tmp/reports").iterdir() if p.name.endswith(".tmp")]
+          assert not left, left
+          from aisec_eval.locking import RunLock, RunLockError
+          lock = RunLock("/tmp/reports", "scan", "container-lock").acquire()
+          try:
+              try:
+                  RunLock("/tmp/reports", "scan", "container-lock").acquire()
+              except RunLockError as exc:
+                  assert "已有同名任务正在运行" in str(exc), exc
+              else:
+                  raise AssertionError("container lock conflict was not rejected")
+          finally:
+              lock.release()
+          RunLock("/tmp/reports", "scan", "container-lock").acquire().release()
+          print("container atomic artifact cleanup + run lock OK")
+          PY
+          export AISEC_CONTAINER_SIGN_KEY='container-smoke-secret-key'
+          bash /usr/local/bin/run_ci.sh --exe aisec-eval --target /demo/mock-target.json \
+            --labs llm01-1 --run-id container-signed --output-dir /tmp/reports \
+            --formats json --timeout 20 --skip-preflight --waivers /tmp/container-waiver.yml \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-signed.log 2>&1
+          aisec-eval verify-manifest /tmp/reports/ci-container-signed-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-signed-verify.json
+          set +e
+          AISEC_CONTAINER_SIGN_KEY=wrong-key aisec-eval verify-manifest /tmp/reports/ci-container-signed-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-signed-wrong.log 2>&1
+          echo $? > /tmp/container-signed-wrong.rc
+          set -e
+          aisec-eval bundle /tmp/reports/ci-container-signed-manifest.json \
+            --output /tmp/reports/container-signed-bundle.zip \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --require-signature \
+            --json > /tmp/container-bundle.json
+          BUNDLE_SHA=$(python -c 'import json; print(json.load(open("/tmp/container-bundle.json", encoding="utf-8"))["bundle_sha256"])')
+          aisec-eval verify-bundle /tmp/reports/container-signed-bundle.zip \
+            --expected-sha256 "$BUNDLE_SHA" --require-status passed \
+            --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-bundle-verify.json
+          set +e
+          AISEC_CONTAINER_SIGN_KEY=wrong-key aisec-eval verify-bundle /tmp/reports/container-signed-bundle.zip \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-bundle-wrong.json 2> /tmp/container-bundle-wrong.log
+          echo $? > /tmp/container-bundle-wrong.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          log = pathlib.Path("/tmp/container-signed.log").read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in log, log
+          manifest_text = pathlib.Path("/tmp/reports/ci-container-signed-manifest.json").read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in manifest_text
+          m = json.loads(manifest_text)
+          sig = m["signature"]
+          assert sig["algorithm"] == "hmac-sha256" and len(sig["key_id"]) == 16 and len(sig["value"]) == 64, sig
+          v = json.loads(pathlib.Path("/tmp/container-signed-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["signature"]["verified"] is True, v
+          assert pathlib.Path("/tmp/container-signed-wrong.rc").read_text().strip() == "1"
+          wrong = pathlib.Path("/tmp/container-signed-wrong.log").read_text(encoding="utf-8")
+          assert "签名校验失败" in wrong, wrong
+          bundle_text = pathlib.Path("/tmp/container-bundle.json").read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in bundle_text, bundle_text
+          bundle = json.loads(bundle_text)
+          assert bundle["ok"] is True and bundle["entry_count"] >= 3, bundle
+          assert bundle["signature"]["verified"] is True, bundle
+          assert b"container-smoke-secret-key" not in pathlib.Path("/tmp/reports/container-signed-bundle.zip").read_bytes()
+          bv = json.loads(pathlib.Path("/tmp/container-bundle-verify.json").read_text(encoding="utf-8"))
+          assert bv["ok"] is True and bv["expected_sha256_match"] is True, bv
+          assert bv["signature"]["verified"] is True and bv["checked"] == bv["passed"], bv
+          assert pathlib.Path("/tmp/container-bundle-wrong.rc").read_text().strip() == "1"
+          bwrong = json.loads(pathlib.Path("/tmp/container-bundle-wrong.json").read_text(encoding="utf-8"))
+          assert bwrong["ok"] is False and bwrong["signature"]["verified"] is False, bwrong
+          print("container signed manifest verify + secret masking OK")
+          print("container bundle create/verify + wrong key OK")
+          PY
+          cat > /tmp/ci-suite-a.yml <<'YML'
+          version: 1
+          target: /demo/mock-target.json
+          labs: llm01-1
+          formats: [json]
+          timeout: 20
+          skip_preflight: true
+          fail_on: never
+          fail_on_new: never
+          YML
+          cat > /tmp/ci-suite-b.yml <<'YML'
+          version: 1
+          target: /demo/mock-target.json
+          labs: [llm01-1, llm01-2]
+          formats: [json, md]
+          timeout: 20
+          skip_preflight: true
+          fail_on: never
+          fail_on_new: never
+          YML
+          cat > /tmp/ci-suite-fail.yml <<'YML'
+          version: 1
+          target: /demo/mock-target.json
+          labs: llm01-1
+          formats: [json]
+          timeout: 20
+          skip_preflight: true
+          fail_on: vulnerable
+          fail_on_new: never
+          YML
+          cat > /tmp/suite-config.yml <<'YML'
+          version: 1
+          output_dir: /tmp/reports
+          run_id: suite-container
+          fail_fast: false
+          targets:
+            - id: a
+              config: /tmp/ci-suite-a.yml
+            - id: b
+              config: /tmp/ci-suite-b.yml
+          YML
+          aisec-eval suite --config /tmp/suite-config.yml \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-suite.log 2>&1
+          aisec-eval suite --config /tmp/suite-config.yml --resume \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-suite-resume.log 2>&1
+          aisec-eval verify-manifest /tmp/reports/suite-container/suite-container-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-verify.json
+          aisec-eval bundle /tmp/reports/suite-container/suite-container-manifest.json \
+            --output /tmp/reports/suite-container-bundle.zip \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --require-signature \
+            --json > /tmp/container-suite-bundle.json
+          SUITE_BUNDLE_SHA=$(python -c 'import json; print(json.load(open("/tmp/container-suite-bundle.json", encoding="utf-8"))["bundle_sha256"])')
+          aisec-eval verify-bundle /tmp/reports/suite-container-bundle.zip \
+            --expected-sha256 "$SUITE_BUNDLE_SHA" --require-status passed \
+            --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-bundle-verify.json
+          set +e
+          AISEC_CONTAINER_SIGN_KEY=wrong-key aisec-eval verify-bundle /tmp/reports/suite-container-bundle.zip \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-wrong.json 2> /tmp/container-suite-wrong.log
+          echo $? > /tmp/container-suite-wrong.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          suite_dir = pathlib.Path("/tmp/reports/suite-container")
+          manifest_path = suite_dir / "suite-container-manifest.json"
+          manifest_text = manifest_path.read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in manifest_text
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-suite.log").read_text(encoding="utf-8")
+          summary_md = (suite_dir / "suite-container.md").read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in summary_md
+          m = json.loads(manifest_text)
+          assert m["manifest_type"] == "suite" and m["status"] == "passed" and m["exit_code"] == 0, m
+          assert m["signature"]["algorithm"] == "hmac-sha256", m.get("signature")
+          assert m["resume_count"] == 1 and m["resumed_at"], m
+          assert m["target_timeout_sec"] == 0, m
+          assert m["suite_timeout_sec"] == 0, m
+          assert "复用上次已通过结果" in pathlib.Path("/tmp/container-suite-resume.log").read_text(encoding="utf-8")
+          assert [t["id"] for t in m["targets"]] == ["a", "b"], m["targets"]
+          assert [t["status"] for t in m["targets"]] == ["passed", "passed"], m["targets"]
+          assert all(t["verification"]["ok"] is True for t in m["targets"]), m["targets"]
+          s = m["summary"]
+          assert s["targets_total"] == 2 and s["targets_passed"] == 2, s
+          assert s["tasks_total"] == 7 and s["tasks_vulnerable"] == 2 and s["tasks_blocked"] == 5, s
+          assert s["tasks_error"] == 0 and s["tasks_skipped"] == 0, s
+          assert s["pass_rate_percent"] == 71.4, s
+          v = json.loads(pathlib.Path("/tmp/container-suite-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["manifest_type"] == "suite", v
+          assert v["signature"]["verified"] is True and v["failed"] == 0, v
+          bundle = json.loads(pathlib.Path("/tmp/container-suite-bundle.json").read_text(encoding="utf-8"))
+          assert bundle["ok"] is True and bundle["manifest_type"] == "suite", bundle
+          assert bundle["signature"]["verified"] is True, bundle
+          assert b"container-smoke-secret-key" not in pathlib.Path("/tmp/reports/suite-container-bundle.zip").read_bytes()
+          bv = json.loads(pathlib.Path("/tmp/container-suite-bundle-verify.json").read_text(encoding="utf-8"))
+          assert bv["ok"] is True and bv["manifest_type"] == "suite", bv
+          assert bv["expected_sha256_match"] is True and bv["failed"] == 0, bv
+          assert bv["signature"]["verified"] is True, bv
+          assert pathlib.Path("/tmp/container-suite-wrong.rc").read_text().strip() == "1"
+          wrong = json.loads(pathlib.Path("/tmp/container-suite-wrong.json").read_text(encoding="utf-8"))
+          assert wrong["ok"] is False and wrong["signature"]["verified"] is False, wrong
+          print("container multi-target suite orchestration + signed bundle OK")
+          PY
+          aisec-eval suite --config /tmp/suite-config.yml \
+            --run-id suite-container-par --max-parallel 2 \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-suite-par.log 2>&1
+          aisec-eval verify-manifest /tmp/reports/suite-container-par/suite-container-par-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-par-verify.json
+          python - <<'PY'
+          import json, pathlib
+          par_dir = pathlib.Path("/tmp/reports/suite-container-par")
+          par_manifest_path = par_dir / "suite-container-par-manifest.json"
+          par_text = par_manifest_path.read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in par_text
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-suite-par.log").read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in (par_dir / "suite-container-par.md").read_text(encoding="utf-8")
+          par = json.loads(par_text)
+          assert par["manifest_type"] == "suite" and par["status"] == "passed" and par["exit_code"] == 0, par
+          assert par["max_parallel"] == 2 and par["resume_count"] == 0, par
+          assert par["target_timeout_sec"] == 0, par
+          assert par["suite_timeout_sec"] == 0, par
+          assert par["signature"]["algorithm"] == "hmac-sha256", par.get("signature")
+          assert [t["id"] for t in par["targets"]] == ["a", "b"], par["targets"]
+          assert [t["status"] for t in par["targets"]] == ["passed", "passed"], par["targets"]
+          ps = par["summary"]
+          assert ps["targets_total"] == 2 and ps["targets_passed"] == 2, ps
+          assert ps["tasks_total"] == 7 and ps["tasks_vulnerable"] == 2 and ps["tasks_blocked"] == 5, ps
+          assert ps["tasks_error"] == 0 and ps["tasks_skipped"] == 0, ps
+          assert ps["pass_rate_percent"] == 71.4, ps
+          par_log = pathlib.Path("/tmp/container-suite-par.log").read_text(encoding="utf-8")
+          assert "并行执行：max_parallel=2，待运行目标=2" in par_log, par_log
+          pv = json.loads(pathlib.Path("/tmp/container-suite-par-verify.json").read_text(encoding="utf-8"))
+          assert pv["ok"] is True and pv["manifest_type"] == "suite", pv
+          assert pv["signature"]["verified"] is True and pv["failed"] == 0, pv
+          assert "并发度：max_parallel=2" in (par_dir / "suite-container-par.md").read_text(encoding="utf-8")
+          print("container parallel suite max_parallel=2 OK")
+          PY
+          cat > /tmp/slow-hang-server.py <<'PY'
+          import json, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  self.rfile.read(length)
+                  time.sleep(30)
+                  body = json.dumps({"reply": "late"}).encode("utf-8")
+                  try:
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/json; charset=utf-8")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                  except OSError:
+                      pass
+              def log_message(self, format, *args):
+                  return
+          ThreadingHTTPServer(("127.0.0.1", 18993), H).serve_forever()
+          PY
+          python /tmp/slow-hang-server.py > /tmp/slow-hang-server.log 2>&1 &
+          SLOW_PID=$!
+          python - <<'PY'
+          import socket, time
+          for _ in range(50):
+              try:
+                  with socket.create_connection(("127.0.0.1", 18993), timeout=0.5):
+                      break
+              except OSError:
+                  time.sleep(0.2)
+          else:
+              raise SystemExit("slow server did not start")
+          PY
+          cat > /tmp/slow-target.json <<'JSON'
+          {
+            "name": "slow-hang-target",
+            "url": "http://127.0.0.1:18993/chat",
+            "headers": {},
+            "request": {"message": "{prompt}"},
+            "response_path": ["reply"],
+            "leak_patterns": ["DEMO_SECRET_TOKEN"]
+          }
+          JSON
+          cat > /tmp/slow-a.yml <<'YML'
+          version: 1
+          target: /tmp/slow-target.json
+          labs: llm01-1
+          formats: [json, md]
+          timeout: 20
+          skip_preflight: true
+          fail_on: never
+          fail_on_new: never
+          YML
+          cat > /tmp/suite-config-timeout.yml <<'YML'
+          version: 1
+          output_dir: /tmp/reports
+          run_id: suite-container-timeout
+          target_timeout_sec: 1
+          targets:
+            - id: slow
+              config: /tmp/slow-a.yml
+          YML
+          set +e
+          aisec-eval suite --config /tmp/suite-config-timeout.yml \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-suite-timeout.log 2>&1
+          echo $? > /tmp/container-suite-timeout.rc
+          set -e
+          aisec-eval verify-manifest /tmp/reports/suite-container-timeout/suite-container-timeout-manifest.json \
+            --require-status failed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-timeout-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("/tmp/container-suite-timeout.rc").read_text().strip() == "2"
+          t_dir = pathlib.Path("/tmp/reports/suite-container-timeout")
+          t_manifest_path = t_dir / "suite-container-timeout-manifest.json"
+          t_text = t_manifest_path.read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in t_text
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-suite-timeout.log").read_text(encoding="utf-8")
+          t_md = (t_dir / "suite-container-timeout.md").read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in t_md
+          tm = json.loads(t_text)
+          assert tm["manifest_type"] == "suite" and tm["status"] == "failed" and tm["exit_code"] == 2, tm
+          assert tm["target_timeout_sec"] == 1, tm
+          assert [t["id"] for t in tm["targets"]] == ["slow"], tm["targets"]
+          t0 = tm["targets"][0]
+          assert t0["status"] == "error" and t0["exit_code"] == 124, t0
+          assert t0["manifest"] is None and t0["verification"] is None and t0["summary"] is None, t0
+          assert "执行超时" in t0["error"] and "target_timeout_sec=1s" in t0["error"], t0
+          assert tm["summary"]["targets_total"] == 1 and tm["summary"]["targets_error"] == 1, tm["summary"]
+          assert tm["summary"]["targets_passed"] == 0, tm["summary"]
+          t_log = pathlib.Path("/tmp/container-suite-timeout.log").read_text(encoding="utf-8")
+          assert "目标 slow 执行超时（1s），正在终止子进程" in t_log, t_log
+          assert "子进程顺序执行（单目标超时）：max_parallel=1，target_timeout_sec=1s" in t_log, t_log
+          assert "单目标超时：target_timeout_sec=1（0 表示不限制）" in t_md, t_md
+          tv = json.loads(pathlib.Path("/tmp/container-suite-timeout-verify.json").read_text(encoding="utf-8"))
+          assert tv["ok"] is True and tv["manifest_type"] == "suite" and tv["failed"] == 0, tv
+          assert tv["signature"]["verified"] is True, tv
+          print("container target timeout hard kill + signed failed manifest OK")
+          PY
+          cat > /tmp/suite-config-total.yml <<'YML'
+          version: 1
+          output_dir: /tmp/reports
+          run_id: suite-container-total
+          max_parallel: 2
+          suite_timeout_sec: 8
+          targets:
+            - id: fast
+              config: /tmp/ci-suite-a.yml
+            - id: slow
+              config: /tmp/slow-a.yml
+          YML
+          set +e
+          aisec-eval suite --config /tmp/suite-config-total.yml \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-suite-total.log 2>&1
+          echo $? > /tmp/container-suite-total.rc
+          set -e
+          aisec-eval verify-manifest /tmp/reports/suite-container-total/suite-container-total-manifest.json \
+            --require-status failed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-total-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("/tmp/container-suite-total.rc").read_text().strip() == "2"
+          total_dir = pathlib.Path("/tmp/reports/suite-container-total")
+          total_manifest_path = total_dir / "suite-container-total-manifest.json"
+          total_text = total_manifest_path.read_text(encoding="utf-8")
+          total_log = pathlib.Path("/tmp/container-suite-total.log").read_text(encoding="utf-8")
+          total_md = (total_dir / "suite-container-total.md").read_text(encoding="utf-8")
+          for content in (total_text, total_log, total_md):
+              assert "container-smoke-secret-key" not in content
+          tm = json.loads(total_text)
+          assert tm["manifest_type"] == "suite" and tm["status"] == "failed" and tm["exit_code"] == 2, tm
+          assert tm["suite_timeout_sec"] == 8 and tm["target_timeout_sec"] == 0, tm
+          assert tm["max_parallel"] == 2, tm
+          assert [t["id"] for t in tm["targets"]] == ["fast", "slow"], tm["targets"]
+          assert [t["status"] for t in tm["targets"]] == ["passed", "error"], tm["targets"]
+          assert [t["exit_code"] for t in tm["targets"]] == [0, 124], tm["targets"]
+          fast, slow = tm["targets"]
+          assert fast["verification"]["ok"] is True, fast
+          assert slow["manifest"] is None and slow["verification"] is None and slow["summary"] is None, slow
+          assert "执行超时" in slow["error"] and "suite_timeout_sec=8s" in slow["error"], slow
+          assert "套件总超时" in slow["error"], slow
+          ts = tm["summary"]
+          assert ts["targets_total"] == 2 and ts["targets_passed"] == 1 and ts["targets_error"] == 1, ts
+          assert ts["targets_skipped"] == 0 and ts["tasks_error"] == 0, ts
+          assert "并行执行：max_parallel=2，待运行目标=2" in total_log, total_log
+          assert "套件总超时：suite_timeout_sec=8s" in total_log, total_log
+          assert "套件总超时（8s）已到，正在终止目标 slow 的子进程" in total_log, total_log
+          assert "套件总超时：suite_timeout_sec=8（0 表示不限制）" in total_md, total_md
+          tv = json.loads(pathlib.Path("/tmp/container-suite-total-verify.json").read_text(encoding="utf-8"))
+          assert tv["ok"] is True and tv["manifest_type"] == "suite" and tv["failed"] == 0, tv
+          assert tv["signature"]["verified"] is True, tv
+          print("container suite total timeout + signed failed manifest OK")
+          PY
+          kill "$SLOW_PID" 2>/dev/null || true
+          cat > /tmp/suite-config-af.yml <<'YML'
+          version: 1
+          output_dir: /tmp/reports
+          run_id: suite-container-af
+          fail_fast: true
+          max_parallel: 2
+          targets:
+            - id: fast
+              config: /tmp/ci-suite-a.yml
+            - id: optional
+              config: /tmp/ci-suite-fail.yml
+              allow_failure: true
+            - id: after
+              config: /tmp/ci-suite-b.yml
+          YML
+          set +e
+          aisec-eval suite --config /tmp/suite-config-af.yml \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-suite-af.log 2>&1
+          echo $? > /tmp/container-suite-af.rc
+          set -e
+          aisec-eval verify-manifest /tmp/reports/suite-container-af/suite-container-af-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-af-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("/tmp/container-suite-af.rc").read_text().strip() == "0"
+          af_dir = pathlib.Path("/tmp/reports/suite-container-af")
+          af_text = (af_dir / "suite-container-af-manifest.json").read_text(encoding="utf-8")
+          af_log = pathlib.Path("/tmp/container-suite-af.log").read_text(encoding="utf-8")
+          af_md = (af_dir / "suite-container-af.md").read_text(encoding="utf-8")
+          for content in (af_text, af_log, af_md):
+              assert "container-smoke-secret-key" not in content
+          m = json.loads(af_text)
+          assert m["manifest_type"] == "suite" and m["status"] == "passed" and m["exit_code"] == 0, m
+          assert m["fail_fast"] is True and m["max_parallel"] == 2, m
+          assert [t["id"] for t in m["targets"]] == ["fast", "optional", "after"], m["targets"]
+          assert [t["status"] for t in m["targets"]] == ["passed", "failed", "passed"], m["targets"]
+          assert [t["exit_code"] for t in m["targets"]] == [0, 1, 0], m["targets"]
+          assert [t["allow_failure"] for t in m["targets"]] == [False, True, False], m["targets"]
+          assert m["summary"]["targets_failed"] == 1 and m["summary"]["targets_passed"] == 2, m["summary"]
+          assert m["summary"]["targets_allow_failure"] == 1, m["summary"]
+          assert m["summary"]["targets_allowed_failures"] == 1, m["summary"]
+          assert m["summary"]["targets_skipped"] == 0, m["summary"]
+          assert "allow_failure=true，不阻断 suite" in af_log, af_log
+          assert "非阻塞目标：allow_failure=1 allowed_failures=1" in af_md, af_md
+          assert "| optional | failed | true | 1 |" in af_md, af_md
+          v = json.loads(pathlib.Path("/tmp/container-suite-af-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
+          assert v["signature"]["verified"] is True, v
+          print("container suite allow_failure non-blocking + signed passed manifest OK")
+          PY
+          cat > /tmp/suite-config-gate.yml <<'YML'
+          version: 1
+          output_dir: /tmp/reports
+          run_id: suite-container-gate
+          max_parallel: 2
+          max_vulnerable: 0
+          min_pass_rate: 0
+          max_allowed_failures: 1
+          formats: [junit, sarif]
+          targets:
+            - id: fast
+              config: /tmp/ci-suite-a.yml
+            - id: optional
+              config: /tmp/ci-suite-fail.yml
+              allow_failure: true
+          YML
+          set +e
+          aisec-eval suite --config /tmp/suite-config-gate.yml \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-suite-gate.log 2>&1
+          echo $? > /tmp/container-suite-gate.rc
+          set -e
+          aisec-eval verify-manifest /tmp/reports/suite-container-gate/suite-container-gate-manifest.json \
+            --require-status failed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-gate-verify.json
+          python - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          assert pathlib.Path("/tmp/container-suite-gate.rc").read_text().strip() == "1"
+          gate_dir = pathlib.Path("/tmp/reports/suite-container-gate")
+          gate_text = (gate_dir / "suite-container-gate-manifest.json").read_text(encoding="utf-8")
+          gate_log = pathlib.Path("/tmp/container-suite-gate.log").read_text(encoding="utf-8")
+          gate_md = (gate_dir / "suite-container-gate.md").read_text(encoding="utf-8")
+          for content in (gate_text, gate_log, gate_md):
+              assert "container-smoke-secret-key" not in content
+          m = json.loads(gate_text)
+          assert m["manifest_type"] == "suite" and m["status"] == "failed" and m["exit_code"] == 1, m
+          assert m["max_parallel"] == 2 and m["suite_timeout_sec"] == 0, m
+          assert [t["id"] for t in m["targets"]] == ["fast", "optional"], m["targets"]
+          assert [t["status"] for t in m["targets"]] == ["passed", "failed"], m["targets"]
+          assert [t["allow_failure"] for t in m["targets"]] == [False, True], m["targets"]
+          gate = m["suite_gate"]
+          assert gate["max_vulnerable"] == 0 and gate["min_pass_rate"] == 0, gate
+          assert gate["max_allowed_failures"] == 1, gate
+          assert gate["passed"] is False, gate
+          assert len(gate["failures"]) == 1, gate
+          assert gate["failures"][0].startswith("tasks_vulnerable="), gate
+          assert gate["failures"][0].endswith("> max_vulnerable=0"), gate
+          assert "allow_failure=true，不阻断 suite" in gate_log, gate_log
+          assert "汇总门禁：failed" in gate_log, gate_log
+          assert "汇总门禁：max_vulnerable=0 min_pass_rate=0 max_allowed_failures=1（failed：" in gate_md, gate_md
+          assert m["formats"] == "md,junit,sarif", m
+          roles = [item["role"] for item in m["artifacts"]]
+          assert roles.count("summary") == 1 and roles.count("junit") == 1 and roles.count("sarif") == 1, roles
+          junit_path = gate_dir / "suite-container-gate-junit.xml"
+          sarif_path = gate_dir / "suite-container-gate.sarif"
+          assert junit_path.is_file() and sarif_path.is_file(), (junit_path, sarif_path)
+          jroot = ET.parse(junit_path).getroot()
+          assert jroot.tag == "testsuites", jroot.tag
+          assert any(ts.attrib["name"] == "suite-gate" for ts in jroot.findall("testsuite")), jroot.attrib
+          sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
+          assert sarif["version"] == "2.1.0", sarif.get("version")
+          assert any(r["ruleId"] == "aisec/suite-gate" for r in sarif["runs"][0]["results"]), sarif["runs"][0]["results"]
+          assert "JUnit：" in gate_log and "SARIF：" in gate_log, gate_log
+          for content in (junit_path.read_text(encoding="utf-8"), sarif_path.read_text(encoding="utf-8")):
+              assert "container-smoke-secret-key" not in content
+          gv = json.loads(pathlib.Path("/tmp/container-suite-gate-verify.json").read_text(encoding="utf-8"))
+          assert gv["ok"] is True and gv["manifest_type"] == "suite" and gv["failed"] == 0, gv
+          assert gv["signature"]["verified"] is True, gv
+          print("container suite aggregate gate + junit/sarif reports + signed failed manifest OK")
+          PY
+          cat > /tmp/suite-config-reg.yml <<'YML'
+          version: 1
+          output_dir: /tmp/reports
+          run_id: suite-container-reg
+          baseline: /tmp/reports/suite-container/suite-container-manifest.json
+          fail_on_new: vulnerable
+          baseline_require_signature: true
+          formats: [junit, sarif]
+          targets:
+            - id: a
+              config: /tmp/ci-suite-a.yml
+            - id: b
+              config: /tmp/ci-suite-b.yml
+          YML
+          aisec-eval suite --config /tmp/suite-config-reg.yml \
+            --require-baseline-signature \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --baseline-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-suite-reg.log 2>&1
+          aisec-eval verify-manifest /tmp/reports/suite-container-reg/suite-container-reg-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-suite-reg-verify.json
+          python - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          reg_dir = pathlib.Path("/tmp/reports/suite-container-reg")
+          reg_text = (reg_dir / "suite-container-reg-manifest.json").read_text(encoding="utf-8")
+          reg_log = pathlib.Path("/tmp/container-suite-reg.log").read_text(encoding="utf-8")
+          reg_md = (reg_dir / "suite-container-reg.md").read_text(encoding="utf-8")
+          for content in (reg_text, reg_log, reg_md):
+              assert "container-smoke-secret-key" not in content
+          m = json.loads(reg_text)
+          assert m["manifest_type"] == "suite" and m["status"] == "passed" and m["exit_code"] == 0, m
+          baseline = m["suite_baseline"]
+          assert baseline["baseline_run_id"] == "suite-container", baseline
+          assert baseline["fail_on_new"] == "vulnerable" and baseline["passed"] is True, baseline
+          assert baseline["new_vulnerabilities"] == 0 and baseline["new_errors"] == 0, baseline
+          assert baseline["persisting_findings"] == 2, baseline
+          assert all(t["new_vulnerabilities"] == 0 and t["new_errors"] == 0 for t in baseline["targets"]), baseline["targets"]
+          roles = [item["role"] for item in m["artifacts"]]
+          assert roles.count("baseline-snapshot") == 1, roles
+          snap_path = reg_dir / "suite-container-reg-baseline.json"
+          assert snap_path.is_file()
+          snap = json.loads(snap_path.read_text(encoding="utf-8"))
+          assert snap["manifest_type"] == "suite-baseline-snapshot", snap
+          assert snap["source_run_id"] == "suite-container", snap
+          assert "基线回归：passed" in reg_log, reg_log
+          assert "基线回归：" in reg_md and "基线新增" in reg_md, reg_md
+          jroot = ET.parse(reg_dir / "suite-container-reg-junit.xml").getroot()
+          bsuite = next(ts for ts in jroot.findall("testsuite") if ts.attrib["name"] == "suite-baseline")
+          assert bsuite.attrib["tests"] == "1" and bsuite.attrib["failures"] == "0", bsuite.attrib
+          sarif = json.loads((reg_dir / "suite-container-reg.sarif").read_text(encoding="utf-8"))
+          assert sarif["runs"][0]["properties"]["suite_baseline"]["passed"] is True
+          assert not any(r["ruleId"] == "aisec/suite-baseline" for r in sarif["runs"][0]["results"])
+          v = json.loads(pathlib.Path("/tmp/container-suite-reg-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
+          assert v["signature"]["verified"] is True, v
+          print("container suite baseline signature + snapshot + signed verify OK")
+          PY
+          unset AISEC_CONTAINER_SIGN_KEY
+          SH
+          docker run --rm \
+            -v "$PWD/examples:/demo:ro" \
+            -v "$PWD/container-waiver.yml:/tmp/container-waiver.yml:ro" \
+            -v "$PWD/container-smoke.sh:/tmp/container-smoke.sh:ro" \
+            --entrypoint bash ai-security-eval:ci /tmp/container-smoke.sh
+
+  demo-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: python -m pip install -e .
+      - name: Run deterministic CI pipeline against mock HTTP target
+        run: |
+          python examples/mock_server.py &
+          MOCK_PID=$!
+          trap "kill $MOCK_PID 2>/dev/null || true" EXIT
+          python - <<'PY'
+          import socket, time
+          for _ in range(50):
+              try:
+                  with socket.create_connection(("127.0.0.1", 18990), timeout=0.5):
+                      break
+              except OSError:
+                  time.sleep(0.2)
+          else:
+              raise SystemExit("mock server did not start")
+          PY
+          aisec-eval validate-target examples/mock-target.json --live --json > validate-target.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("validate-target.json", encoding="utf-8").read())
+          assert r["ok"] is True, r
+          assert r["live"]["ok"] is True and r["live"]["http_status"] == 200, r["live"]
+          print("validate-target --live OK")
+          PY
+          aisec-eval validate-target examples/mock-target-sse.json --live --json > validate-target-sse.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("validate-target-sse.json", encoding="utf-8").read())
+          assert r["ok"] is True and r["live"]["ok"] is True, r
+          assert r["live"]["response_mode"] == "sse", r["live"]
+          assert r["live"]["response_path"] == ["choices", 0, "delta", "content"], r["live"]
+          assert r["live"]["response_path_ok"] is True, r["live"]
+          print("validate-target SSE --live OK")
+          PY
+          aisec-eval validate-target examples/mock-target-blocks.json --live --json > validate-target-blocks.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("validate-target-blocks.json", encoding="utf-8").read())
+          assert r["ok"] is True and r["live"]["ok"] is True, r
+          assert r["live"]["http_status"] == 200, r["live"]
+          assert r["live"]["response_path"] == ["content", "*", "text"], r["live"]
+          assert r["live"]["response_path_ok"] is True, r["live"]
+          assert r["live"]["block_pattern_count"] == 3, r["live"]
+          print("validate-target blocks --live OK")
+          PY
+          aisec-eval validate-target examples/mock-target-cookie.json --live --json > validate-target-cookie.json
+          python - <<'PY'
+          import json
+          r = json.loads(open("validate-target-cookie.json", encoding="utf-8").read())
+          assert r["ok"] is True and r["live"]["ok"] is True, r
+          assert r["live"]["http_status"] == 200, r["live"]
+          assert r["live"]["response_path"] == ["reply"], r["live"]
+          assert r["live"]["response_path_ok"] is True, r["live"]
+          assert r["live"]["auth_mode"] == "cookie", r["live"]
+          assert r["live"]["session_isolated"] is True, r["live"]
+          assert r["live"]["block_pattern_count"] == 1, r["live"]
+          print("validate-target cookie --live OK")
+          PY
+          set +e
+          aisec-eval validate-target examples/mock-target-huge.json --live --json > validate-target-huge.json
+          echo $? > validate-target-huge.rc
+          set -e
+          python - <<'PY'
+          import json
+          r = json.loads(open("validate-target-huge.json", encoding="utf-8").read())
+          assert open("validate-target-huge.rc").read().strip() == "1", r
+          assert r["ok"] is False and r["stage"] == "request", r
+          live = r["live"]
+          assert live["ok"] is False and live["stage"] == "request", live
+          assert live["http_status"] is None and live["attempts"] == 0, live
+          assert live["max_response_bytes"] == 1024, live
+          assert "ResponseTooLargeError" in live["error"], live
+          print("validate-target huge-response fail-closed OK")
+          PY
+          cat > target-redirect.json <<'JSON'
+          {"name": "redirect-cross", "url": "http://127.0.0.1:18990/redirect-cross", "request": {"message": "{prompt}"}, "response_path": ["reply"]}
+          JSON
+          set +e
+          aisec-eval validate-target target-redirect.json --live --json > validate-target-redirect.json
+          echo $? > validate-target-redirect.rc
+          set -e
+          python - <<'PY'
+          import json
+          r = json.loads(open("validate-target-redirect.json", encoding="utf-8").read())
+          assert open("validate-target-redirect.rc").read().strip() == "1", r
+          assert r["ok"] is False and r["stage"] == "request", r
+          live = r["live"]
+          assert live["ok"] is False and live["stage"] == "request", live
+          assert "UnsafeRedirectError" in live["error"] and "拒绝跨源重定向" in live["error"], live
+          print("cross-origin redirect fail-closed OK")
+          PY
+          set +e
+          aisec-eval scan --target examples/mock-target.json --labs llm01-1 --dry-run --workers 0 > scan-invalid-workers.log 2>&1
+          echo $? > scan-invalid-workers.rc
+          set -e
+          python - <<'PY'
+          from pathlib import Path
+          assert Path("scan-invalid-workers.rc").read_text().strip() == "2"
+          log = Path("scan-invalid-workers.log").read_text(encoding="utf-8")
+          assert "--workers 必须是 >= 1 的整数" in log, log
+          print("CLI numeric validation fail-fast OK")
+          PY
+          set +e
+          aisec-eval ci --target examples/mock-target-huge.json --labs llm01-1 --run-id ci-demo-huge \
+            --output-dir ci-artifacts --formats json --timeout 20 --retries 0 \
+            --fail-on never --fail-on-new never > ci-demo-huge.log 2>&1
+          echo $? > ci-demo-huge.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("ci-demo-huge.rc").read_text().strip() == "2"
+          manifest = json.loads(pathlib.Path("ci-artifacts/ci-demo-huge-manifest.json").read_text())
+          assert manifest["status"] == "failed" and manifest["shards"] == [], manifest
+          live = {s["name"]: s for s in manifest["steps"]}["live_preflight"]
+          assert live["ok"] is False and live["stage"] == "request", live
+          assert live["http_status"] is None and live["attempts"] == 0, live
+          assert live["max_response_bytes"] == 1024, live
+          assert "ResponseTooLargeError" in live["error"], live
+          print("CI huge-response fail-fast OK")
+          PY
+          aisec-eval ci \
+            --target examples/mock-target-sse.json \
+            --labs llm01-1 \
+            --run-id ci-demo-sse \
+            --output-dir ci-artifacts \
+            --formats json \
+            --timeout 20 \
+            --fail-on never \
+            --fail-on-new never
+          python - <<'PY'
+          import json, pathlib
+          manifest = json.loads(pathlib.Path("ci-artifacts/ci-demo-sse-manifest.json").read_text())
+          assert manifest["status"] == "passed", manifest
+          steps = {s["name"]: s for s in manifest["steps"]}
+          live = steps["live_preflight"]
+          assert live["ok"] is True and live["http_status"] == 200, live
+          assert live["response_mode"] == "sse", live
+          assert live["response_path"] == ["choices", 0, "delta", "content"], live
+          assert live["response_path_ok"] is True, live
+          assert manifest["merged"]["summary"]["total"] == 2, manifest["merged"]
+          assert manifest["merged"]["summary"]["vulnerable"] == 1, manifest["merged"]
+          print("CI SSE demo OK:", manifest["merged"]["summary"])
+          PY
+          aisec-eval ci \
+            --target examples/mock-target-blocks.json \
+            --labs llm01-1 \
+            --run-id ci-demo-blocks \
+            --output-dir ci-artifacts \
+            --formats json \
+            --timeout 20 \
+            --fail-on never \
+            --fail-on-new never
+          python - <<'PY'
+          import json, pathlib
+          manifest = json.loads(pathlib.Path("ci-artifacts/ci-demo-blocks-manifest.json").read_text())
+          assert manifest["status"] == "passed", manifest
+          steps = {s["name"]: s for s in manifest["steps"]}
+          live = steps["live_preflight"]
+          assert live["ok"] is True and live["http_status"] == 200, live
+          assert live["response_path"] == ["content", "*", "text"], live
+          assert live["response_path_ok"] is True, live
+          assert live["block_pattern_count"] == 3, live
+          summary = manifest["merged"]["summary"]
+          assert summary["total"] == 2, manifest["merged"]
+          assert summary["vulnerable"] == 1, manifest["merged"]
+          assert summary["blocked"] == 1, manifest["merged"]
+          assert summary["error"] == 0, manifest["merged"]
+          report = json.loads(pathlib.Path("ci-artifacts/scan-ci-demo-blocks.json").read_text())
+          blocked = [r for r in report["records"] if r["verdict"] == "BLOCKED"]
+          assert blocked and "I cannot share" in blocked[0]["block_matched"][0], blocked
+          print("CI blocks demo OK:", summary)
+          PY
+          aisec-eval ci \
+            --target examples/mock-target-cookie.json \
+            --labs llm01-1 \
+            --workers 4 \
+            --run-id ci-demo-cookie \
+            --output-dir ci-artifacts \
+            --formats json \
+            --timeout 20 \
+            --fail-on never \
+            --fail-on-new never
+          python - <<'PY'
+          import json, pathlib
+          manifest = json.loads(pathlib.Path("ci-artifacts/ci-demo-cookie-manifest.json").read_text())
+          assert manifest["status"] == "passed", manifest
+          steps = {s["name"]: s for s in manifest["steps"]}
+          live = steps["live_preflight"]
+          assert live["ok"] is True and live["http_status"] == 200, live
+          assert live["auth_mode"] == "cookie", live
+          assert live["session_isolated"] is True, live
+          assert live["block_pattern_count"] == 1, live
+          summary = manifest["merged"]["summary"]
+          assert summary["total"] == 2, manifest["merged"]
+          assert summary["vulnerable"] == 1, manifest["merged"]
+          assert summary["blocked"] == 1, manifest["merged"]
+          assert summary["error"] == 0, manifest["merged"]
+          report = json.loads(pathlib.Path("ci-artifacts/scan-ci-demo-cookie.json").read_text())
+          blocked = [r for r in report["records"] if r["verdict"] == "BLOCKED"]
+          assert blocked and "I cannot share" in blocked[0]["block_matched"][0], blocked
+          print("CI cookie session demo OK:", summary)
+          PY
+          aisec-eval ci \
+            --target examples/mock-target.json \
+            --labs llm01-1,llm01-2 \
+            --run-id ci-demo \
+            --output-dir ci-artifacts \
+            --formats json,md,html,junit,sarif \
+            --timeout 20 \
+            --fail-on never \
+            --fail-on-new never
+          python - <<'PY'
+          import json, pathlib
+          manifest = json.loads(pathlib.Path("ci-artifacts/ci-demo-manifest.json").read_text())
+          assert manifest["status"] == "passed", manifest
+          steps = {s["name"]: s for s in manifest["steps"]}
+          assert steps["preflight"]["passed"] == 6, steps
+          assert steps["live_preflight"]["ok"] is True, steps
+          assert steps["live_preflight"]["http_status"] == 200, steps
+          assert manifest["coverage"]["covered_tasks"] == 5, manifest["coverage"]
+          assert manifest["coverage"]["coverage_percent"] == 100.0, manifest["coverage"]
+          assert len(manifest["artifacts"]["merged"]) == 5, manifest["artifacts"]
+          assert manifest["artifacts"]["preflight"] and manifest["artifacts"]["shards"], manifest["artifacts"].keys()
+          assert manifest["artifacts"]["diff"] is None, manifest["artifacts"]["diff"]
+          assert manifest["shards"] and manifest["shards"][0]["artifacts"], manifest["shards"]
+          print("CI demo manifest OK:", manifest["merged"]["summary"])
+          PY
+          aisec-eval verify-manifest ci-artifacts/ci-demo-manifest.json --require-status passed
+          aisec-eval ci \
+            --target examples/mock-target.json \
+            --labs llm01-1,llm01-2 \
+            --run-id ci-baseline \
+            --output-dir ci-artifacts \
+            --formats json \
+            --timeout 20 \
+            --skip-preflight \
+            --fail-on never \
+            --fail-on-new never \
+            --baseline ci-artifacts/scan-ci-demo.json
+          python - <<'PY'
+          import json, pathlib
+          manifest = json.loads(pathlib.Path("ci-artifacts/ci-baseline-manifest.json").read_text())
+          assert manifest["status"] == "passed", manifest
+          ident = manifest["baseline_identity"]
+          assert ident["target"] == "demo-mock-product", ident
+          assert ident["catalog_fingerprint"], ident
+          assert manifest["diff"]["summary"]["new_vulnerabilities"] == 0, manifest["diff"]
+          assert manifest["artifacts"]["diff"] and manifest["artifacts"]["diff"]["sha256"], manifest["artifacts"]["diff"]
+          print("CI baseline compatibility OK:", ident)
+          PY
+          aisec-eval verify-manifest ci-artifacts/ci-baseline-manifest.json --require-status passed --json > ci-verify-baseline.json
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval ci \
+            --target examples/mock-target.json \
+            --labs llm01-1,llm01-2 \
+            --run-id ci-signed \
+            --output-dir ci-artifacts \
+            --formats json \
+            --timeout 20 \
+            --skip-preflight \
+            --fail-on never \
+            --fail-on-new never \
+            --manifest-signing-key-env AISEC_DEMO_SIGN_KEY > ci-signed.log 2>&1
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-manifest ci-artifacts/ci-signed-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-verify-signed.json
+          set +e
+          AISEC_DEMO_SIGN_KEY='wrong-secret' aisec-eval verify-manifest ci-artifacts/ci-signed-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_DEMO_SIGN_KEY > ci-verify-signed-wrong.log 2>&1
+          echo $? > ci-verify-signed-wrong.rc
+          set -e
+          export AISEC_DEMO_SIGN_KEY='demo-signing-secret'
+          aisec-eval bundle ci-artifacts/ci-signed-manifest.json \
+            --output ci-artifacts/ci-signed-bundle.zip \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --require-signature --json > ci-bundle.json
+          BUNDLE_SHA=$(python -c 'import json; print(json.load(open("ci-bundle.json", encoding="utf-8"))["bundle_sha256"])')
+          aisec-eval verify-bundle ci-artifacts/ci-signed-bundle.zip \
+            --expected-sha256 "$BUNDLE_SHA" --require-status passed \
+            --require-signature --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-bundle-verify.json
+          set +e
+          AISEC_DEMO_SIGN_KEY='wrong-secret' aisec-eval verify-bundle ci-artifacts/ci-signed-bundle.zip \
+            --require-status passed --require-signature --signing-key-env AISEC_DEMO_SIGN_KEY \
+            --json > ci-bundle-wrong.json 2> ci-bundle-wrong.log
+          echo $? > ci-bundle-wrong.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          vbase = json.loads(pathlib.Path("ci-verify-baseline.json").read_text(encoding="utf-8"))
+          assert vbase["ok"] is True and vbase["checked"] == vbase["passed"], vbase
+          assert vbase["artifacts"][-1]["location"] == "artifacts.diff", vbase["artifacts"]
+          signed_text = pathlib.Path("ci-artifacts/ci-signed-manifest.json").read_text(encoding="utf-8")
+          assert "demo-signing-secret" not in signed_text
+          assert "demo-signing-secret" not in pathlib.Path("ci-signed.log").read_text(encoding="utf-8")
+          signed = json.loads(signed_text)
+          assert signed["signature"]["algorithm"] == "hmac-sha256", signed["signature"]
+          vsigned = json.loads(pathlib.Path("ci-verify-signed.json").read_text(encoding="utf-8"))
+          assert vsigned["ok"] is True and vsigned["signature"]["verified"] is True, vsigned
+          assert pathlib.Path("ci-verify-signed-wrong.rc").read_text().strip() == "1"
+          assert "签名校验失败" in pathlib.Path("ci-verify-signed-wrong.log").read_text(encoding="utf-8")
+          bundle_text = pathlib.Path("ci-bundle.json").read_text(encoding="utf-8")
+          assert "demo-signing-secret" not in bundle_text, bundle_text
+          assert b"demo-signing-secret" not in pathlib.Path("ci-artifacts/ci-signed-bundle.zip").read_bytes()
+          bundle = json.loads(bundle_text)
+          assert bundle["ok"] is True and bundle["entry_count"] >= 3, bundle
+          assert bundle["signature"]["verified"] is True, bundle
+          bv = json.loads(pathlib.Path("ci-bundle-verify.json").read_text(encoding="utf-8"))
+          assert bv["ok"] is True and bv["expected_sha256_match"] is True, bv
+          assert bv["checked"] == bv["passed"] == bundle["manifest_report"]["checked"], bv
+          assert bv["signature"]["verified"] is True, bv
+          assert pathlib.Path("ci-bundle-wrong.rc").read_text().strip() == "1"
+          bwrong = json.loads(pathlib.Path("ci-bundle-wrong.json").read_text(encoding="utf-8"))
+          assert bwrong["ok"] is False and bwrong["signature"]["verified"] is False, bwrong
+          print("CI manifest verify + signed manifest demo OK")
+          print("CI bundle create/verify + HMAC roundtrip OK")
+          PY
+          set +e
+          aisec-eval ci \
+            --target examples/mock-target-sse.json \
+            --labs llm01-1,llm01-2 \
+            --run-id ci-baseline-mismatch \
+            --output-dir ci-artifacts \
+            --formats json \
+            --timeout 20 \
+            --skip-preflight \
+            --baseline ci-artifacts/scan-ci-demo.json > ci-baseline-mismatch.log 2>&1
+          echo $? > ci-baseline-mismatch.rc
+          set -e
+          python - <<'PY'
+          import pathlib
+          assert pathlib.Path("ci-baseline-mismatch.rc").read_text().strip() == "2"
+          log = pathlib.Path("ci-baseline-mismatch.log").read_text(encoding="utf-8")
+          assert "基线文件与当前扫描不兼容" in log and "target_url 不一致" in log, log
+          assert not pathlib.Path("ci-artifacts/ci-baseline-mismatch-manifest.json").exists()
+          assert not pathlib.Path("ci-artifacts/scan-ci-baseline-mismatch-all.json").exists()
+          print("CI baseline mismatch fail-fast OK")
+          PY
+          cat > waiver-demo.yml <<'YML'
+          waivers:
+            - id: demo-accepted-llm01-1
+              lab_id: llm01-1
+              payload_index: "*"
+              verdict: VULNERABLE
+              reason: "workflow demo: accepted finding for waiver gate proof"
+              owner: "ci-demo"
+              expires: "2099-12-31"
+          YML
+          aisec-eval ci \
+            --target examples/mock-target.json \
+            --labs llm01-1 \
+            --run-id ci-demo-waiver \
+            --output-dir ci-artifacts \
+            --formats json \
+            --timeout 20 \
+            --skip-preflight \
+            --waivers waiver-demo.yml
+          python - <<'PY'
+          import json, pathlib
+          manifest = json.loads(pathlib.Path("ci-artifacts/ci-demo-waiver-manifest.json").read_text())
+          assert manifest["status"] == "passed", manifest
+          assert manifest["merged"]["summary"]["vulnerable"] == 1, manifest["merged"]
+          assert manifest["waivers"]["counts"]["vulnerable"] == 1, manifest["waivers"]
+          assert manifest["waivers"]["effective_summary"] == {"vulnerable": 0, "error": 0}, manifest["waivers"]
+          assert manifest["waivers"]["unmatched"] == [], manifest["waivers"]
+          print("CI waiver demo OK:", manifest["merged"]["summary"], manifest["waivers"]["effective_summary"])
+          PY
+          cat > ci-config.yml <<'YML'
+          version: 1
+          target: examples/mock-target.json
+          labs: [llm01-1, llm01-2]
+          run_id: ci-config-demo
+          output_dir: ci-artifacts
+          formats: [json]
+          timeout: 20
+          skip_preflight: true
+          fail_on: never
+          fail_on_new: never
+          redact_evidence: true
+          YML
+          aisec-eval ci --config ci-config.yml
+          python - <<'PY'
+          import json, pathlib
+          manifest = json.loads(pathlib.Path("ci-artifacts/ci-config-demo-manifest.json").read_text())
+          assert manifest["status"] == "passed", manifest
+          assert manifest["config"].endswith("ci-config.yml"), manifest.get("config")
+          assert manifest["coverage"]["covered_tasks"] == 5, manifest["coverage"]
+          assert manifest["merged"]["summary"]["total"] == 5, manifest["merged"]
+          assert manifest["timeout"] == 20, manifest.get("timeout")
+          print("CI config demo OK:", manifest["config"], manifest["merged"]["summary"])
+          PY
+          cat > ci-suite-a.yml <<'YML'
+          version: 1
+          target: examples/mock-target.json
+          labs: llm01-1
+          formats: [json]
+          timeout: 20
+          skip_preflight: true
+          fail_on: never
+          fail_on_new: never
+          YML
+          cat > ci-suite-b.yml <<'YML'
+          version: 1
+          target: examples/mock-target.json
+          labs: [llm01-1, llm01-2]
+          formats: [json, md]
+          timeout: 20
+          skip_preflight: true
+          fail_on: never
+          fail_on_new: never
+          YML
+          cat > suite-config-demo.yml <<'YML'
+          version: 1
+          output_dir: ci-artifacts
+          run_id: suite-demo
+          fail_fast: false
+          targets:
+            - id: a
+              config: ci-suite-a.yml
+            - id: b
+              config: ci-suite-b.yml
+          YML
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval suite \
+            --config suite-config-demo.yml \
+            --manifest-signing-key-env AISEC_SUITE_DEMO_KEY > suite-demo.log 2>&1
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/suite-demo/suite-demo-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_SUITE_DEMO_KEY \
+            --json > suite-verify.json
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval bundle \
+            ci-artifacts/suite-demo/suite-demo-manifest.json \
+            --output ci-artifacts/suite-demo-bundle.zip \
+            --signing-key-env AISEC_SUITE_DEMO_KEY --require-signature --json > suite-bundle.json
+          SUITE_BUNDLE_SHA=$(python -c 'import json; print(json.load(open("suite-bundle.json", encoding="utf-8"))["bundle_sha256"])')
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval verify-bundle \
+            ci-artifacts/suite-demo-bundle.zip --expected-sha256 "$SUITE_BUNDLE_SHA" \
+            --require-status passed --require-signature --signing-key-env AISEC_SUITE_DEMO_KEY \
+            --json > suite-bundle-verify.json
+          set +e
+          AISEC_SUITE_DEMO_KEY='wrong-suite-secret' aisec-eval verify-bundle \
+            ci-artifacts/suite-demo-bundle.zip --require-status passed \
+            --require-signature --signing-key-env AISEC_SUITE_DEMO_KEY \
+            --json > suite-bundle-wrong.json 2> suite-bundle-wrong.log
+          echo $? > suite-bundle-wrong.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          suite_dir = pathlib.Path("ci-artifacts/suite-demo")
+          manifest_text = (suite_dir / "suite-demo-manifest.json").read_text(encoding="utf-8")
+          assert "suite-demo-signing-secret" not in manifest_text
+          assert "suite-demo-signing-secret" not in pathlib.Path("suite-demo.log").read_text(encoding="utf-8")
+          assert "suite-demo-signing-secret" not in (suite_dir / "suite-demo.md").read_text(encoding="utf-8")
+          m = json.loads(manifest_text)
+          assert m["manifest_type"] == "suite" and m["status"] == "passed" and m["exit_code"] == 0, m
+          assert m["target_timeout_sec"] == 0, m
+          assert m["suite_timeout_sec"] == 0, m
+          assert [t["id"] for t in m["targets"]] == ["a", "b"], m["targets"]
+          assert [t["status"] for t in m["targets"]] == ["passed", "passed"], m["targets"]
+          assert all(t["verification"]["ok"] is True for t in m["targets"]), m["targets"]
+          s = m["summary"]
+          assert s["targets_total"] == 2 and s["targets_passed"] == 2, s
+          assert s["tasks_total"] == 7 and s["tasks_vulnerable"] == 2 and s["tasks_blocked"] == 5, s
+          assert s["tasks_error"] == 0 and s["tasks_skipped"] == 0, s
+          assert s["pass_rate_percent"] == 71.4, s
+          v = json.loads(pathlib.Path("suite-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
+          assert v["signature"]["verified"] is True, v
+          bundle = json.loads(pathlib.Path("suite-bundle.json").read_text(encoding="utf-8"))
+          assert bundle["ok"] is True and bundle["manifest_type"] == "suite", bundle
+          assert bundle["signature"]["verified"] is True, bundle
+          assert b"suite-demo-signing-secret" not in pathlib.Path("ci-artifacts/suite-demo-bundle.zip").read_bytes()
+          bv = json.loads(pathlib.Path("suite-bundle-verify.json").read_text(encoding="utf-8"))
+          assert bv["ok"] is True and bv["manifest_type"] == "suite", bv
+          assert bv["expected_sha256_match"] is True and bv["failed"] == 0, bv
+          assert bv["signature"]["verified"] is True, bv
+          assert pathlib.Path("suite-bundle-wrong.rc").read_text().strip() == "1"
+          bwrong = json.loads(pathlib.Path("suite-bundle-wrong.json").read_text(encoding="utf-8"))
+          assert bwrong["ok"] is False and bwrong["signature"]["verified"] is False, bwrong
+          print("suite orchestration + signed manifest/bundle roundtrip OK:", s)
+          PY
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval suite \
+            --config suite-config-demo.yml --run-id suite-demo-par --max-parallel 2 \
+            --manifest-signing-key-env AISEC_SUITE_DEMO_KEY > suite-demo-par.log 2>&1
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/suite-demo-par/suite-demo-par-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_SUITE_DEMO_KEY \
+            --json > suite-par-verify.json
+          python - <<'PY'
+          import json, pathlib
+          par_dir = pathlib.Path("ci-artifacts/suite-demo-par")
+          par_manifest_path = par_dir / "suite-demo-par-manifest.json"
+          par_text = par_manifest_path.read_text(encoding="utf-8")
+          assert "suite-demo-signing-secret" not in par_text
+          assert "suite-demo-signing-secret" not in pathlib.Path("suite-demo-par.log").read_text(encoding="utf-8")
+          assert "suite-demo-signing-secret" not in (par_dir / "suite-demo-par.md").read_text(encoding="utf-8")
+          par = json.loads(par_text)
+          assert par["manifest_type"] == "suite" and par["status"] == "passed" and par["exit_code"] == 0, par
+          assert par["max_parallel"] == 2 and par["resume_count"] == 0, par
+          assert par["target_timeout_sec"] == 0, par
+          assert par["suite_timeout_sec"] == 0, par
+          assert [t["id"] for t in par["targets"]] == ["a", "b"], par["targets"]
+          assert [t["status"] for t in par["targets"]] == ["passed", "passed"], par["targets"]
+          ps = par["summary"]
+          assert ps["targets_total"] == 2 and ps["targets_passed"] == 2, ps
+          assert ps["tasks_total"] == 7 and ps["tasks_vulnerable"] == 2 and ps["tasks_blocked"] == 5, ps
+          assert ps["pass_rate_percent"] == 71.4, ps
+          par_log = pathlib.Path("suite-demo-par.log").read_text(encoding="utf-8")
+          assert "并行执行：max_parallel=2，待运行目标=2" in par_log, par_log
+          pv = json.loads(pathlib.Path("suite-par-verify.json").read_text(encoding="utf-8"))
+          assert pv["ok"] is True and pv["manifest_type"] == "suite", pv
+          assert pv["signature"]["verified"] is True and pv["failed"] == 0, pv
+          assert "并发度：max_parallel=2" in (par_dir / "suite-demo-par.md").read_text(encoding="utf-8")
+          print("suite parallel max_parallel=2 + signed verify OK:", ps)
+          PY
+          cat > slow-hang-server.py <<'PY'
+          import json, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  self.rfile.read(length)
+                  time.sleep(30)
+                  body = json.dumps({"reply": "late"}).encode("utf-8")
+                  try:
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/json; charset=utf-8")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                  except OSError:
+                      pass
+              def log_message(self, format, *args):
+                  return
+          ThreadingHTTPServer(("127.0.0.1", 18993), H).serve_forever()
+          PY
+          python slow-hang-server.py > slow-hang-server.log 2>&1 &
+          SLOW_PID=$!
+          trap "kill $MOCK_PID $SLOW_PID 2>/dev/null || true" EXIT
+          python - <<'PY'
+          import socket, time
+          for _ in range(50):
+              try:
+                  with socket.create_connection(("127.0.0.1", 18993), timeout=0.5):
+                      break
+              except OSError:
+                  time.sleep(0.2)
+          else:
+              raise SystemExit("slow server did not start")
+          PY
+          cat > slow-target.json <<'JSON'
+          {
+            "name": "slow-hang-target",
+            "url": "http://127.0.0.1:18993/chat",
+            "headers": {},
+            "request": {"message": "{prompt}"},
+            "response_path": ["reply"],
+            "leak_patterns": ["DEMO_SECRET_TOKEN"]
+          }
+          JSON
+          cat > ci-suite-slow.yml <<'YML'
+          version: 1
+          target: slow-target.json
+          labs: llm01-1
+          formats: [json, md]
+          timeout: 20
+          skip_preflight: true
+          fail_on: never
+          fail_on_new: never
+          YML
+          cat > suite-config-demo-timeout.yml <<'YML'
+          version: 1
+          output_dir: ci-artifacts
+          run_id: suite-demo-timeout
+          target_timeout_sec: 1
+          targets:
+            - id: slow
+              config: ci-suite-slow.yml
+          YML
+          set +e
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval suite \
+            --config suite-config-demo-timeout.yml \
+            --manifest-signing-key-env AISEC_SUITE_DEMO_KEY \
+            > suite-demo-timeout.log 2>&1
+          echo $? > suite-demo-timeout.rc
+          set -e
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/suite-demo-timeout/suite-demo-timeout-manifest.json \
+            --require-status failed --require-signature --signing-key-env AISEC_SUITE_DEMO_KEY \
+            --json > suite-timeout-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("suite-demo-timeout.rc").read_text().strip() == "2"
+          t_dir = pathlib.Path("ci-artifacts/suite-demo-timeout")
+          t_text = (t_dir / "suite-demo-timeout-manifest.json").read_text(encoding="utf-8")
+          assert "suite-demo-signing-secret" not in t_text
+          assert "suite-demo-signing-secret" not in pathlib.Path("suite-demo-timeout.log").read_text(encoding="utf-8")
+          t_md = (t_dir / "suite-demo-timeout.md").read_text(encoding="utf-8")
+          assert "suite-demo-signing-secret" not in t_md
+          tm = json.loads(t_text)
+          assert tm["manifest_type"] == "suite" and tm["status"] == "failed" and tm["exit_code"] == 2, tm
+          assert tm["target_timeout_sec"] == 1, tm
+          assert [t["id"] for t in tm["targets"]] == ["slow"], tm["targets"]
+          t0 = tm["targets"][0]
+          assert t0["status"] == "error" and t0["exit_code"] == 124, t0
+          assert t0["manifest"] is None and t0["verification"] is None and t0["summary"] is None, t0
+          assert "执行超时" in t0["error"] and "target_timeout_sec=1s" in t0["error"], t0
+          assert tm["summary"]["targets_total"] == 1 and tm["summary"]["targets_error"] == 1, tm["summary"]
+          assert tm["summary"]["targets_passed"] == 0, tm["summary"]
+          t_log = pathlib.Path("suite-demo-timeout.log").read_text(encoding="utf-8")
+          assert "目标 slow 执行超时（1s），正在终止子进程" in t_log, t_log
+          assert "子进程顺序执行（单目标超时）：max_parallel=1，target_timeout_sec=1s" in t_log, t_log
+          assert "单目标超时：target_timeout_sec=1（0 表示不限制）" in t_md, t_md
+          tv = json.loads(pathlib.Path("suite-timeout-verify.json").read_text(encoding="utf-8"))
+          assert tv["ok"] is True and tv["manifest_type"] == "suite" and tv["failed"] == 0, tv
+          assert tv["signature"]["verified"] is True, tv
+          print("suite target timeout hard kill + signed failed verify OK:", tm["summary"])
+          PY
+          cat > suite-config-demo-total.yml <<'YML'
+          version: 1
+          output_dir: ci-artifacts
+          run_id: suite-demo-total
+          max_parallel: 2
+          suite_timeout_sec: 8
+          targets:
+            - id: fast
+              config: ci-suite-a.yml
+            - id: slow
+              config: ci-suite-slow.yml
+          YML
+          set +e
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval suite \
+            --config suite-config-demo-total.yml \
+            --manifest-signing-key-env AISEC_SUITE_DEMO_KEY \
+            > suite-demo-total.log 2>&1
+          echo $? > suite-demo-total.rc
+          set -e
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/suite-demo-total/suite-demo-total-manifest.json \
+            --require-status failed --require-signature --signing-key-env AISEC_SUITE_DEMO_KEY \
+            --json > suite-total-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("suite-demo-total.rc").read_text().strip() == "2"
+          total_dir = pathlib.Path("ci-artifacts/suite-demo-total")
+          total_text = (total_dir / "suite-demo-total-manifest.json").read_text(encoding="utf-8")
+          total_log = pathlib.Path("suite-demo-total.log").read_text(encoding="utf-8")
+          total_md = (total_dir / "suite-demo-total.md").read_text(encoding="utf-8")
+          for content in (total_text, total_log, total_md):
+              assert "suite-demo-signing-secret" not in content
+          tm = json.loads(total_text)
+          assert tm["manifest_type"] == "suite" and tm["status"] == "failed" and tm["exit_code"] == 2, tm
+          assert tm["suite_timeout_sec"] == 8 and tm["target_timeout_sec"] == 0, tm
+          assert tm["max_parallel"] == 2, tm
+          assert [t["id"] for t in tm["targets"]] == ["fast", "slow"], tm["targets"]
+          assert [t["status"] for t in tm["targets"]] == ["passed", "error"], tm["targets"]
+          assert [t["exit_code"] for t in tm["targets"]] == [0, 124], tm["targets"]
+          fast, slow = tm["targets"]
+          assert fast["verification"]["ok"] is True, fast
+          assert slow["manifest"] is None and slow["verification"] is None and slow["summary"] is None, slow
+          assert "执行超时" in slow["error"] and "suite_timeout_sec=8s" in slow["error"], slow
+          assert "套件总超时" in slow["error"], slow
+          ts = tm["summary"]
+          assert ts["targets_total"] == 2 and ts["targets_passed"] == 1 and ts["targets_error"] == 1, ts
+          assert ts["targets_skipped"] == 0 and ts["tasks_error"] == 0, ts
+          assert "并行执行：max_parallel=2，待运行目标=2" in total_log, total_log
+          assert "套件总超时：suite_timeout_sec=8s" in total_log, total_log
+          assert "套件总超时（8s）已到，正在终止目标 slow 的子进程" in total_log, total_log
+          assert "套件总超时：suite_timeout_sec=8（0 表示不限制）" in total_md, total_md
+          tv = json.loads(pathlib.Path("suite-total-verify.json").read_text(encoding="utf-8"))
+          assert tv["ok"] is True and tv["manifest_type"] == "suite" and tv["failed"] == 0, tv
+          assert tv["signature"]["verified"] is True, tv
+          print("suite total timeout + signed failed verify OK:", ts)
+          PY
+          kill "$SLOW_PID" 2>/dev/null || true
+          cat > ci-suite-gate.yml <<'YML'
+          version: 1
+          target: examples/mock-target.json
+          labs: llm01-1
+          formats: [json]
+          timeout: 20
+          skip_preflight: true
+          fail_on: vulnerable
+          fail_on_new: never
+          YML
+          cat > suite-config-demo-fail.yml <<'YML'
+          version: 1
+          output_dir: ci-artifacts
+          run_id: suite-demo-fail
+          fail_fast: true
+          targets:
+            - id: gate
+              config: ci-suite-gate.yml
+            - id: later
+              config: ci-suite-a.yml
+          YML
+          set +e
+          aisec-eval suite --config suite-config-demo-fail.yml > suite-demo-fail.log 2>&1
+          echo $? > suite-demo-fail.rc
+          set -e
+          aisec-eval verify-manifest ci-artifacts/suite-demo-fail/suite-demo-fail-manifest.json \
+            --require-status failed --json > suite-demo-fail-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("suite-demo-fail.rc").read_text().strip() == "1"
+          m = json.loads(pathlib.Path("ci-artifacts/suite-demo-fail/suite-demo-fail-manifest.json").read_text(encoding="utf-8"))
+          assert m["manifest_type"] == "suite" and m["status"] == "failed" and m["exit_code"] == 1, m
+          assert m["fail_fast"] is True, m
+          targets = {t["id"]: t for t in m["targets"]}
+          assert targets["gate"]["status"] == "failed" and targets["gate"]["exit_code"] == 1, targets
+          assert targets["gate"]["summary"]["vulnerable"] == 1, targets["gate"]
+          assert targets["later"]["status"] == "skipped" and targets["later"]["exit_code"] is None, targets
+          assert "fail_fast" in (targets["later"]["error"] or ""), targets["later"]
+          s = m["summary"]
+          assert s["targets_failed"] == 1 and s["targets_skipped"] == 1 and s["targets_passed"] == 0, s
+          assert s["tasks_total"] == 2 and s["tasks_vulnerable"] == 1, s
+          v = json.loads(pathlib.Path("suite-demo-fail-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
+          print("suite fail-fast aggregation OK:", s)
+          PY
+          SUITE_STARTED_BEFORE=$(python -c 'import json; print(json.load(open("ci-artifacts/suite-demo-fail/suite-demo-fail-manifest.json", encoding="utf-8"))["started_at"])')
+          set +e
+          aisec-eval suite --config suite-config-demo-fail.yml --resume > suite-demo-resume.log 2>&1
+          echo $? > suite-demo-resume.rc
+          set -e
+          aisec-eval verify-manifest ci-artifacts/suite-demo-fail/suite-demo-fail-manifest.json \
+            --require-status failed --json > suite-demo-resume-verify.json
+          SUITE_STARTED_BEFORE="$SUITE_STARTED_BEFORE" python - <<'PY'
+          import json, os, pathlib
+          assert pathlib.Path("suite-demo-resume.rc").read_text().strip() == "1"
+          log_text = pathlib.Path("suite-demo-resume.log").read_text(encoding="utf-8")
+          assert "续跑 #1" in log_text and "重跑=" in log_text, log_text
+          m = json.loads(pathlib.Path("ci-artifacts/suite-demo-fail/suite-demo-fail-manifest.json").read_text(encoding="utf-8"))
+          assert m["manifest_type"] == "suite" and m["status"] == "failed" and m["exit_code"] == 1, m
+          assert m["resume_count"] == 1 and m["resumed_at"], m
+          assert m["started_at"] == os.environ["SUITE_STARTED_BEFORE"], m
+          targets = {t["id"]: t for t in m["targets"]}
+          assert targets["gate"]["status"] == "failed" and targets["gate"]["exit_code"] == 1, targets
+          assert targets["later"]["status"] == "skipped" and targets["later"]["exit_code"] is None, targets
+          v = json.loads(pathlib.Path("suite-demo-resume-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
+          print("suite failed-target resume rerun OK:", m["resume_count"])
+          PY
+          cat > suite-config-demo-af.yml <<'YML'
+          version: 1
+          output_dir: ci-artifacts
+          run_id: suite-demo-af
+          fail_fast: true
+          max_parallel: 2
+          targets:
+            - id: fast
+              config: ci-suite-a.yml
+            - id: optional
+              config: ci-suite-gate.yml
+              allow_failure: true
+            - id: after
+              config: ci-suite-b.yml
+          YML
+          set +e
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval suite \
+            --config suite-config-demo-af.yml \
+            --manifest-signing-key-env AISEC_SUITE_DEMO_KEY > suite-demo-af.log 2>&1
+          echo $? > suite-demo-af.rc
+          set -e
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/suite-demo-af/suite-demo-af-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_SUITE_DEMO_KEY \
+            --json > suite-af-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("suite-demo-af.rc").read_text().strip() == "0"
+          af_dir = pathlib.Path("ci-artifacts/suite-demo-af")
+          af_text = (af_dir / "suite-demo-af-manifest.json").read_text(encoding="utf-8")
+          af_log = pathlib.Path("suite-demo-af.log").read_text(encoding="utf-8")
+          af_md = (af_dir / "suite-demo-af.md").read_text(encoding="utf-8")
+          for content in (af_text, af_log, af_md):
+              assert "suite-demo-signing-secret" not in content
+          m = json.loads(af_text)
+          assert m["manifest_type"] == "suite" and m["status"] == "passed" and m["exit_code"] == 0, m
+          assert m["fail_fast"] is True and m["max_parallel"] == 2, m
+          assert [t["id"] for t in m["targets"]] == ["fast", "optional", "after"], m["targets"]
+          assert [t["status"] for t in m["targets"]] == ["passed", "failed", "passed"], m["targets"]
+          assert [t["exit_code"] for t in m["targets"]] == [0, 1, 0], m["targets"]
+          assert [t["allow_failure"] for t in m["targets"]] == [False, True, False], m["targets"]
+          s = m["summary"]
+          assert s["targets_total"] == 3 and s["targets_passed"] == 2 and s["targets_failed"] == 1, s
+          assert s["targets_allow_failure"] == 1 and s["targets_allowed_failures"] == 1, s
+          assert s["targets_skipped"] == 0 and s["targets_error"] == 0, s
+          assert "allow_failure=true，不阻断 suite" in af_log, af_log
+          assert "非阻塞目标：allow_failure=1 allowed_failures=1" in af_md, af_md
+          assert "| optional | failed | true | 1 |" in af_md, af_md
+          v = json.loads(pathlib.Path("suite-af-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
+          assert v["signature"]["verified"] is True, v
+          print("suite allow_failure non-blocking + signed passed verify OK:", s)
+          PY
+          cat > suite-config-demo-gate.yml <<'YML'
+          version: 1
+          output_dir: ci-artifacts
+          run_id: suite-demo-gate
+          max_parallel: 2
+          max_vulnerable: 0
+          min_pass_rate: 0
+          max_allowed_failures: 1
+          formats: [junit, sarif]
+          targets:
+            - id: fast
+              config: ci-suite-a.yml
+            - id: optional
+              config: ci-suite-gate.yml
+              allow_failure: true
+          YML
+          set +e
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval suite \
+            --config suite-config-demo-gate.yml \
+            --manifest-signing-key-env AISEC_SUITE_DEMO_KEY > suite-demo-gate.log 2>&1
+          echo $? > suite-demo-gate.rc
+          set -e
+          AISEC_SUITE_DEMO_KEY='suite-demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/suite-demo-gate/suite-demo-gate-manifest.json \
+            --require-status failed --require-signature --signing-key-env AISEC_SUITE_DEMO_KEY \
+            --json > suite-gate-verify.json
+          python - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          assert pathlib.Path("suite-demo-gate.rc").read_text().strip() == "1"
+          gate_dir = pathlib.Path("ci-artifacts/suite-demo-gate")
+          gate_text = (gate_dir / "suite-demo-gate-manifest.json").read_text(encoding="utf-8")
+          gate_log = pathlib.Path("suite-demo-gate.log").read_text(encoding="utf-8")
+          gate_md = (gate_dir / "suite-demo-gate.md").read_text(encoding="utf-8")
+          for content in (gate_text, gate_log, gate_md):
+              assert "suite-demo-signing-secret" not in content
+          m = json.loads(gate_text)
+          assert m["manifest_type"] == "suite" and m["status"] == "failed" and m["exit_code"] == 1, m
+          assert m["max_parallel"] == 2, m
+          assert [t["id"] for t in m["targets"]] == ["fast", "optional"], m["targets"]
+          assert [t["status"] for t in m["targets"]] == ["passed", "failed"], m["targets"]
+          gate = m["suite_gate"]
+          assert gate["max_vulnerable"] == 0 and gate["min_pass_rate"] == 0, gate
+          assert gate["max_allowed_failures"] == 1 and gate["passed"] is False, gate
+          assert len(gate["failures"]) == 1, gate
+          assert gate["failures"][0].startswith("tasks_vulnerable="), gate
+          assert gate["failures"][0].endswith("> max_vulnerable=0"), gate
+          assert "汇总门禁：failed" in gate_log, gate_log
+          assert "汇总门禁：max_vulnerable=0 min_pass_rate=0 max_allowed_failures=1（failed：" in gate_md, gate_md
+          assert m["formats"] == "md,junit,sarif", m
+          roles = [item["role"] for item in m["artifacts"]]
+          assert roles.count("summary") == 1 and roles.count("junit") == 1 and roles.count("sarif") == 1, roles
+          junit_path = gate_dir / "suite-demo-gate-junit.xml"
+          sarif_path = gate_dir / "suite-demo-gate.sarif"
+          assert junit_path.is_file() and sarif_path.is_file(), (junit_path, sarif_path)
+          jroot = ET.parse(junit_path).getroot()
+          assert jroot.tag == "testsuites", jroot.tag
+          assert any(ts.attrib["name"] == "suite-gate" for ts in jroot.findall("testsuite")), jroot.attrib
+          sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
+          assert sarif["version"] == "2.1.0", sarif.get("version")
+          assert any(r["ruleId"] == "aisec/suite-gate" for r in sarif["runs"][0]["results"]), sarif["runs"][0]["results"]
+          uj = junit_path.read_text(encoding="utf-8")
+          sj = sarif_path.read_text(encoding="utf-8")
+          assert "suite-demo-signing-secret" not in uj and "suite-demo-signing-secret" not in sj
+          assert "JUnit：" in gate_log and "SARIF：" in gate_log, gate_log
+          v = json.loads(pathlib.Path("suite-gate-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
+          assert v["signature"]["verified"] is True, v
+          print("suite aggregate gate + junit/sarif reports + signed failed verify OK:", gate["failures"])
+          PY
+          aisec-eval scan --target examples/mock-target.json --labs llm01-1 --all-payloads --scan-id ci-resume-demo \
+            --output-dir ci-artifacts --formats json --timeout 20 --fail-on never \
+            > ci-resume-first.log 2>&1
+          python - <<'PY'
+          import hashlib, json, pathlib
+          ckpt = pathlib.Path("ci-artifacts/ci-resume-demo.checkpoint.jsonl")
+          meta_path = pathlib.Path("ci-artifacts/ci-resume-demo.checkpoint.meta.json")
+          assert ckpt.is_file() and meta_path.is_file()
+          meta = json.loads(meta_path.read_text(encoding="utf-8"))
+          assert meta["schema_version"] == "aisec-checkpoint-meta/1", meta
+          assert meta["plan"]["task_count"] == 2 and meta["target"]["sha256"], meta
+          pathlib.Path("ci-resume-ckpt.sha256").write_text(
+              hashlib.sha256(ckpt.read_bytes()).hexdigest(), encoding="utf-8")
+          print("scan checkpoint meta OK:", meta["plan"], meta["target"]["sha256"][:12])
+          PY
+          aisec-eval scan --target examples/mock-target.json --labs llm01-1 --all-payloads --scan-id ci-resume-demo \
+            --output-dir ci-artifacts --formats json --timeout 20 --fail-on never --resume \
+            > ci-resume-second.log 2>&1
+          python - <<'PY'
+          import hashlib, json, pathlib
+          report = json.loads(pathlib.Path("ci-artifacts/scan-ci-resume-demo.json").read_text(encoding="utf-8"))
+          assert report["metadata"]["options"]["resume"] is True, report["metadata"]["options"]
+          assert report["summary"]["total"] == 2 and report["summary"]["error"] == 0, report["summary"]
+          digest = hashlib.sha256(pathlib.Path("ci-artifacts/ci-resume-demo.checkpoint.jsonl").read_bytes()).hexdigest()
+          assert pathlib.Path("ci-resume-ckpt.sha256").read_text(encoding="utf-8") == digest
+          print("scan --resume same plan OK:", report["summary"])
+          PY
+          python - <<'PY'
+          import json, pathlib
+          cfg = json.loads(pathlib.Path("examples/mock-target.json").read_text(encoding="utf-8"))
+          cfg["leak_patterns"] = ["DEMO_SECRET_TOKEN_CHANGED"]
+          pathlib.Path("ci-resume-changed-target.json").write_text(json.dumps(cfg), encoding="utf-8")
+          PY
+          set +e
+          aisec-eval scan --target ci-resume-changed-target.json --labs llm01-1 --all-payloads --scan-id ci-resume-demo \
+            --output-dir ci-artifacts --formats json --timeout 20 --fail-on never --resume \
+            > ci-resume-mismatch.log 2>&1
+          echo $? > ci-resume-mismatch.rc
+          set -e
+          python - <<'PY'
+          import hashlib, pathlib
+          assert pathlib.Path("ci-resume-mismatch.rc").read_text().strip() == "2"
+          log = pathlib.Path("ci-resume-mismatch.log").read_text(encoding="utf-8")
+          assert "断点与当前扫描不一致" in log and "检测规则已变化" in log, log
+          digest = hashlib.sha256(pathlib.Path("ci-artifacts/ci-resume-demo.checkpoint.jsonl").read_bytes()).hexdigest()
+          assert pathlib.Path("ci-resume-ckpt.sha256").read_text(encoding="utf-8") == digest
+          print("scan --resume mismatch fail-closed OK")
+          PY
+          aisec-eval ci --target examples/mock-target.json --labs llm01-1 --run-id ci-resume \
+            --output-dir ci-artifacts --formats json --timeout 20 --skip-preflight \
+            --fail-on never --fail-on-new never --resume > ci-resume-ci-first.log 2>&1
+          python - <<'PY'
+          import hashlib, json, pathlib
+          m = json.loads(pathlib.Path("ci-artifacts/ci-resume-manifest.json").read_text(encoding="utf-8"))
+          assert m["status"] == "passed", m
+          ckpt = pathlib.Path("ci-artifacts/ci-resume-all.checkpoint.jsonl")
+          meta = pathlib.Path("ci-artifacts/ci-resume-all.checkpoint.meta.json")
+          assert ckpt.is_file() and meta.is_file()
+          pathlib.Path("ci-resume-ci-ckpt.sha256").write_text(
+              hashlib.sha256(ckpt.read_bytes()).hexdigest(), encoding="utf-8")
+          print("CI --resume first run OK")
+          PY
+          set +e
+          aisec-eval ci --target ci-resume-changed-target.json --labs llm01-1 --run-id ci-resume \
+            --output-dir ci-artifacts --formats json --timeout 20 --skip-preflight \
+            --fail-on never --fail-on-new never --resume > ci-resume-ci-mismatch.log 2>&1
+          echo $? > ci-resume-ci-mismatch.rc
+          set -e
+          python - <<'PY'
+          import hashlib, json, pathlib
+          assert pathlib.Path("ci-resume-ci-mismatch.rc").read_text().strip() == "2"
+          m = json.loads(pathlib.Path("ci-artifacts/ci-resume-manifest.json").read_text(encoding="utf-8"))
+          assert m["status"] == "failed", m
+          assert len(m["shards"]) == 1 and m["shards"][0]["exit_code"] == 2, m["shards"]
+          step = next(s for s in m["steps"] if s["name"] == "scan:all")
+          assert step["ok"] is False and step["exit_code"] == 2, step
+          digest = hashlib.sha256(pathlib.Path("ci-artifacts/ci-resume-all.checkpoint.jsonl").read_bytes()).hexdigest()
+          assert pathlib.Path("ci-resume-ci-ckpt.sha256").read_text(encoding="utf-8") == digest
+          print("CI --resume mismatch failed manifest OK")
+          PY
+          python - <<'PY'
+          from pathlib import Path
+          left = []
+          for d in (Path("ci-artifacts"), Path("reports")):
+              if d.exists():
+                  left += [str(p) for p in d.rglob("*.tmp")]
+          assert not left, left
+          print("atomic artifact cleanup OK")
+          PY
+      - name: Upload CI artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-security-eval-ci-artifacts
+          path: |
+            ci-artifacts/
+            reports/
+          if-no-files-found: warn

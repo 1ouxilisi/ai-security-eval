@@ -1,0 +1,12 @@
+# CI 风险豁免示例：已接受风险必须写清 reason / expires；过期、未知实验或格式错误会让 ci 直接返回 2。
+# 支持两种定位方式：
+#   1) key: "surface:lab_id#pN"（精确到某条 payload）
+#   2) lab_id + 可选 surface / payload_index（整数或 "*"）+ 可选 verdict（VULNERABLE / ERROR / "*"）
+waivers:
+  - id: accepted-llm01-1
+    lab_id: llm01-1
+    payload_index: "*"
+    verdict: VULNERABLE
+    reason: "已登记风险 SEC-123，等待 2027Q1 模型升级修复"
+    owner: "security-team"
+    expires: "2027-03-31"

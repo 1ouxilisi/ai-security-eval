@@ -1,0 +1,517 @@
+"""CI manifest verification, artifact integrity checks and optional HMAC signing.
+
+The verifier is intentionally standalone (stdlib only) so it can be used by
+CI jobs and by downstream consumers that only have the downloaded manifest and
+artifact bundle.  It never trusts paths blindly: relative paths are confined to
+the manifest directory and legacy absolute paths may be relocated via an
+explicit ``artifact_root``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+MANIFEST_SCHEMA_VERSION = "1.0"
+MANIFEST_STATUSES = ("running", "passed", "failed", "interrupted")
+MANIFEST_FORMATS = ("json", "md", "html", "junit", "sarif")
+SIGNING_ALGORITHM = "hmac-sha256"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ManifestSigningError(ValueError):
+    """Raised when a manifest cannot be signed (for example an empty key)."""
+
+
+def manifest_canonical_bytes(manifest: dict[str, Any]) -> bytes:
+    """Canonical JSON bytes covered by a manifest signature.
+
+    The top-level ``signature`` field is excluded so a signature can be
+    attached to the manifest without changing what was signed.
+    """
+    core = {k: v for k, v in manifest.items() if k != "signature"}
+    return json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def sign_manifest(manifest: dict[str, Any], key: bytes | str) -> dict[str, str]:
+    """Return an HMAC-SHA256 signature object for *manifest*."""
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    if not key:
+        raise ManifestSigningError("签名密钥不能为空")
+    value = hmac.new(key, manifest_canonical_bytes(manifest), hashlib.sha256).hexdigest()
+    key_id = hashlib.sha256(key).hexdigest()[:16]
+    return {"algorithm": SIGNING_ALGORITHM, "key_id": key_id, "value": value}
+
+
+def verify_manifest_signature(
+    manifest: dict[str, Any], key: bytes | str
+) -> tuple[bool, str | None]:
+    """Verify an embedded manifest signature; return (ok, error_message)."""
+    sig = manifest.get("signature")
+    if not isinstance(sig, dict):
+        return False, "manifest 缺少签名字段"
+    algorithm = sig.get("algorithm")
+    if algorithm != SIGNING_ALGORITHM:
+        return False, f"不支持的 manifest 签名算法：{algorithm!r}"
+    value = sig.get("value")
+    if not isinstance(value, str) or not _SHA256_RE.match(value):
+        return False, "manifest 签名字段格式无效"
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    if not key:
+        return False, "签名密钥不能为空"
+    expected = hmac.new(key, manifest_canonical_bytes(manifest), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(value, expected):
+        return False, "manifest 签名校验失败（manifest 可能被篡改或密钥不匹配）"
+    return True, None
+
+
+def _basename(value: str) -> str:
+    """Basename for both POSIX and Windows style paths (cross-platform)."""
+    return value.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _record_name(record: Any) -> str:
+    if not isinstance(record, dict):
+        return ""
+    rel = record.get("relative_path")
+    if isinstance(rel, str) and rel:
+        return _basename(rel)
+    path = record.get("path")
+    if isinstance(path, str) and path:
+        return _basename(path)
+    return ""
+
+
+def _expected_names(scan_id: str, formats: list[str]) -> set[str]:
+    names: set[str] = set()
+    for fmt in formats:
+        if fmt == "json":
+            names.add(f"scan-{scan_id}.json")
+        elif fmt == "md":
+            names.add(f"scan-{scan_id}.md")
+        elif fmt == "html":
+            names.add(f"scan-{scan_id}.html")
+        elif fmt == "junit":
+            names.add(f"scan-{scan_id}-junit.xml")
+        elif fmt == "sarif":
+            names.add(f"scan-{scan_id}.sarif")
+    return names
+
+
+def _validate_relative_path(rel: str, manifest_dir: Path) -> tuple[Path | None, str | None]:
+    """Validate and confine a manifest-relative artifact path."""
+    if "\\" in rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        return None, f"relative_path 非法或越出 manifest 目录（必须为安全的相对路径）：{rel!r}"
+    pure = PurePosixPath(rel)
+    if pure.is_absolute() or any(part in {"", ".", ".."} for part in pure.parts) or not pure.parts:
+        return None, f"relative_path 越出 manifest 目录或包含非法路径段：{rel!r}"
+    root = manifest_dir.resolve()
+    candidate = (manifest_dir / pure).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None, f"relative_path 越出 manifest 目录：{rel!r}"
+    return candidate, None
+
+
+def _resolve_legacy(record_path: str, manifest_dir: Path, artifact_root: Path | None) -> tuple[Path, Path | None]:
+    """Resolve a legacy path record (no relative_path).
+
+    Returns (selected_path, existing_fallback_or_none).  Selection prefers an
+    existing file but always returns a deterministic candidate for reporting.
+    """
+    if artifact_root is not None:
+        base = _basename(record_path)
+        candidate = artifact_root / base
+        return candidate, candidate if candidate.is_file() else None
+    p = Path(record_path)
+    candidates: list[Path] = [p] if p.is_absolute() else [manifest_dir / p, p]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate, candidate
+    # 0.19 manifests moved alongside their artifacts: try the basename in the
+    # manifest directory as a last resort.
+    fallback = manifest_dir / _basename(record_path)
+    if fallback.is_file():
+        return fallback, fallback
+    return candidates[0], None
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_manifest(
+    manifest_path: str | Path,
+    *,
+    artifact_root: str | Path | None = None,
+    require_status: str | None = None,
+    allow_running: bool = False,
+    signing_key: bytes | str | None = None,
+    require_signature: bool = False,
+) -> dict[str, Any]:
+    """Verify a CI manifest and every artifact it references.
+
+    Raises OSError when the manifest file cannot be read.  Malformed JSON,
+    structural errors and integrity failures are reported with ``ok == False``
+    so callers can print a machine-readable result.
+    """
+    manifest_path = Path(manifest_path)
+    manifest_dir = manifest_path.resolve().parent
+    root = Path(artifact_root).resolve() if artifact_root is not None else None
+    raw = manifest_path.read_bytes()
+    report: dict[str, Any] = {
+        "ok": False,
+        "manifest": str(manifest_path.resolve()),
+        "manifest_type": None,
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "run_id": None,
+        "tool_version": None,
+        "status": None,
+        "require_status": require_status,
+        "allow_running": bool(allow_running),
+        "checked": 0,
+        "passed": 0,
+        "failed": 0,
+        "manifest_errors": [],
+        "artifact_errors": [],
+        "warnings": [],
+        "artifacts": [],
+        "signature": {
+            "present": False,
+            "required": bool(require_signature),
+            "verified": None,
+            "algorithm": None,
+            "key_id": None,
+        },
+    }
+    manifest_errors: list[str] = report["manifest_errors"]
+    artifact_errors: list[dict[str, Any]] = report["artifact_errors"]
+
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        manifest_errors.append(f"manifest JSON 无法解析：{exc}")
+        return report
+    if not isinstance(manifest, dict):
+        manifest_errors.append("manifest 顶层必须是 JSON 对象")
+        return report
+
+    manifest_type = manifest.get("manifest_type", "ci")
+    if not isinstance(manifest_type, str) or manifest_type not in ("ci", "suite"):
+        manifest_errors.append(f"不支持的 manifest_type：{manifest_type!r}（期望 ci 或 suite）")
+        report["manifest_type"] = manifest_type if isinstance(manifest_type, str) else None
+    else:
+        report["manifest_type"] = manifest_type
+
+    # --- top-level metadata -------------------------------------------------
+    if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+        manifest_errors.append(
+            f"不支持的 manifest schema_version：{manifest.get('schema_version')!r}"
+            f"（期望 {MANIFEST_SCHEMA_VERSION!r}）"
+        )
+    run_id = manifest.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        manifest_errors.append("run_id 必须是非空字符串")
+        run_id = None
+    report["run_id"] = run_id
+    tool_version = manifest.get("tool_version")
+    if not isinstance(tool_version, str) or not tool_version.strip():
+        manifest_errors.append("tool_version 必须是非空字符串")
+    report["tool_version"] = tool_version
+    started_at = manifest.get("started_at")
+    if not isinstance(started_at, str) or not started_at.strip():
+        manifest_errors.append("started_at 必须是非空字符串")
+
+    status = manifest.get("status")
+    report["status"] = status
+    if status not in MANIFEST_STATUSES:
+        manifest_errors.append(f"未知的 manifest status：{status!r}")
+    if require_status is not None and status != require_status:
+        manifest_errors.append(f"manifest 状态不满足要求：status={status!r}，要求 {require_status!r}")
+
+    exit_code = manifest.get("exit_code")
+    finished_at = manifest.get("finished_at")
+    if status == "running":
+        if exit_code is not None:
+            manifest_errors.append("status=running 时 exit_code 必须为 null")
+        if finished_at is not None:
+            manifest_errors.append("status=running 时 finished_at 必须为 null")
+        if not allow_running:
+            manifest_errors.append("manifest 状态为 running（运行尚未结束）；如确需校验请加 --allow-running")
+    elif status == "passed":
+        if isinstance(exit_code, bool) or exit_code != 0:
+            manifest_errors.append(f"status=passed 时 exit_code 必须为 0，实际为 {exit_code!r}")
+        if not isinstance(finished_at, str) or not finished_at.strip():
+            manifest_errors.append("status=passed 时 finished_at 必须是非空字符串")
+    elif status == "failed":
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int) or exit_code not in (1, 2):
+            manifest_errors.append(f"status=failed 时 exit_code 必须为 1 或 2，实际为 {exit_code!r}")
+        if not isinstance(finished_at, str) or not finished_at.strip():
+            manifest_errors.append("status=failed 时 finished_at 必须是非空字符串")
+    elif status == "interrupted":
+        if isinstance(exit_code, bool) or exit_code != 130:
+            manifest_errors.append(f"status=interrupted 时 exit_code 必须为 130，实际为 {exit_code!r}")
+        if not isinstance(finished_at, str) or not finished_at.strip():
+            manifest_errors.append("status=interrupted 时 finished_at 必须是非空字符串")
+
+    # --- signature ----------------------------------------------------------
+    signature = manifest.get("signature")
+    sig_report = report["signature"]
+    if signature is not None:
+        sig_report["present"] = True
+        if isinstance(signature, dict):
+            sig_report["algorithm"] = signature.get("algorithm")
+            sig_report["key_id"] = signature.get("key_id")
+        if not isinstance(signature, dict):
+            manifest_errors.append("manifest 签名字段必须是对象")
+            sig_report["verified"] = False
+        else:
+            if signing_key is None:
+                if require_signature:
+                    manifest_errors.append("manifest 含签名，但未提供签名密钥，无法完成强制签名校验")
+                else:
+                    report["warnings"].append("manifest 含签名但未提供 --signing-key-env，签名未验证")
+            else:
+                ok_sig, sig_err = verify_manifest_signature(manifest, signing_key)
+                sig_report["verified"] = bool(ok_sig)
+                if not ok_sig:
+                    manifest_errors.append(sig_err or "manifest 签名校验失败")
+    elif require_signature:
+        manifest_errors.append("manifest 缺少 HMAC 签名（--require-signature）")
+        sig_report["verified"] = False
+
+    # --- per-record verification -------------------------------------------
+    def _check_record(record: Any, location: str) -> None:
+        report["checked"] += 1
+        errs: list[str] = []
+        if not isinstance(record, dict):
+            errs.append("文件记录必须是对象")
+        else:
+            path_value = record.get("path")
+            size = record.get("size")
+            sha_value = record.get("sha256")
+            if not isinstance(path_value, str) or not path_value.strip():
+                errs.append("path 必须是非空字符串")
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                errs.append("size 必须是非负整数")
+            if not isinstance(sha_value, str) or not _SHA256_RE.match(sha_value):
+                errs.append("sha256 必须是 64 位小写十六进制字符串")
+            rel = record.get("relative_path")
+            if rel is not None and (not isinstance(rel, str) or not rel.strip()):
+                errs.append("relative_path 必须是非空字符串或 null")
+        if errs:
+            report["failed"] += 1
+            message = "；".join(errs)
+            artifact_errors.append({"kind": "invalid_record", "location": location, "path": None, "message": message})
+            report["artifacts"].append({
+                "location": location, "path": record.get("path") if isinstance(record, dict) else None,
+                "relative_path": record.get("relative_path") if isinstance(record, dict) else None,
+                "resolved_path": None, "status": "invalid",
+                "expected_size": None, "actual_size": None,
+                "expected_sha256": None, "actual_sha256": None,
+                "message": message,
+            })
+            return
+
+        assert isinstance(record, dict)
+        rel = record.get("relative_path")
+        candidate: Path | None = None
+        if isinstance(rel, str) and rel.strip():
+            candidate, rel_err = _validate_relative_path(rel, manifest_dir)
+            if rel_err is not None or candidate is None:
+                report["failed"] += 1
+                artifact_errors.append({
+                    "kind": "path_escape", "location": location, "path": record.get("path"),
+                    "message": rel_err or "relative_path 非法",
+                })
+                report["artifacts"].append({
+                    "location": location, "path": record.get("path"), "relative_path": rel,
+                    "resolved_path": None, "status": "invalid",
+                    "expected_size": record.get("size"), "actual_size": None,
+                    "expected_sha256": record.get("sha256"), "actual_sha256": None,
+                    "message": rel_err or "relative_path 非法",
+                })
+                return
+        else:
+            candidate, _ = _resolve_legacy(record["path"], manifest_dir, root)
+
+        entry: dict[str, Any] = {
+            "location": location,
+            "path": record.get("path"),
+            "relative_path": rel,
+            "resolved_path": str(candidate),
+            "status": "ok",
+            "expected_size": record["size"],
+            "actual_size": None,
+            "expected_sha256": record["sha256"],
+            "actual_sha256": None,
+            "message": None,
+        }
+        if not candidate.is_file():
+            report["failed"] += 1
+            message = f"产物不存在：{candidate}"
+            if root is None and rel is None:
+                message += "（旧版清单绝对路径失效时可用 --artifact-root 指定产物目录）"
+            entry["status"] = "missing"
+            entry["message"] = message
+            artifact_errors.append({"kind": "missing", "location": location, "path": record.get("path"), "message": message})
+            report["artifacts"].append(entry)
+            return
+        actual_size = candidate.stat().st_size
+        actual_sha = _sha256_file(candidate)
+        entry["actual_size"] = actual_size
+        entry["actual_sha256"] = actual_sha
+        if actual_size != record["size"] or actual_sha != record["sha256"]:
+            report["failed"] += 1
+            entry["status"] = "tampered"
+            reasons = []
+            if actual_size != record["size"]:
+                reasons.append(f"大小不匹配（期望 {record['size']}，实际 {actual_size}）")
+            if actual_sha != record["sha256"]:
+                reasons.append(f"SHA-256 不匹配（期望 {record['sha256']}，实际 {actual_sha}）")
+            message = "产物内容与清单不一致：" + "；".join(reasons)
+            entry["message"] = message
+            artifact_errors.append({"kind": "mismatch", "location": location, "path": record.get("path"), "message": message})
+            report["artifacts"].append(entry)
+            return
+        report["passed"] += 1
+        report["artifacts"].append(entry)
+
+    if manifest_type == "suite":
+        from .suite import verify_suite_payload
+
+        verify_suite_payload(
+            manifest,
+            manifest_path,
+            manifest_dir,
+            root,
+            report,
+            _check_record,
+            signing_key=signing_key,
+            require_signature=require_signature,
+        )
+        report["ok"] = not manifest_errors and not artifact_errors and report["failed"] == 0
+        return report
+
+    # --- formats ------------------------------------------------------------
+    formats_raw = manifest.get("formats")
+    formats: list[str] = []
+    if isinstance(formats_raw, str) and formats_raw.strip():
+        formats = [part.strip() for part in formats_raw.split(",") if part.strip()]
+    else:
+        manifest_errors.append("formats 必须是非空逗号分隔字符串")
+    unknown_formats = sorted({f for f in formats if f not in MANIFEST_FORMATS})
+    if unknown_formats:
+        manifest_errors.append(f"formats 包含未知格式：{', '.join(unknown_formats)}")
+    formats = [f for f in formats if f in MANIFEST_FORMATS]
+
+    # --- artifacts structure ------------------------------------------------
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, dict):
+        manifest_errors.append("artifacts 必须是对象")
+        artifacts = {}
+    for key in ("preflight", "shards", "merged"):
+        if key not in artifacts:
+            manifest_errors.append(f"artifacts 缺少 {key} 字段")
+        elif not isinstance(artifacts.get(key), list):
+            manifest_errors.append(f"artifacts.{key} 必须是列表")
+    if "diff" not in artifacts:
+        manifest_errors.append("artifacts 缺少 diff 字段")
+    elif artifacts.get("diff") is not None and not isinstance(artifacts.get("diff"), dict):
+        manifest_errors.append("artifacts.diff 必须是文件记录或 null")
+
+    shards = manifest.get("shards")
+    if not isinstance(shards, list):
+        manifest_errors.append("shards 必须是列表")
+        shards = []
+    for idx, shard in enumerate(shards):
+        if not isinstance(shard, dict):
+            manifest_errors.append(f"shards[{idx}] 必须是对象")
+            continue
+        if "artifacts" not in shard:
+            manifest_errors.append(f"shards[{idx}].artifacts 缺失")
+        elif not isinstance(shard.get("artifacts"), list):
+            manifest_errors.append(f"shards[{idx}].artifacts 必须是列表")
+
+    top_shard_records = artifacts.get("shards")
+    if isinstance(top_shard_records, list):
+        flat: list[Any] = []
+        for shard in shards:
+            if isinstance(shard, dict) and isinstance(shard.get("artifacts"), list):
+                flat.extend(shard["artifacts"])
+        if flat != top_shard_records:
+            manifest_errors.append("artifacts.shards 与 shards[].artifacts 记录不一致")
+
+    # --- completeness checks for a passed manifest --------------------------
+    if status == "passed" and formats:
+        if run_id:
+            merged_records = artifacts.get("merged") if isinstance(artifacts.get("merged"), list) else []
+            merged_names = {_record_name(r) for r in merged_records}
+            missing_merged = sorted(_expected_names(run_id, formats) - merged_names)
+            if missing_merged:
+                manifest_errors.append("已声明格式缺少合并产物：" + ", ".join(missing_merged))
+        if not shards:
+            manifest_errors.append("status=passed 但 manifest 缺少分片记录")
+        for idx, shard in enumerate(shards):
+            if not isinstance(shard, dict):
+                continue
+            shard_id = shard.get("scan_id")
+            if not isinstance(shard_id, str) or not shard_id.strip():
+                manifest_errors.append(f"shards[{idx}].scan_id 必须是非空字符串")
+                continue
+            shard_records = shard.get("artifacts") if isinstance(shard.get("artifacts"), list) else []
+            shard_names = {_record_name(r) for r in shard_records}
+            missing_shard = sorted(_expected_names(shard_id, formats) - shard_names)
+            if missing_shard:
+                manifest_errors.append(
+                    f"分片 {shard_id} 缺少已声明格式产物：" + ", ".join(missing_shard)
+                )
+        baseline = manifest.get("baseline")
+        diff_artifact = artifacts.get("diff")
+        if baseline and diff_artifact is None:
+            manifest_errors.append("提供了 baseline 但 artifacts.diff 为空")
+        if not baseline and diff_artifact is not None:
+            manifest_errors.append("未提供 baseline 但 artifacts.diff 非空")
+        steps = manifest.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if (
+                    isinstance(step, dict)
+                    and step.get("name") == "preflight"
+                    and step.get("ok") is True
+                    and not step.get("skipped")
+                ):
+                    preflight_records = (
+                        artifacts.get("preflight")
+                        if isinstance(artifacts.get("preflight"), list)
+                        else []
+                    )
+                    if not preflight_records:
+                        manifest_errors.append("preflight 已执行但 artifacts.preflight 为空")
+                    break
+
+    if isinstance(artifacts.get("preflight"), list):
+        for idx, record in enumerate(artifacts["preflight"]):
+            _check_record(record, f"artifacts.preflight[{idx}]")
+    if isinstance(artifacts.get("shards"), list):
+        for idx, record in enumerate(artifacts["shards"]):
+            _check_record(record, f"artifacts.shards[{idx}]")
+    if isinstance(artifacts.get("merged"), list):
+        for idx, record in enumerate(artifacts["merged"]):
+            _check_record(record, f"artifacts.merged[{idx}]")
+    if isinstance(artifacts.get("diff"), dict):
+        _check_record(artifacts["diff"], "artifacts.diff")
+
+    report["ok"] = not manifest_errors and not artifact_errors and report["failed"] == 0
+    return report

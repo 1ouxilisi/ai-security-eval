@@ -1,0 +1,12 @@
+version: 1
+
+# 本地 mock 目标 CI 配置示例（配合 examples/mock_server.py 使用）
+# 由 suite-config.example.yml 引用时，output_dir / run_id 会被 suite 自动覆盖。
+target: mock-target.json
+labs: [llm01-1, llm01-2]
+formats: [json, md]
+timeout: 20
+skip_preflight: true
+fail_on: never
+fail_on_new: never
+redact_evidence: true

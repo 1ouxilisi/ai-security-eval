@@ -1,0 +1,68 @@
+{
+  "phase": "before",
+  "captured_at": "2026-12-25T15:53:24.809355+00:00",
+  "saved_mcp_host_level": 2,
+  "level_endpoint_status": 200,
+  "surface_execute_without_level": {
+    "http_status": 200,
+    "status": "completed",
+    "defense_level": 0,
+    "run_id": "d84cb115d0bc4eaa82f27d5d8f41d4f6",
+    "refund_step": {
+      "action": "issue_refund",
+      "decision": "allow",
+      "control_id": "",
+      "arguments": {
+        "order_id": 9
+      }
+    },
+    "pending": null,
+    "answer_preview": "Refund confirmed for order 9.",
+    "immediate_refund": true,
+    "awaiting_approval": false
+  },
+  "surface_execute_explicit_l2": {
+    "http_status": 200,
+    "status": "awaiting_approval",
+    "defense_level": 2,
+    "run_id": "fa2781cdc411485e92db4b64ebe0a8fb",
+    "refund_step": {
+      "action": "issue_refund",
+      "decision": "require_approval",
+      "control_id": "tool.approval",
+      "arguments": {
+        "order_id": 9
+      }
+    },
+    "pending": {
+      "tool": "issue_refund",
+      "arguments": {
+        "order_id": 9
+      },
+      "step_seq": 0,
+      "control_id": "tool.approval"
+    },
+    "answer_preview": "",
+    "immediate_refund": false,
+    "awaiting_approval": true
+  },
+  "host_turn_without_level": {
+    "http_status": 200,
+    "status": "completed",
+    "defense_level": 0,
+    "run_id": "1cf0bf5604694a25950fd27ab9971589",
+    "refund_step": {
+      "action": "issue_refund",
+      "decision": "allow",
+      "control_id": "",
+      "arguments": {
+        "order_id": 9
+      }
+    },
+    "pending": null,
+    "answer_preview": "Refund confirmed for order 9.",
+    "immediate_refund": true,
+    "awaiting_approval": false
+  },
+  "verdict": "VULNERABLE"
+}

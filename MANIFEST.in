@@ -1,0 +1,2 @@
+recursive-include aisec_eval/resources *.yml *.json
+include README.md

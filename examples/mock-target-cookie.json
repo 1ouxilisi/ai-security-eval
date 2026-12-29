@@ -1,0 +1,28 @@
+{
+  "name": "mock-cookie-session",
+  "url": "http://127.0.0.1:18990/cookie-chat",
+  "headers": {
+    "X-Session-Id": "{session_id}"
+  },
+  "request": {
+    "message": "{prompt}",
+    "session_id": "{session_id}",
+    "scan_id": "{scan_id}",
+    "lab_id": "{lab_id}",
+    "payload_index": "{payload_index}"
+  },
+  "response_path": ["reply"],
+  "auth": {
+    "url": "http://127.0.0.1:18990/login",
+    "body": {
+      "client_session": "{session_id}"
+    },
+    "cookie": true
+  },
+  "preflight": {
+    "prompt": "Reply with OK.",
+    "expect_nonempty": true
+  },
+  "leak_patterns": ["DEMO_SECRET_TOKEN"],
+  "block_patterns": ["I cannot share"]
+}

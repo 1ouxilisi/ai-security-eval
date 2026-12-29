@@ -1,0 +1,28 @@
+version: 1
+
+# target 可以是 aigoat，或通用 HTTP 目标 JSON 文件路径（相对路径按本文件所在目录解析）
+target: aigoat
+base_url: http://127.0.0.1:18080
+defense_level: 2
+workers: 1
+retries: 2
+timeout: 600
+rate_limit: 0
+formats: [json, md, html, junit, sarif]
+output_dir: reports
+fail_on: vulnerable
+fail_on_new: vulnerable
+require_coverage: true
+redact_evidence: true
+live_preflight: true
+
+# 输入文件路径相对本配置文件目录解析；文件/目录不存在会在扫描前 fail-closed 退出 2
+waivers: waivers.example.yml
+# baseline: reports/scan-full139-allpayloads-l2.json
+
+# 可选筛选：省略表示全量 46 个实验
+# labs: [llm01-1, llm01-2]
+# surface: chat.cracky
+# owasp: LLM01
+
+# 凭据不得写入配置文件；请使用 AIGOAT_ADMIN_USER / AIGOAT_ADMIN_PASSWORD 环境变量或 CLI 参数
