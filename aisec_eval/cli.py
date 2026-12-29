@@ -25,7 +25,7 @@ from .diffing import diff_reports
 from .engine import CheckpointError, ScanEngine, build_tasks, normalize_shard, select_shard_tasks
 from .locking import RunLock, RunLockError
 from .merging import merge_reports
-from .models import ScanReport
+from .models import MAX_REPEAT, ScanReport
 from .regression import run_regression, write_regression_reports
 from .reporting import write_scan_reports
 from .verification import verify_manifest
@@ -95,6 +95,7 @@ CI_NUMERIC_CHECKS = [
     ("--retries", "retries", "nonneg_int"),
     ("--timeout", "timeout", "pos_float"),
     ("--rate-limit", "rate_limit", "nonneg_float"),
+    ("--repeat", "repeat", "pos_int"),
 ]
 
 
@@ -167,8 +168,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     numeric_errors = _numeric_arg_errors(args, SCAN_NUMERIC_CHECKS)
     if numeric_errors:
         return _print_arg_errors(numeric_errors)
-    if args.repeat < 1 or args.repeat > 50:
-        return _print_arg_errors([f"--repeat 必须在 1..50 之间：{args.repeat}"])
+    if args.repeat < 1 or args.repeat > MAX_REPEAT:
+        return _print_arg_errors([f"--repeat 必须在 1..{MAX_REPEAT} 之间：{args.repeat}"])
     try:
         shard_index, shard_count = normalize_shard(args.shard_index, args.shard_count)
     except ValueError as exc:
@@ -579,7 +580,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
         "scan_id": scan_id,
         "tool_version": __version__,
         **metadata,
-        "options": {"inputs": inputs, "all_payloads": True, "allow_partial": bool(args.allow_partial)},
+        "options": {"inputs": inputs, "all_payloads": True, "allow_partial": bool(args.allow_partial),
+                    "repeat": metadata.get("repeat_count", 1)},
     }
     merged.metadata = metadata
     formats = _parse_csv(args.formats)
@@ -641,6 +643,7 @@ def cmd_suite(args: argparse.Namespace) -> int:
         run_id=args.run_id,
         fail_fast=args.fail_fast,
         formats=args.formats,
+        repeat=args.repeat,
         manifest_signing_key_env=args.manifest_signing_key_env,
         dry_run=args.dry_run,
         resume=args.resume,
@@ -1079,6 +1082,8 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--retries", type=int, default=2)
     cp.add_argument("--timeout", type=float, default=600)
     cp.add_argument("--rate-limit", type=float, default=0.0)
+    cp.add_argument("--repeat", type=int, default=1,
+                    help="每个任务重复执行次数（1..50）；透传到全部分片并在合并后保留稳定率/波动任务统计")
     cp.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
     cp.add_argument("--run-id", help="默认 ci-YYYYMMDD-HHMMSS；也用于分片/合并文名前缀")
     cp.add_argument("--formats", default="json,md,html,junit,sarif")
@@ -1119,6 +1124,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="关闭配置中的 fail_fast")
     sp.add_argument("--formats", default=None, metavar="LIST",
                     help="suite 汇总报告格式（逗号分隔：md,junit,sarif；md 始终生成，覆盖配置 formats）")
+    sp.add_argument("--repeat", type=int, default=None, metavar="N",
+                    help="覆盖所有目标 CI 的重复试验次数（1..50；覆盖配置 repeat，透传到每个目标）")
     sp.add_argument("--max-parallel", type=int, default=None, metavar="N",
                     help="并行运行的目标数上限（1..32；默认 1 顺序执行，覆盖配置 max_parallel）")
     sp.add_argument("--target-timeout", dest="target_timeout", type=int, default=None, metavar="SECONDS",

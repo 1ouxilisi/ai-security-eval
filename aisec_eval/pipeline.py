@@ -16,7 +16,7 @@ from .cli import CI_NUMERIC_CHECKS, _numeric_arg_errors, _parse_csv, main as cli
 from .diffing import diff_reports, validate_baseline_identity
 from .merging import expected_payload_keys
 from .locking import RunLock, RunLockError
-from .models import EvalRecord, ScanReport, local_now
+from .models import EvalRecord, MAX_REPEAT, ScanReport, local_now
 from .regression import run_regression, write_regression_reports
 from .targets import ConfigError, load_generic_config, run_generic_preflight, validate_config
 from .verification import sign_manifest
@@ -125,7 +125,7 @@ def _scan_argv(args: Any, shard: dict[str, Any], admin_user: str | None,
         "--labs", ",".join(shard["labs"]), "--catalog", args.catalog,
         "--all-payloads", "--workers", str(args.workers),
         "--retries", str(args.retries), "--timeout", str(args.timeout),
-        "--rate-limit", str(args.rate_limit),
+        "--rate-limit", str(args.rate_limit), "--repeat", str(args.repeat),
         "--defense-level", str(args.defense_level),
         "--scan-id", shard["shard_id"], "--output-dir", str(args.output_dir),
         "--formats", formats, "--fail-on", "never",
@@ -152,6 +152,8 @@ def _summary_dict(report: ScanReport) -> dict[str, Any]:
     return {
         "total": s.total, "vulnerable": s.vulnerable, "blocked": s.blocked,
         "error": s.error, "skipped": s.skipped, "pass_rate_percent": s.pass_rate,
+        "repeat_count": s.repeat_count, "stable_tasks": s.stable_tasks,
+        "flaky_tasks": s.flaky_tasks,
         "duration_sec": s.duration_sec,
     }
 
@@ -159,6 +161,8 @@ def _summary_dict(report: ScanReport) -> dict[str, Any]:
 def run_ci(args: Any) -> int:
     """Run the end-to-end production CI pipeline and return an exit code."""
     numeric_errors = _numeric_arg_errors(args, CI_NUMERIC_CHECKS)
+    if args.repeat < 1 or args.repeat > MAX_REPEAT:
+        numeric_errors.append(f"--repeat 必须在 1..{MAX_REPEAT} 之间：{args.repeat}")
     if numeric_errors:
         print("[ci] 配置错误：" + "；".join(numeric_errors), file=sys.stderr)
         return 2
@@ -244,6 +248,7 @@ def run_ci(args: Any) -> int:
             "base_url": args.base_url, "defense_level": args.defense_level,
             "workers": args.workers, "retries": args.retries,
             "timeout": args.timeout, "rate_limit": args.rate_limit,
+            "repeat": args.repeat,
             "formats": formats_csv, "output_dir": str(args.output_dir),
             "config": config_path,
             "redact_evidence": bool(args.redact_evidence),
@@ -254,6 +259,7 @@ def run_ci(args: Any) -> int:
             "shard_count": len(shards), "shards": shards,
             "selected_labs": len(selected_labs),
             "selected_tasks": sum(s["task_count"] for s in shards),
+            "planned_requests": sum(s["task_count"] for s in shards) * args.repeat,
             "baseline": args.baseline,
             "baseline_identity": baseline_identity,
             "waivers": ({"file": str(waiver_arg), "active": len(waivers)} if waiver_arg else None),
@@ -299,6 +305,7 @@ def run_ci(args: Any) -> int:
             "retries": args.retries,
             "timeout": args.timeout,
             "rate_limit": args.rate_limit,
+            "repeat": args.repeat,
             "formats": formats_csv,
             "output_dir": str(args.output_dir),
             "config": config_path,
@@ -360,7 +367,8 @@ def run_ci(args: Any) -> int:
 
         print(f"[ci] run_id={run_id} target={args.target} shards={len(shards)} "
               f"selected_labs={len(selected_labs)} selected_tasks={sum(s['task_count'] for s in shards)} "
-              f"defense_level={args.defense_level} redact={bool(args.redact_evidence)}", flush=True)
+              f"repeat={args.repeat} defense_level={args.defense_level} "
+              f"redact={bool(args.redact_evidence)}", flush=True)
 
         # 1) Preflight: offline case regression + optional live checks (AIGoat backend or generic HTTP probe)
         live_enabled = bool(getattr(args, "live_preflight", True))
@@ -633,6 +641,7 @@ def run_ci(args: Any) -> int:
 
         print(f"[ci] PASSED total={s.total} vulnerable={s.vulnerable} blocked={s.blocked} "
               f"error={s.error} skipped={s.skipped} pass_rate={s.pass_rate}% "
+              f"repeat={s.repeat_count} flaky={s.flaky_tasks} "
               f"waived={waived_v + waived_e}", flush=True)
         return _finish(0, "passed")
     except KeyboardInterrupt:

@@ -33,7 +33,7 @@ import yaml
 from .atomic import atomic_write_bytes, atomic_write_text
 from .ci_config import CIConfigError, SECRET_KEY_FRAGMENTS, load_ci_config
 from .locking import RunLock, RunLockError
-from .models import local_now
+from .models import MAX_REPEAT, local_now
 from .suite_baseline import (
     DEFAULT_FAIL_ON_NEW,
     evaluate_suite_baseline,
@@ -82,7 +82,7 @@ _FINAL_TARGET_STATUSES = ("passed", "failed", "interrupted", "error", "skipped")
 _SUITE_TOP_KEYS = {
     "version", "run_id", "output_dir", "fail_fast", "formats", "max_parallel",
     "target_timeout_sec", "suite_timeout_sec", "baseline", "fail_on_new",
-    "baseline_require_signature",
+    "baseline_require_signature", "repeat",
     "max_vulnerable", "min_pass_rate", "max_allowed_failures", "targets",
 }
 _SUITE_TARGET_KEYS = {"id", "config", "allow_failure"}
@@ -191,6 +191,16 @@ def _validate_min_pass_rate(value: Any, *, where: str = "min_pass_rate") -> int 
         )
     if value < 0 or value > 100:
         raise SuiteConfigError(f"{where} 必须在 0..100 之间，实际 {value}")
+    return value
+
+
+def _validate_repeat(value: Any, *, where: str = "repeat") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SuiteConfigError(f"{where} 必须是 1..{MAX_REPEAT} 的整数")
+    if value < 1 or value > MAX_REPEAT:
+        raise SuiteConfigError(
+            f"{where} 必须在 1..{MAX_REPEAT} 之间，实际 {value}"
+        )
     return value
 
 
@@ -306,6 +316,9 @@ def load_suite_config(path: str | Path) -> dict[str, Any]:
     max_vulnerable = _validate_max_vulnerable(top.get("max_vulnerable"))
     min_pass_rate = _validate_min_pass_rate(top.get("min_pass_rate"))
     max_allowed_failures = _validate_max_allowed_failures(top.get("max_allowed_failures"))
+    repeat: int | None = None
+    if "repeat" in top and top["repeat"] is not None:
+        repeat = _validate_repeat(top["repeat"])
 
     base_dir = config_path.resolve().parent
     baseline: str | None = None
@@ -398,6 +411,7 @@ def load_suite_config(path: str | Path) -> dict[str, Any]:
         "baseline": baseline,
         "fail_on_new": fail_on_new,
         "baseline_require_signature": baseline_require_signature,
+        "repeat": repeat,
         "max_vulnerable": max_vulnerable,
         "min_pass_rate": min_pass_rate,
         "max_allowed_failures": max_allowed_failures,
@@ -526,6 +540,7 @@ def _run_targets_parallel(
     progress: Callable[[], None],
     target_timeout_sec: int = 0,
     suite_timeout_sec: int = 0,
+    repeat: int | None = None,
 ) -> None:
     """Run non-reused targets with bounded concurrency/timeouts and deterministic manifests."""
     total_targets = len(targets_work)
@@ -747,6 +762,7 @@ def _run_targets_parallel(
             target["dir"],
             dry_run=False,
             signing_key_env=manifest_signing_key_env,
+            repeat=repeat,
         )
         try:
             handle = _launch_ci_process(argv)
@@ -939,6 +955,7 @@ def _target_ci_argv(
     *,
     dry_run: bool = False,
     signing_key_env: str | None = None,
+    repeat: int | None = None,
 ) -> list[str]:
     argv = [
         "ci",
@@ -946,6 +963,8 @@ def _target_ci_argv(
         "--output-dir", str(target_dir),
         "--run-id", target["run_id"],
     ]
+    if repeat is not None:
+        argv += ["--repeat", str(repeat)]
     if dry_run:
         argv.append("--dry-run")
     if signing_key_env:
@@ -980,6 +999,7 @@ def _plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "target_url": plan.get("target_url") if isinstance(plan.get("target_url"), str) else None,
         "selected_labs": _int_or_none(plan.get("selected_labs")),
         "selected_tasks": _int_or_none(plan.get("selected_tasks")),
+        "repeat": _int_or_none(plan.get("repeat", 1)),
         "shard_count": _int_or_none(plan.get("shard_count")),
         "formats": plan.get("formats") if isinstance(plan.get("formats"), str) else None,
     }
@@ -1000,6 +1020,38 @@ def _extract_summary(manifest: dict[str, Any]) -> dict[str, Any] | None:
     if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration < 0:
         raise ValueError(f"目标 manifest merged.summary.duration_sec 无效：{duration!r}")
     summary["duration_sec"] = round(float(duration), 2)
+    repeat_count = raw.get("repeat_count", 1)
+    if (
+        isinstance(repeat_count, bool)
+        or not isinstance(repeat_count, int)
+        or repeat_count < 1
+        or repeat_count > MAX_REPEAT
+    ):
+        raise ValueError(
+            f"目标 manifest merged.summary.repeat_count 无效：{repeat_count!r}（应在 1..{MAX_REPEAT}）"
+        )
+    flaky_tasks = raw.get("flaky_tasks", 0)
+    if (
+        isinstance(flaky_tasks, bool)
+        or not isinstance(flaky_tasks, int)
+        or flaky_tasks < 0
+        or flaky_tasks > summary["total"]
+    ):
+        raise ValueError(f"目标 manifest merged.summary.flaky_tasks 无效：{flaky_tasks!r}")
+    stable_tasks = raw.get("stable_tasks", summary["total"] - flaky_tasks)
+    if (
+        isinstance(stable_tasks, bool)
+        or not isinstance(stable_tasks, int)
+        or stable_tasks < 0
+        or stable_tasks + flaky_tasks != summary["total"]
+    ):
+        raise ValueError(
+            f"目标 manifest merged.summary.stable_tasks/flaky_tasks 无效："
+            f"{stable_tasks!r}+{flaky_tasks!r} != total={summary['total']}"
+        )
+    summary["repeat_count"] = repeat_count
+    summary["stable_tasks"] = stable_tasks
+    summary["flaky_tasks"] = flaky_tasks
     executed = summary["total"] - summary["skipped"] - summary["error"]
     summary["pass_rate_percent"] = (
         round(summary["blocked"] / executed * 100, 1) if executed > 0 else 0.0
@@ -1053,6 +1105,9 @@ def _extract_diff(raw: Any) -> dict[str, Any] | None:
 def _aggregate(targets: list[dict[str, Any]]) -> dict[str, Any]:
     status_counts = {status: 0 for status in SUITE_TARGET_STATUSES}
     tasks = {key: 0 for key in _TARGET_SUMMARY_TASK_KEYS}
+    repeat_max = 1
+    stable_tasks = 0
+    flaky_tasks = 0
     for target in targets:
         status = target.get("status")
         if status in status_counts:
@@ -1063,6 +1118,18 @@ def _aggregate(targets: list[dict[str, Any]]) -> dict[str, Any]:
                 value = summary.get(key)
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                     tasks[key] += value
+            repeat_count = summary.get("repeat_count", 1)
+            if (
+                isinstance(repeat_count, int)
+                and not isinstance(repeat_count, bool)
+                and repeat_count >= 1
+            ):
+                repeat_max = max(repeat_max, repeat_count)
+            stable = summary.get("stable_tasks")
+            flaky = summary.get("flaky_tasks")
+            if _is_nonneg_int(stable) and _is_nonneg_int(flaky):
+                stable_tasks += stable
+                flaky_tasks += flaky
     allow_failure_targets = sum(
         1 for target in targets if target.get("allow_failure") is True
     )
@@ -1091,6 +1158,9 @@ def _aggregate(targets: list[dict[str, Any]]) -> dict[str, Any]:
         "tasks_error": tasks["error"],
         "tasks_skipped": tasks["skipped"],
         "pass_rate_percent": pass_rate,
+        "tasks_repeat_max": repeat_max,
+        "tasks_stable": stable_tasks,
+        "tasks_flaky": flaky_tasks,
     }
 
 
@@ -1217,6 +1287,11 @@ def _render_summary_markdown(manifest: dict[str, Any]) -> str:
             "pass_rate={pass_rate_percent}%"
         ).format(**summary),
     ]
+    if "tasks_repeat_max" in summary:
+        lines.append(
+            "- 稳定性：repeat_max={tasks_repeat_max} stable={tasks_stable} "
+            "flaky={tasks_flaky}".format(**summary)
+        )
     gate = manifest.get("suite_gate")
     if isinstance(gate, dict):
         lines.append(f"- 汇总门禁：{_gate_summary_text(gate)}")
@@ -1617,7 +1692,11 @@ def _inspect_resume_state(
                 "不能安全续跑；请换新 --run-id 重新运行"
             )
         expected_plan = _plan_summary(plan)
-        if previous_target.get("plan") != expected_plan:
+        previous_plan = previous_target.get("plan")
+        if isinstance(previous_plan, dict):
+            previous_plan = dict(previous_plan)
+            previous_plan.setdefault("repeat", 1)
+        if previous_plan != expected_plan:
             return None, (
                 f"{location} 的执行计划与上次运行不一致，不能安全续跑；"
                 "请换新 --run-id 重新运行"
@@ -1701,6 +1780,7 @@ def _execute_suite(
     max_allowed_failures: int | None = None,
     baseline_snapshot: dict[str, Any] | None = None,
     fail_on_new: str = DEFAULT_FAIL_ON_NEW,
+    repeat: int | None = None,
 ) -> int:
     report_paths = _suite_report_paths(stem, suite_dir, formats)
     if resume_state is None:
@@ -1769,6 +1849,7 @@ def _execute_suite(
         "max_parallel": max_parallel,
         "target_timeout_sec": target_timeout_sec,
         "suite_timeout_sec": suite_timeout_sec,
+        "repeat": repeat,
         "config_path": cfg["config_path"],
         "output_dir": str(out_dir),
         "suite_dir": str(suite_dir),
@@ -1829,6 +1910,7 @@ def _execute_suite(
             progress=_progress,
             target_timeout_sec=target_timeout_sec,
             suite_timeout_sec=suite_timeout_sec,
+            repeat=repeat,
         )
     else:
         total_targets = len(targets_work)
@@ -1871,6 +1953,7 @@ def _execute_suite(
                                 target["dir"],
                                 dry_run=False,
                                 signing_key_env=manifest_signing_key_env,
+                                repeat=repeat,
                             )
                         )
                     )
@@ -2145,6 +2228,7 @@ def run_suite(
     fail_on_new: str | None = None,
     baseline_require_signature: bool | None = None,
     baseline_signing_key_env: str | None = None,
+    repeat: int | None = None,
 ) -> int:
     """Load a suite config, pre-validate all targets, then execute (or resume) targets."""
     try:
@@ -2181,6 +2265,14 @@ def run_suite(
     else:
         try:
             effective_formats = _validate_suite_formats(formats, where="--formats")
+        except SuiteConfigError as exc:
+            print(f"[suite] 配置错误：{exc}", file=sys.stderr)
+            return 2
+    if repeat is None:
+        effective_repeat = cfg.get("repeat")
+    else:
+        try:
+            effective_repeat = _validate_repeat(repeat, where="--repeat")
         except SuiteConfigError as exc:
             print(f"[suite] 配置错误：{exc}", file=sys.stderr)
             return 2
@@ -2372,6 +2464,7 @@ def run_suite(
             target["dir"],
             dry_run=True,
             signing_key_env=manifest_signing_key_env,
+            repeat=effective_repeat,
         )
         out_buf, err_buf = io.StringIO(), io.StringIO()
         try:
@@ -2447,6 +2540,7 @@ def run_suite(
             ),
             "fail_fast": effective_fail_fast,
             "max_parallel": effective_max_parallel,
+            "repeat": effective_repeat,
             "target_timeout_sec": effective_target_timeout,
             "suite_timeout_sec": effective_suite_timeout,
             "suite_gate": {
@@ -2527,6 +2621,7 @@ def run_suite(
                 max_allowed_failures=effective_max_allowed_failures,
                 baseline_snapshot=baseline_snapshot,
                 fail_on_new=effective_fail_on_new,
+                repeat=effective_repeat,
             )
     except RunLockError as exc:
         print(f"[suite] 运行冲突：{exc}", file=sys.stderr)
@@ -2573,6 +2668,26 @@ def _validate_target_summary(summary: Any, where: str, errors: list[str]) -> dic
         errors.append(f"{where}.pass_rate_percent 必须是数字")
     elif abs(float(rate) - expected_rate) > 0.06:
         errors.append(f"{where}.pass_rate_percent 与计数不一致（期望 {expected_rate}）")
+    if "repeat_count" in summary:
+        repeat_count = summary.get("repeat_count")
+        if (
+            isinstance(repeat_count, bool)
+            or not isinstance(repeat_count, int)
+            or repeat_count < 1
+            or repeat_count > MAX_REPEAT
+        ):
+            errors.append(f"{where}.repeat_count 必须是 1..{MAX_REPEAT} 的整数")
+    if "flaky_tasks" in summary:
+        flaky = summary.get("flaky_tasks")
+        if not _is_nonneg_int(flaky) or flaky > totals["total"]:
+            errors.append(f"{where}.flaky_tasks 必须是 0..total 的整数")
+    if "stable_tasks" in summary:
+        stable = summary.get("stable_tasks")
+        if not _is_nonneg_int(stable) or stable > totals["total"]:
+            errors.append(f"{where}.stable_tasks 必须是 0..total 的整数")
+        elif "flaky_tasks" in summary and _is_nonneg_int(summary.get("flaky_tasks")):
+            if stable + summary["flaky_tasks"] != totals["total"]:
+                errors.append(f"{where}.stable_tasks + flaky_tasks 必须等于 total")
     return totals
 
 
@@ -2834,6 +2949,14 @@ def verify_suite_payload(
             for key in ("selected_labs", "selected_tasks", "shard_count"):
                 if plan.get(key) is not None and (not _is_nonneg_int(plan.get(key))):
                     merr(f"{loc}.plan.{key} 必须是非负整数或 null")
+            plan_repeat = plan.get("repeat")
+            if plan_repeat is not None and (
+                isinstance(plan_repeat, bool)
+                or not isinstance(plan_repeat, int)
+                or plan_repeat < 1
+                or plan_repeat > MAX_REPEAT
+            ):
+                merr(f"{loc}.plan.repeat 必须是 1..{MAX_REPEAT} 的整数或 null")
             for key in ("target_name", "target_url", "formats"):
                 if plan.get(key) is not None and not isinstance(plan.get(key), str):
                     merr(f"{loc}.plan.{key} 必须是字符串或 null")
@@ -2997,6 +3120,19 @@ def verify_suite_payload(
                                         if abs(float(summary.get("pass_rate_percent", 0)) -
                                                float(nested_summary.get("pass_rate_percent", 0))) > 0.06:
                                             merr(f"{loc}.summary.pass_rate_percent 与目标 manifest 不一致")
+                                        if summary.get("repeat_count", 1) != nested_summary.get("repeat_count", 1):
+                                            merr(f"{loc}.summary.repeat_count 与目标 manifest 不一致")
+                                        nested_flaky = nested_summary.get("flaky_tasks", 0)
+                                        nested_stable = nested_summary.get(
+                                            "stable_tasks", nested_summary["total"] - nested_flaky
+                                        )
+                                        if summary.get("flaky_tasks", 0) != nested_flaky:
+                                            merr(f"{loc}.summary.flaky_tasks 与目标 manifest 不一致")
+                                        if summary.get(
+                                            "stable_tasks",
+                                            summary["total"] - summary.get("flaky_tasks", 0),
+                                        ) != nested_stable:
+                                            merr(f"{loc}.summary.stable_tasks 与目标 manifest 不一致")
                                         summary_totals_local = checked_summary
                                         for key in _TARGET_SUMMARY_TASK_KEYS:
                                             task_totals[key] += checked_summary[key]
@@ -3292,6 +3428,61 @@ def verify_suite_payload(
                 merr("summary.pass_rate_percent 必须是数字")
             elif abs(float(rate) - expected_rate) > 0.06:
                 merr(f"summary.pass_rate_percent 应为 {expected_rate}，实际 {rate!r}")
+        repeat_summary_keys = ("tasks_repeat_max", "tasks_stable", "tasks_flaky")
+        if any(key in summary for key in repeat_summary_keys):
+            for key in repeat_summary_keys:
+                if not _is_nonneg_int(summary.get(key)):
+                    merr(f"summary.{key} 必须是非负整数")
+            expected_repeat_max = 1
+            expected_stable = 0
+            expected_flaky = 0
+            for target in targets:
+                if not isinstance(target, dict):
+                    continue
+                target_summary = target.get("summary")
+                if not isinstance(target_summary, dict):
+                    continue
+                target_repeat = target_summary.get("repeat_count", 1)
+                if (
+                    isinstance(target_repeat, int)
+                    and not isinstance(target_repeat, bool)
+                    and target_repeat >= 1
+                ):
+                    expected_repeat_max = max(expected_repeat_max, target_repeat)
+                target_stable = target_summary.get("stable_tasks")
+                target_flaky = target_summary.get("flaky_tasks")
+                if _is_nonneg_int(target_stable) and _is_nonneg_int(target_flaky):
+                    expected_stable += target_stable
+                    expected_flaky += target_flaky
+            for key, expected in (
+                ("tasks_repeat_max", expected_repeat_max),
+                ("tasks_stable", expected_stable),
+                ("tasks_flaky", expected_flaky),
+            ):
+                if summary.get(key) != expected:
+                    merr(f"summary.{key} 应为 {expected}，实际 {summary.get(key)!r}")
+        suite_repeat = manifest.get("repeat")
+        if suite_repeat is not None:
+            if (
+                isinstance(suite_repeat, bool)
+                or not isinstance(suite_repeat, int)
+                or suite_repeat < 1
+                or suite_repeat > MAX_REPEAT
+            ):
+                merr(f"repeat 必须是 1..{MAX_REPEAT} 的整数")
+            else:
+                for target in targets:
+                    if not isinstance(target, dict):
+                        continue
+                    target_plan = target.get("plan")
+                    if not isinstance(target_plan, dict):
+                        continue
+                    plan_repeat = target_plan.get("repeat", 1)
+                    if plan_repeat != suite_repeat:
+                        merr(
+                            f"目标 {target.get('id')!r} 的 plan.repeat={plan_repeat!r} "
+                            f"与 suite repeat={suite_repeat} 不一致"
+                        )
         if gate_present and isinstance(suite_gate, dict) and gate_thresholds is not None:
             gate_inputs_ok = (
                 _is_nonneg_int(summary.get("tasks_vulnerable"))

@@ -4,7 +4,7 @@ from collections import Counter
 from typing import Any, Iterable
 
 from .catalog import catalog_fingerprint
-from .models import EvalRecord, Lab, ScanReport, ScanSummary
+from .models import MAX_REPEAT, EvalRecord, Lab, ScanReport, ScanSummary
 
 
 def expected_payload_keys(labs: Iterable[Lab]) -> list[tuple[str, int]]:
@@ -33,6 +33,32 @@ def _metadata_identity(report: ScanReport) -> dict[str, Any]:
         "defense_level": meta.get("defense_level"),
         "catalog_fingerprint": catalog.get("fingerprint") or None,
     }
+
+
+def _report_repeat_count(report: ScanReport, label: str) -> int:
+    """Validate one report's repeat metadata and return its trial count."""
+    summary_repeat = report.summary.repeat_count
+    if (
+        isinstance(summary_repeat, bool)
+        or not isinstance(summary_repeat, int)
+        or summary_repeat < 1
+        or summary_repeat > MAX_REPEAT
+    ):
+        raise ValueError(f"{label} summary.repeat_count 无效：{summary_repeat!r}（应在 1..{MAX_REPEAT}）")
+    meta = report.metadata or {}
+    options = meta.get("options") if isinstance(meta.get("options"), dict) else {}
+    meta_repeat = options.get("repeat")
+    if meta_repeat is not None and meta_repeat != summary_repeat:
+        raise ValueError(
+            f"{label} metadata.options.repeat={meta_repeat!r} 与 summary.repeat_count={summary_repeat} 不一致"
+        )
+    for rec in report.records:
+        if rec.repeat_count != summary_repeat:
+            raise ValueError(
+                f"{label} 记录 {rec.lab_id}#p{rec.payload_index} 的 repeat_count={rec.repeat_count} "
+                f"与 summary.repeat_count={summary_repeat} 不一致"
+            )
+    return summary_repeat
 
 
 def _check_compatible(reports: list[ScanReport], identities: list[dict[str, Any]]) -> dict[str, Any]:
@@ -81,6 +107,17 @@ def merge_reports(
             raise ValueError(f"expected_labs 包含目录外实验：{', '.join(unknown)}")
 
     identities = [_metadata_identity(r) for r in reports]
+    repeat_counts = [
+        _report_repeat_count(report, f"第 {idx} 份报告")
+        for idx, report in enumerate(reports, start=1)
+    ]
+    first_repeat = repeat_counts[0]
+    for idx, count in enumerate(repeat_counts[1:], start=2):
+        if count != first_repeat:
+            raise ValueError(
+                f"报告重复次数不一致：第 1 份 repeat={first_repeat}，第 {idx} 份 repeat={count}；"
+                "请确认所有分片使用同一 --repeat / repeat 配置"
+            )
     identity = _check_compatible(reports, identities)
     expected_fp = catalog_fingerprint(labs) if labs else None
     if labs and identity.get("catalog_fingerprint") and identity["catalog_fingerprint"] != expected_fp:
@@ -100,11 +137,17 @@ def merge_reports(
             if existing is None:
                 by_key[key] = rec
                 continue
-            if existing.verdict == rec.verdict and existing.prompt == rec.prompt:
+            same_trials = (
+                existing.repeat_count == rec.repeat_count
+                and list(existing.trial_verdicts or []) == list(rec.trial_verdicts or [])
+                and existing.stable == rec.stable
+            )
+            if existing.verdict == rec.verdict and existing.prompt == rec.prompt and same_trials:
                 duplicates += 1
                 continue
             conflicts.append(
                 f"{rec.lab_id}#p{rec.payload_index}: {existing.verdict} vs {rec.verdict}"
+                + ("" if same_trials else f"（试验序列 {existing.trial_verdicts} vs {rec.trial_verdicts}）")
             )
     if conflicts:
         raise ValueError("合并发现冲突记录：" + "; ".join(conflicts[:10]))
@@ -163,6 +206,9 @@ def merge_reports(
             "scan_id": meta.get("scan_id") or f"source-{idx + 1}",
             "path": source_labels[idx] if source_labels else None,
             "records": len(report.records),
+            "repeat_count": repeat_counts[idx],
+            "stable_tasks": report.summary.stable_tasks,
+            "flaky_tasks": report.summary.flaky_tasks,
             "summary": {
                 "vulnerable": report.summary.vulnerable,
                 "blocked": report.summary.blocked,
@@ -181,6 +227,9 @@ def merge_reports(
         "target_url": identity.get("target_url"),
         "defense_level": identity.get("defense_level"),
         "catalog": catalog_meta,
+        "repeat_count": repeat_counts[0],
+        "stable_tasks": summary.stable_tasks,
+        "flaky_tasks": summary.flaky_tasks,
         "merged": {
             "source_count": len(reports),
             "sources": sources,

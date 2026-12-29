@@ -2,6 +2,18 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.33.0 — 2026-12-29
+
+### 重复试验全链路
+- `ci` 新增 `--repeat N`（1..50）与 CI 配置字段 `repeat`（CLI 覆盖配置）：透传到所有分片 `scan --repeat`；CI manifest 顶层记录 `repeat`，分片与合并 summary 增加 `repeat_count` / `stable_tasks` / `flaky_tasks`，`--dry-run` 输出 `repeat` 与 `planned_requests = selected_tasks × repeat`。
+- `suite` 新增 `--repeat N` 与 suite 配置顶层 `repeat`：作为全局覆盖传给每个目标 CI；suite manifest 顶层记录 `repeat`；目标 summary 保留 `repeat_count` / `stable_tasks` / `flaky_tasks`，总 summary 新增 `tasks_repeat_max` / `tasks_stable` / `tasks_flaky`，Markdown 摘要输出稳定性行。
+- `verify-manifest` 校验目标与 suite 的稳定性字段（按目标 summary 重算总汇总，拒绝篡改；兼容缺少新字段的旧清单），并校验 manifest `repeat` 与各目标 `plan.repeat` 一致；`suite --resume` 时改变 repeat 会因执行计划漂移 fail-closed 退出 2。
+- `merge` 拒绝混合不同 `repeat_count` 的报告（校验 summary、`metadata.options.repeat` 与逐记录字段一致）；重复任务除 verdict/prompt 外还要求 `repeat_count` / `trial_verdicts` / `stable` 一致，否则按冲突拒绝；合并报告 metadata 记录 `repeat_count` / `stable_tasks` / `flaky_tasks` 与每个来源的 repeat/稳定性统计。
+
+### 兼容性与验证
+- 新字段对旧报告保持默认值兼容；内置目录仍为 46 实验 / 129 payload；不改变既有 CI/suite manifest 对旧版本的验真兼容路径。
+- 新增 `tests/test_release_033.py` 覆盖 CI repeat 配置/CLI 覆盖/计划、真实 CI 波动重复 E2E、merge repeat 与试验序列冲突、suite repeat 配置/CLI 覆盖/续跑/验真与篡改拒绝；全量 `pytest tests` → 364 passed（217.30s）。
+
 ## 0.32.0 — 2026-12-29
 
 ### 评测方法与覆盖深度

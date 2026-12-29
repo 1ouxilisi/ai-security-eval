@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.32.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.33.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -189,7 +189,9 @@ jobs:
           aisec-eval suite --help | grep -q -- "--require-baseline-signature"
           aisec-eval suite --help | grep -q -- "--no-require-baseline-signature"
           aisec-eval suite --help | grep -q -- "--baseline-signing-key-env"
+          aisec-eval suite --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--repeat"
+          aisec-eval ci --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--shard-index"
           aisec-eval scan --help | grep -q -- "--shard-count"
           python - <<'PY'

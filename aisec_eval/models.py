@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from typing import Any
 
+MAX_REPEAT = 50
+
 
 def local_now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")

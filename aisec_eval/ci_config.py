@@ -9,6 +9,8 @@ from urllib.parse import urlparse
 
 import yaml
 
+from .models import MAX_REPEAT
+
 CONFIG_VERSION = 1
 VALID_FORMATS = {"json", "md", "html", "junit", "sarif"}
 VALID_SPLIT_BY = {"surface", "single"}
@@ -27,7 +29,7 @@ BOOL_KEYS = {
 ALLOWED_KEYS = (
     STRING_KEYS | BOOL_KEYS | {
         "version", "labs", "formats", "defense_level", "workers",
-        "retries", "timeout", "rate_limit",
+        "retries", "timeout", "rate_limit", "repeat",
     }
 )
 SECRET_KEY_FRAGMENTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "credential")
@@ -233,6 +235,10 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
             if not _is_number(value) or not math.isfinite(float(value)) or float(value) < 0:
                 raise CIConfigError("rate_limit 必须是 >= 0 的有限数字")
             values[key] = value
+        elif key == "repeat":
+            if not _is_int(value) or value < 1 or value > MAX_REPEAT:
+                raise CIConfigError(f"repeat 必须是 1..{MAX_REPEAT} 的整数")
+            values[key] = value
         elif key in BOOL_KEYS:
             values[key] = _validate_bool(key, value)
         else:  # pragma: no cover - guarded by ALLOWED_KEYS
@@ -269,6 +275,7 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         "retries": "--retries",
         "timeout": "--timeout",
         "rate_limit": "--rate-limit",
+        "repeat": "--repeat",
         "output_dir": "--output-dir",
         "run_id": "--run-id",
         "formats": "--formats",
