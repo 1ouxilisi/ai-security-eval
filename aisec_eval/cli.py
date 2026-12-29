@@ -89,6 +89,7 @@ SCAN_NUMERIC_CHECKS = [
     ("--retries", "retries", "nonneg_int"),
     ("--timeout", "timeout", "pos_float"),
     ("--rate-limit", "rate_limit", "nonneg_float"),
+    ("--max-flaky", "max_flaky", "nonneg_int"),
 ]
 CI_NUMERIC_CHECKS = [
     ("--workers", "workers", "pos_int"),
@@ -96,6 +97,7 @@ CI_NUMERIC_CHECKS = [
     ("--timeout", "timeout", "pos_float"),
     ("--rate-limit", "rate_limit", "nonneg_float"),
     ("--repeat", "repeat", "pos_int"),
+    ("--max-flaky", "max_flaky", "nonneg_int"),
 ]
 
 
@@ -206,6 +208,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             "total_tasks": len(all_tasks),
             "planned_requests": len(tasks) * args.repeat,
             "repeat": args.repeat,
+            "max_flaky": args.max_flaky,
             "shard": {
                 "index": shard_index,
                 "count": shard_count,
@@ -315,6 +318,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 "payload_index": args.payload_index,
                 "all_payloads": args.all_payloads,
                 "repeat": args.repeat,
+                "max_flaky": args.max_flaky,
                 "shard": {
                     "index": shard_index,
                     "count": shard_count,
@@ -355,6 +359,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if args.fail_on == "vulnerable" and s.vulnerable > 0:
             return 1
         if args.fail_on in {"vulnerable", "error"} and s.error > 0:
+            return 1
+        if args.max_flaky is not None and s.flaky_tasks > args.max_flaky:
+            print(f"错误：波动任务 {s.flaky_tasks} 个超过 --max-flaky={args.max_flaky}", file=sys.stderr)
             return 1
         return 0
     finally:
@@ -540,6 +547,9 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
+    numeric_errors = _numeric_arg_errors(args, [("--max-flaky", "max_flaky", "nonneg_int")])
+    if numeric_errors:
+        return _print_arg_errors(numeric_errors)
     inputs = [p.strip() for block in (args.inputs or []) for p in block.split(",") if p.strip()]
     if not inputs:
         print("错误：--inputs 至少需要一个扫描 JSON 路径", file=sys.stderr)
@@ -581,7 +591,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
         "tool_version": __version__,
         **metadata,
         "options": {"inputs": inputs, "all_payloads": True, "allow_partial": bool(args.allow_partial),
-                    "repeat": metadata.get("repeat_count", 1)},
+                    "repeat": metadata.get("repeat_count", 1), "max_flaky": args.max_flaky},
     }
     merged.metadata = metadata
     formats = _parse_csv(args.formats)
@@ -627,6 +637,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
         return 1
     if args.fail_on in {"vulnerable", "error"} and s.error > 0:
         return 1
+    if args.max_flaky is not None and s.flaky_tasks > args.max_flaky:
+        print(f"错误：波动任务 {s.flaky_tasks} 个超过 --max-flaky={args.max_flaky}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -653,6 +666,7 @@ def cmd_suite(args: argparse.Namespace) -> int:
         max_vulnerable=args.max_vulnerable,
         min_pass_rate=args.min_pass_rate,
         max_allowed_failures=args.max_allowed_failures,
+        max_flaky=args.max_flaky,
         baseline=args.baseline,
         fail_on_new=args.fail_on_new,
         baseline_require_signature=args.baseline_require_signature,
@@ -973,6 +987,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all-payloads", action="store_true", help="每个实验执行全部示例 payload")
     sp.add_argument("--repeat", type=int, default=1,
                     help="每个任务重复执行次数（1..50）；任一试验 VULNERABLE/ERROR 即按最严重结果汇总，并记录 trial_verdicts 与稳定率")
+    sp.add_argument("--max-flaky", type=int, default=None, metavar="N",
+                    help="稳定性门禁：允许的波动任务数上限（>=0；flaky_tasks 超过 N 返回退出码 1，省略不启用）")
     sp.add_argument("--shard-index", type=int, default=None,
                     help="分布式分片编号（0..shard-count-1；shard-count>1 时必填）")
     sp.add_argument("--shard-count", type=int, default=1,
@@ -1025,6 +1041,8 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument("--expected-labs", default=None,
                     help="逗号分隔的实验 id：仅按该子集核算覆盖率（默认按完整目录）")
     mp.add_argument("--require-coverage", action="store_true", help="覆盖率不足时返回退出码 1（CI 覆盖门禁）")
+    mp.add_argument("--max-flaky", type=int, default=None, metavar="N",
+                    help="稳定性门禁：合并结果允许的波动任务数上限（>=0；flaky_tasks 超过 N 返回退出码 1）")
     mp.add_argument("--fail-on", choices=["vulnerable", "error", "never"], default="vulnerable")
     mp.set_defaults(func=cmd_merge)
 
@@ -1084,6 +1102,8 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--rate-limit", type=float, default=0.0)
     cp.add_argument("--repeat", type=int, default=1,
                     help="每个任务重复执行次数（1..50）；透传到全部分片并在合并后保留稳定率/波动任务统计")
+    cp.add_argument("--max-flaky", type=int, default=None, metavar="N",
+                    help="稳定性门禁：合并结果允许的波动任务数上限（>=0；flaky_tasks 超过 N 返回退出码 1，覆盖配置 max_flaky）")
     cp.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
     cp.add_argument("--run-id", help="默认 ci-YYYYMMDD-HHMMSS；也用于分片/合并文名前缀")
     cp.add_argument("--formats", default="json,md,html,junit,sarif")
@@ -1138,6 +1158,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="汇总门禁：汇总通过率下限百分比（0..100 整数；覆盖配置 min_pass_rate）")
     sp.add_argument("--max-allowed-failures", dest="max_allowed_failures", type=int, default=None, metavar="N",
                     help="汇总门禁：允许的 allow_failure 目标 failed/error 数量上限（>=0；覆盖配置 max_allowed_failures）")
+    sp.add_argument("--max-flaky", dest="max_flaky", type=int, default=None, metavar="N",
+                    help="汇总门禁：所有目标波动任务总数上限（>=0；覆盖配置 max_flaky）")
     sp.add_argument("--baseline", default=None, metavar="MANIFEST",
                     help="基线 suite manifest 路径；按目标对比合并扫描报告的新增/已修复发现并生成基线回归门禁（覆盖配置 baseline）")
     sp.add_argument("--fail-on-new", dest="fail_on_new", default=None, metavar="POLICY",

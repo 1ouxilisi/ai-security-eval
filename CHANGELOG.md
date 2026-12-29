@@ -2,6 +2,19 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.34.0 — 2026-12-29
+
+### 稳定性门禁（flaky gate）
+- `scan` 新增 `--max-flaky N`（非负整数，省略不启用）：报告照常写出，若摘要 `flaky_tasks > N`，stderr 输出 `错误：波动任务 X 个超过 --max-flaky=N` 并返回退出码 1；`--dry-run` 与报告 `metadata.options` 记录 `max_flaky`。
+- `merge` 新增 `--max-flaky N`：合并报告写出后按汇总 `flaky_tasks` 判定并退回 1，`metadata.options.max_flaky` 记录阈值；非法负数在读取输入前退出 2。
+- `ci` 新增 `--max-flaky N` 与 CI 配置字段 `max_flaky`（CLI 覆盖配置，拒绝布尔/字符串/小数/负数/`null`）：manifest 顶层记录生效阈值；合并 gate 在既有 verdict/门禁后追加失败原因 `合并报告存在波动任务 N 个（max_flaky=K）`，不因 `--waivers` 豁免；`--dry-run` 计划同步记录。
+- `suite` 新增 `--max-flaky N` 与 suite 配置顶层 `max_flaky`（0..1,000,000，CLI 覆盖配置）：汇总门禁新增 `tasks_flaky > max_flaky` 失败项 `tasks_flaky=X > max_flaky=Y`，无阻塞 error/exit=2/interrupted 时 suite 记 `failed/exit=1`；`suite_gate` 仅在启用时写入 `max_flaky`（未启用保持旧 5 字段形状，兼容 0.33 清单）；Markdown/JUnit/SARIF 汇总输出同步展示；`--resume` 可按新阈值重算。
+- `verify-manifest` 支持可选 `suite_gate.max_flaky`：字段出现时必须为 0..1,000,000 整数（拒绝字符串/布尔/null/越界），并按汇总 `summary.tasks_flaky` 重算 `passed` 与 `failures`；缺少该字段时按未启用兼容旧清单。
+
+### 兼容性与验证
+- 内置目录仍为 46 实验 / 129 payload；未配置 `--max-flaky` / `max_flaky` 时现有行为、退出码与旧 manifest 验真路径不变。
+- 新增 `tests/test_release_034.py` 覆盖 scan/merge/ci/suite 的 `max_flaky` 参数与配置校验、超限退出码、报告/manifest 记录、配置覆盖、dry-run、suite 门禁/报告/验真与篡改拒绝；全量 `pytest tests` → 368 passed（218.62s）。
+
 ## 0.33.0 — 2026-12-29
 
 ### 重复试验全链路

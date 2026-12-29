@@ -14,7 +14,7 @@ from email.utils import parsedate_to_datetime
 from http.cookiejar import CookieJar
 from typing import Any
 
-USER_AGENT = "ai-security-eval/0.33 (+local)"
+USER_AGENT = "ai-security-eval/0.34 (+local)"
 ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 MAX_RETRY_AFTER_SEC = 30.0
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024

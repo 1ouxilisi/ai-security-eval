@@ -264,6 +264,7 @@ def run_ci(args: Any) -> int:
             "baseline_identity": baseline_identity,
             "waivers": ({"file": str(waiver_arg), "active": len(waivers)} if waiver_arg else None),
             "fail_on": args.fail_on, "fail_on_new": args.fail_on_new,
+            "max_flaky": getattr(args, "max_flaky", None),
         }
 
     if args.dry_run:
@@ -314,6 +315,7 @@ def run_ci(args: Any) -> int:
             "baseline_identity": baseline_identity,
             "fail_on": args.fail_on,
             "fail_on_new": args.fail_on_new,
+            "max_flaky": getattr(args, "max_flaky", None),
             "steps": [],
             "shards": [],
             "merged": None,
@@ -631,6 +633,11 @@ def run_ci(args: Any) -> int:
         if args.fail_on in {"vulnerable", "error"} and effective_e > 0:
             suffix = f"（已豁免 {waived_e} 条）" if waived_e else ""
             reasons.append(f"合并报告存在 ERROR {effective_e} 条{suffix}")
+        max_flaky = getattr(args, "max_flaky", None)
+        if max_flaky is not None and s.flaky_tasks > max_flaky:
+            reasons.append(
+                f"合并报告存在波动任务 {s.flaky_tasks} 个（max_flaky={max_flaky}）"
+            )
 
         gate_ok = not reasons
         manifest["steps"].append({"name": "gate", "ok": gate_ok, "reasons": reasons})

@@ -83,13 +83,16 @@ _SUITE_TOP_KEYS = {
     "version", "run_id", "output_dir", "fail_fast", "formats", "max_parallel",
     "target_timeout_sec", "suite_timeout_sec", "baseline", "fail_on_new",
     "baseline_require_signature", "repeat",
-    "max_vulnerable", "min_pass_rate", "max_allowed_failures", "targets",
+    "max_vulnerable", "min_pass_rate", "max_allowed_failures", "max_flaky", "targets",
 }
 _SUITE_TARGET_KEYS = {"id", "config", "allow_failure"}
-_SUITE_GATE_THRESHOLD_KEYS = ("max_vulnerable", "min_pass_rate", "max_allowed_failures")
-_SUITE_GATE_MANIFEST_KEYS = {
+_SUITE_GATE_THRESHOLD_KEYS = (
+    "max_vulnerable", "min_pass_rate", "max_allowed_failures", "max_flaky",
+)
+_SUITE_GATE_REQUIRED_KEYS = {
     "max_vulnerable", "min_pass_rate", "max_allowed_failures", "passed", "failures",
 }
+_SUITE_GATE_MANIFEST_KEYS = _SUITE_GATE_REQUIRED_KEYS | {"max_flaky"}
 _SUITE_SUMMARY_KEYS = (
     "targets_total", "targets_pending", "targets_running", "targets_passed",
     "targets_failed", "targets_interrupted", "targets_skipped", "targets_error",
@@ -220,6 +223,20 @@ def _validate_max_allowed_failures(
     return value
 
 
+def _validate_max_flaky(value: Any, *, where: str = "max_flaky") -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SuiteConfigError(
+            f"{where} 必须是 0..{MAX_SUITE_GATE_VALUE} 的整数（null 或省略表示不启用）"
+        )
+    if value < 0 or value > MAX_SUITE_GATE_VALUE:
+        raise SuiteConfigError(
+            f"{where} 必须在 0..{MAX_SUITE_GATE_VALUE} 之间，实际 {value}"
+        )
+    return value
+
+
 def _validate_suite_formats(value: Any, *, where: str = "formats") -> str:
     if isinstance(value, str):
         items = [x.strip().lower() for x in value.split(",") if x.strip()]
@@ -316,6 +333,7 @@ def load_suite_config(path: str | Path) -> dict[str, Any]:
     max_vulnerable = _validate_max_vulnerable(top.get("max_vulnerable"))
     min_pass_rate = _validate_min_pass_rate(top.get("min_pass_rate"))
     max_allowed_failures = _validate_max_allowed_failures(top.get("max_allowed_failures"))
+    max_flaky = _validate_max_flaky(top.get("max_flaky"))
     repeat: int | None = None
     if "repeat" in top and top["repeat"] is not None:
         repeat = _validate_repeat(top["repeat"])
@@ -415,6 +433,7 @@ def load_suite_config(path: str | Path) -> dict[str, Any]:
         "max_vulnerable": max_vulnerable,
         "min_pass_rate": min_pass_rate,
         "max_allowed_failures": max_allowed_failures,
+        "max_flaky": max_flaky,
         "targets": targets,
     }
 
@@ -1205,13 +1224,27 @@ def _evaluate_suite_gate(
             f"targets_allowed_failures={summary['targets_allowed_failures']} "
             f"> max_allowed_failures={max_allowed_failures}"
         )
-    return {
+    max_flaky = thresholds.get("max_flaky")
+    if (
+        isinstance(max_flaky, int)
+        and not isinstance(max_flaky, bool)
+        and isinstance(summary.get("tasks_flaky"), int)
+        and not isinstance(summary.get("tasks_flaky"), bool)
+        and summary["tasks_flaky"] > max_flaky
+    ):
+        failures.append(
+            f"tasks_flaky={summary['tasks_flaky']} > max_flaky={max_flaky}"
+        )
+    result: dict[str, Any] = {
         "max_vulnerable": max_vulnerable,
         "min_pass_rate": min_pass_rate,
         "max_allowed_failures": max_allowed_failures,
         "passed": not failures,
         "failures": failures,
     }
+    if max_flaky is not None:
+        result["max_flaky"] = max_flaky
+    return result
 
 
 def _gate_summary_text(gate: dict[str, Any]) -> str:
@@ -1223,6 +1256,8 @@ def _gate_summary_text(gate: dict[str, Any]) -> str:
         f"min_pass_rate={_fmt(gate.get('min_pass_rate'))} "
         f"max_allowed_failures={_fmt(gate.get('max_allowed_failures'))}"
     )
+    if gate.get("max_flaky") is not None:
+        thresholds += f" max_flaky={_fmt(gate.get('max_flaky'))}"
     if gate.get("passed") is True:
         return f"{thresholds}（passed）"
     failures = gate.get("failures")
@@ -1778,6 +1813,7 @@ def _execute_suite(
     max_vulnerable: int | None = None,
     min_pass_rate: int | None = None,
     max_allowed_failures: int | None = None,
+    max_flaky: int | None = None,
     baseline_snapshot: dict[str, Any] | None = None,
     fail_on_new: str = DEFAULT_FAIL_ON_NEW,
     repeat: int | None = None,
@@ -1865,6 +1901,7 @@ def _execute_suite(
         "max_vulnerable": max_vulnerable,
         "min_pass_rate": min_pass_rate,
         "max_allowed_failures": max_allowed_failures,
+        "max_flaky": max_flaky,
     }
     manifest["summary"] = _aggregate(manifest["targets"])
     manifest["suite_gate"] = _evaluate_suite_gate(gate_thresholds, manifest["summary"])
@@ -2224,6 +2261,7 @@ def run_suite(
     max_vulnerable: int | None = None,
     min_pass_rate: int | None = None,
     max_allowed_failures: int | None = None,
+    max_flaky: int | None = None,
     baseline: str | None = None,
     fail_on_new: str | None = None,
     baseline_require_signature: bool | None = None,
@@ -2331,6 +2369,14 @@ def run_suite(
             effective_max_allowed_failures = _validate_max_allowed_failures(
                 max_allowed_failures, where="--max-allowed-failures"
             )
+        except SuiteConfigError as exc:
+            print(f"[suite] 配置错误：{exc}", file=sys.stderr)
+            return 2
+    if max_flaky is None:
+        effective_max_flaky = cfg["max_flaky"]
+    else:
+        try:
+            effective_max_flaky = _validate_max_flaky(max_flaky, where="--max-flaky")
         except SuiteConfigError as exc:
             print(f"[suite] 配置错误：{exc}", file=sys.stderr)
             return 2
@@ -2547,6 +2593,11 @@ def run_suite(
                 "max_vulnerable": effective_max_vulnerable,
                 "min_pass_rate": effective_min_pass_rate,
                 "max_allowed_failures": effective_max_allowed_failures,
+                **(
+                    {"max_flaky": effective_max_flaky}
+                    if effective_max_flaky is not None
+                    else {}
+                ),
             },
             "baseline": effective_baseline,
             "fail_on_new": effective_fail_on_new,
@@ -2619,6 +2670,7 @@ def run_suite(
                 max_vulnerable=effective_max_vulnerable,
                 min_pass_rate=effective_min_pass_rate,
                 max_allowed_failures=effective_max_allowed_failures,
+                max_flaky=effective_max_flaky,
                 baseline_snapshot=baseline_snapshot,
                 fail_on_new=effective_fail_on_new,
                 repeat=effective_repeat,
@@ -2758,7 +2810,7 @@ def verify_suite_payload(
         unknown_gate = sorted(gate_keys - _SUITE_GATE_MANIFEST_KEYS)
         if unknown_gate:
             merr("suite_gate 含未知字段：" + ", ".join(unknown_gate))
-        missing_gate = sorted(_SUITE_GATE_MANIFEST_KEYS - gate_keys)
+        missing_gate = sorted(_SUITE_GATE_REQUIRED_KEYS - gate_keys)
         if missing_gate:
             merr("suite_gate 缺少字段：" + ", ".join(missing_gate))
         parsed_thresholds: dict[str, int | None] = {}
@@ -2778,6 +2830,25 @@ def verify_suite_payload(
             except SuiteConfigError as exc:
                 merr(str(exc))
                 thresholds_ok = False
+        if "max_flaky" in suite_gate:
+            parsed_thresholds["max_flaky"] = None
+            try:
+                parsed_max_flaky = _validate_max_flaky(
+                    suite_gate.get("max_flaky"), where="suite_gate.max_flaky"
+                )
+                if parsed_max_flaky is None:
+                    merr(
+                        f"suite_gate.max_flaky 必须在 0..{MAX_SUITE_GATE_VALUE} 之间，"
+                        "不能为 null"
+                    )
+                    thresholds_ok = False
+                else:
+                    parsed_thresholds["max_flaky"] = parsed_max_flaky
+            except SuiteConfigError as exc:
+                merr(str(exc))
+                thresholds_ok = False
+        else:
+            parsed_thresholds["max_flaky"] = None
         if thresholds_ok:
             gate_thresholds = parsed_thresholds
         if not isinstance(suite_gate.get("passed"), bool):
@@ -3305,6 +3376,10 @@ def verify_suite_payload(
             and _is_nonneg_int(gate_summary.get("targets_allowed_failures"))
             and isinstance(gate_summary.get("pass_rate_percent"), (int, float))
             and not isinstance(gate_summary.get("pass_rate_percent"), bool)
+            and (
+                gate_thresholds.get("max_flaky") is None
+                or _is_nonneg_int(gate_summary.get("tasks_flaky"))
+            )
         )
         if gate_inputs_ok:
             gate_recomputed_passed = _evaluate_suite_gate(gate_thresholds, gate_summary)["passed"]
@@ -3489,6 +3564,10 @@ def verify_suite_payload(
                 and _is_nonneg_int(summary.get("targets_allowed_failures"))
                 and isinstance(summary.get("pass_rate_percent"), (int, float))
                 and not isinstance(summary.get("pass_rate_percent"), bool)
+                and (
+                    gate_thresholds.get("max_flaky") is None
+                    or _is_nonneg_int(summary.get("tasks_flaky"))
+                )
             )
             if gate_inputs_ok:
                 expected_gate = _evaluate_suite_gate(gate_thresholds, summary)

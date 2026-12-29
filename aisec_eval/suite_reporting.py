@@ -18,7 +18,7 @@ from typing import Any
 from .models import EvalRecord, ScanReport, local_now
 
 _VERDICT_VALUES = {"VULNERABLE", "BLOCKED", "ERROR", "SKIPPED"}
-_GATE_KEYS = ("max_vulnerable", "min_pass_rate", "max_allowed_failures")
+_GATE_KEYS = ("max_vulnerable", "min_pass_rate", "max_allowed_failures", "max_flaky")
 
 
 @dataclass
@@ -202,6 +202,8 @@ def _gate_text(gate: dict[str, Any]) -> str:
         f"min_pass_rate={_fmt(gate.get('min_pass_rate'))} "
         f"max_allowed_failures={_fmt(gate.get('max_allowed_failures'))}"
     )
+    if gate.get("max_flaky") is not None:
+        thresholds += f" max_flaky={_fmt(gate.get('max_flaky'))}"
     failures = gate.get("failures")
     detail = "; ".join(str(item) for item in failures) if isinstance(failures, list) else ""
     return thresholds if not detail else f"{thresholds}; {detail}"
