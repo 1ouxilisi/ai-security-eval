@@ -1212,7 +1212,7 @@ def build_parser() -> argparse.ArgumentParser:
     bmp.add_argument("--json", action="store_true", help="stdout 输出完整 JSON")
     bmp.set_defaults(func=cmd_benchmark)
 
-    cp = sub.add_parser("ci", help="一键 CI 流水线：预检 → 分片全量扫描 → 合并覆盖门禁 → 基线 diff → 清单")
+    cp = sub.add_parser("ci", help="一键 CI 流水线：预检 → 分片全量扫描（或 --retest-from 选择性复测单报告） → 合并覆盖门禁 → 基线 diff → 清单")
     cp.add_argument("--config", default=None, help="YAML/JSON CI 配置文件（version: 1）；显式 CLI 参数覆盖配置文件")
     cp.add_argument("--target", default="aigoat", help="aigoat 或通用目标 JSON 路径")
     cp.add_argument("--base-url", default="http://127.0.0.1:18080")
@@ -1249,6 +1249,10 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--allow-partial", action="store_true", help="允许覆盖不完整（不推荐用于全量门禁）")
     cp.add_argument("--require-coverage", action="store_true", help="覆盖率不足时返回退出码 1")
     cp.add_argument("--baseline", help="基线 scan-<id>.json；提供后执行 diff 增量门禁")
+    cp.add_argument("--retest-from", default=None, metavar="BASELINE_JSON",
+                    help="选择性复测：以基线 scan JSON 中 VULNERABLE/ERROR 任务为范围，单报告执行并写入 manifest.retest（不能与 --labs/--owasp/--surface/--search/--baseline 同时使用）")
+    cp.add_argument("--retest-verdicts", default=None, metavar="LIST",
+                    help="配合 --retest-from：复测的基线判定集合（逗号分隔，默认 vulnerable,error；仅支持 VULNERABLE,ERROR）")
     cp.add_argument("--waivers", help="YAML/JSON 豁免文件；已登记漏洞保留在报告中但不再触发门禁，过期即失败")
     cp.add_argument("--fail-on-new", choices=["vulnerable", "any", "never"], default="vulnerable")
     cp.add_argument("--fail-on", choices=["vulnerable", "error", "never"], default="vulnerable")

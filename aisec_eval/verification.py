@@ -151,6 +151,167 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _is_retest_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_retest_key_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and all(isinstance(item, str) and item for item in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def _validate_retest_manifest(manifest: dict[str, Any], manifest_errors: list[str]) -> None:
+    """Validate optional selective-retest metadata carried by a CI manifest."""
+    has_retest = "retest" in manifest
+    has_from = "retest_from" in manifest
+    if not has_retest and not has_from:
+        return
+    from_value = manifest.get("retest_from")
+    if not isinstance(from_value, str) or not from_value.strip():
+        manifest_errors.append("manifest.retest_from 必须是非空字符串")
+    if not has_retest:
+        manifest_errors.append("manifest 提供了 retest_from 但缺少 retest 字段")
+        return
+    rt = manifest.get("retest")
+    if rt is None:
+        if manifest.get("status") == "passed":
+            manifest_errors.append("status=passed 但 manifest.retest 为空")
+        return
+    if not isinstance(rt, dict):
+        manifest_errors.append("manifest.retest 必须是对象或 null")
+        return
+    if not has_from:
+        manifest_errors.append("manifest 提供了 retest 但缺少 retest_from 字段")
+    if rt.get("schema_version") != "aisec-retest/1":
+        manifest_errors.append("manifest.retest.schema_version 必须为 aisec-retest/1")
+    if rt.get("partial") is not True:
+        manifest_errors.append("manifest.retest.partial 必须为 true")
+    sha = rt.get("baseline_sha256")
+    if not isinstance(sha, str) or not _SHA256_RE.match(sha):
+        manifest_errors.append("manifest.retest.baseline_sha256 必须是 64 位小写十六进制字符串")
+
+    verdicts = rt.get("verdicts")
+    canonical_verdicts = [
+        item for item in ("VULNERABLE", "ERROR")
+        if isinstance(verdicts, list) and item in verdicts
+    ]
+    if not (
+        isinstance(verdicts, list)
+        and verdicts
+        and all(isinstance(item, str) for item in verdicts)
+        and set(verdicts) <= {"VULNERABLE", "ERROR"}
+        and len(verdicts) == len(set(verdicts))
+        and verdicts == canonical_verdicts
+    ):
+        manifest_errors.append(
+            "manifest.retest.verdicts 必须是 VULNERABLE/ERROR 的非空规范顺序子集"
+        )
+
+    selected_tasks = rt.get("selected_tasks")
+    tasks_ok = _is_retest_int(selected_tasks) and selected_tasks >= 1
+    if not tasks_ok:
+        manifest_errors.append("manifest.retest.selected_tasks 必须是正整数")
+    keys = rt.get("selected_keys")
+    keys_ok = _is_retest_key_list(keys)
+    if not keys_ok:
+        manifest_errors.append("manifest.retest.selected_keys 必须是无重复非空字符串列表")
+    elif tasks_ok and len(keys) != selected_tasks:
+        manifest_errors.append("manifest.retest.selected_keys 数量必须等于 selected_tasks")
+
+    counts: dict[str, int | None] = {}
+    for name in ("resolved", "remaining", "remaining_vulnerable", "remaining_error", "skipped"):
+        value = rt.get(name)
+        if not _is_retest_int(value):
+            manifest_errors.append(f"manifest.retest.{name} 必须是非负整数")
+            counts[name] = None
+        else:
+            counts[name] = value
+    if all(counts[name] is not None for name in counts):
+        if counts["remaining"] != counts["remaining_vulnerable"] + counts["remaining_error"]:
+            manifest_errors.append(
+                "manifest.retest.remaining 必须等于 remaining_vulnerable + remaining_error"
+            )
+        if tasks_ok and (
+            counts["resolved"] + counts["remaining"] + counts["skipped"] != selected_tasks
+        ):
+            manifest_errors.append(
+                "manifest.retest 的 resolved + remaining + skipped 必须等于 selected_tasks"
+            )
+
+    key_lists: dict[str, list[str] | None] = {}
+    for name in ("resolved_keys", "remaining_keys", "skipped_keys"):
+        value = rt.get(name)
+        if not _is_retest_key_list(value):
+            manifest_errors.append(f"manifest.retest.{name} 必须是无重复非空字符串列表")
+            key_lists[name] = None
+        else:
+            key_lists[name] = value
+    if all(value is not None for value in key_lists.values()):
+        for list_name, count_name in (
+            ("resolved_keys", "resolved"),
+            ("remaining_keys", "remaining"),
+            ("skipped_keys", "skipped"),
+        ):
+            if counts[count_name] is not None and len(key_lists[list_name]) != counts[count_name]:
+                manifest_errors.append(
+                    f"manifest.retest.{list_name} 数量必须等于 {count_name}"
+                )
+        if keys_ok:
+            combined = (
+                key_lists["resolved_keys"]
+                + key_lists["remaining_keys"]
+                + key_lists["skipped_keys"]
+            )
+            if (
+                len(combined) != len(set(combined))
+                or len(combined) != len(keys)
+                or set(combined) != set(keys)
+            ):
+                manifest_errors.append(
+                    "manifest.retest 的 resolved/remaining/skipped_keys 必须互不重复且恰好覆盖 selected_keys"
+                )
+
+    selected_verdicts = rt.get("selected_verdicts")
+    if not (
+        isinstance(selected_verdicts, dict)
+        and keys_ok
+        and set(selected_verdicts.keys()) == set(keys)
+        and all(
+            isinstance(value, str) and value in {"VULNERABLE", "ERROR"}
+            for value in selected_verdicts.values()
+        )
+    ):
+        manifest_errors.append(
+            "manifest.retest.selected_verdicts 必须与 selected_keys 一一对应且仅含 VULNERABLE/ERROR"
+        )
+
+    merged = manifest.get("merged")
+    summary = merged.get("summary") if isinstance(merged, dict) else None
+    if isinstance(summary, dict) and all(
+        counts[name] is not None
+        for name in ("resolved", "remaining_vulnerable", "remaining_error", "skipped")
+    ):
+        expected_summary = {
+            "total": selected_tasks,
+            "vulnerable": counts["remaining_vulnerable"],
+            "error": counts["remaining_error"],
+            "blocked": counts["resolved"],
+            "skipped": counts["skipped"],
+        }
+        for field, expected_value in expected_summary.items():
+            if summary.get(field) != expected_value:
+                manifest_errors.append(
+                    f"manifest.retest 与 merged.summary.{field} 不一致"
+                )
+    artifacts = manifest.get("artifacts")
+    artifacts = artifacts if isinstance(artifacts, dict) else {}
+    if manifest.get("baseline") or artifacts.get("diff") is not None:
+        manifest_errors.append("选择性复测 manifest 不应包含 baseline 或 artifacts.diff")
+
+
 def verify_manifest(
     manifest_path: str | Path,
     *,
@@ -452,6 +613,8 @@ def verify_manifest(
                 flat.extend(shard["artifacts"])
         if flat != top_shard_records:
             manifest_errors.append("artifacts.shards 与 shards[].artifacts 记录不一致")
+
+    _validate_retest_manifest(manifest, manifest_errors)
 
     # --- completeness checks for a passed manifest --------------------------
     if status == "passed" and formats:

@@ -2,6 +2,20 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.38.0 — 2026-12-29
+
+### CI 选择性复测（ci --retest-from）
+- 将 0.37.0 的选择性复测接入 CI 流水线与 CI 配置：`aisec-eval ci` 新增 `--retest-from BASELINE_JSON` 与 `--retest-verdicts LIST`，只重跑基线扫描中匹配判定（默认 `VULNERABLE,ERROR`）的任务，生成单份标准 `scan-<run_id>.*` 报告与 CI manifest，不再执行分片合并；`suite` 目标引用的 CI 配置同样可使用 `target` + `retest_from` + `retest_verdicts`。
+- 配置与校验：CI 配置 `version: 1` 新增可选字符串字段 `retest_from`（输入路径按配置文件目录解析）与 `retest_verdicts`（启动时用 `parse_retest_verdicts` 校验并规范化逗号串），`option_map` 映射为对应 CLI 参数，CLI 覆盖配置；`--retest-verdicts` 必须配合 `--retest-from`，`--retest-from` 与 `--labs/--owasp/--surface/--search/--baseline` 互斥，非法 verdict、缺失/不兼容基线、基线无匹配 finding 或任务缺失均在创建输出目录、写 manifest、加锁及发起请求前退出 2。
+- 流水线执行：`run_ci` 在 retest 模式加载 catalog 并 `prepare_retest` 选任务，以单分片记录（`surface="retest"`、`retest=true`、实际选中 labs、`task_count=selected_tasks`、AIGoat 含 `rag.kb` 时 `reset_kb=true`）调用 `scan --retest-from ... --retest-verdicts ... --scan-id <run_id>`；AIGoat 管理员凭据需求改按选中任务的 lab surface 判断；`--dry-run` 输出 `retest_from`、`retest` 计划及单 retest 分片，不发请求也不创建输出目录。
+- 报告与 manifest：manifest 顶层记录 `retest_from`、`retest`（与复测扫描报告 `metadata.retest` 同结构，含 `schema_version=aisec-retest/1`、`partial=true`、`baseline_sha256`、`verdicts`、`selected_tasks`、`selected_keys`、`resolved`/`remaining`/`remaining_vulnerable`/`remaining_error`/`skipped` 及各 key 列表）、`merged` 与 `artifacts.shards`/`artifacts.merged` 指向同一组最终报告；`steps` 记录 `merge` 为 `ok/skipped=true/reason=retest_single_report`；coverage 按选中 `selected_keys` 核算 100%，缺失/额外任务逐项列出且在 retest 模式下无论是否 `--allow-partial` 均阻断；门禁（`--fail-on`、`--max-flaky`）、豁免与脱敏按既有逻辑生效。
+- 执行后校验与验真：新增 `retesting.validate_retest_report`，执行后核对扫描报告 `metadata.retest` 的 schema、`partial`、基线哈希、判定集合、选中任务数与 keys、`resolved/remaining/skipped` 与 key 集合以及计数恒等式，任何范围/计数不一致 fail-closed 抛 `RetestError`；`verify-manifest` 新增 `_validate_retest_manifest`，校验 CI manifest 中 `retest_from`/`retest` 成对出现、retest 字段类型/范围/计数/keys 完整性、与 `merged.summary` 的一致性，拒绝选择性复测 manifest 携带 `baseline` 或 `artifacts.diff`，要求 `status=passed` 时 `retest` 非空；旧 manifest 无 retest 字段保持兼容，suite 清单走既有递归验真。
+
+### 兼容性与验证
+- 内置目录仍为 46 实验 / 129 payload；未使用 `--retest-from` 时 `ci`/`suite`/`scan` 原有行为、报告字段与退出码不变；选择性复测强制选中范围全覆盖，`allow_partial`/`require_coverage` 不能绕过复测覆盖校验；不提供自动修复循环或定时回归调度。
+- 新增 `tests/test_release_038.py`（6 个测试函数）：CI 全流程（基线 V/E/B → 仅重测选中任务、签名 manifest、bundle/verify-bundle、JSON/MD/HTML/JUnit/SARIF 复测元数据、`--resume` 零新增请求）；持续漏洞门禁、默认脱敏、旧基线证据不落盘、waiver 命中后转通过、仅 `ERROR` 复测；CLI/配置相对路径与覆盖、dry-run 纯 JSON、冲突/非法 verdict/缺失基线/身份不兼容/无匹配 finding 全退 2；CI manifest retest 字段篡改矩阵；suite 目标引用含 `target/retest_from/retest_verdicts` 的 CI 配置实跑并递归验真；`validate_retest_report` 范围与计数异常拒绝。全量 `pytest tests` → **386 passed in 266.86s (0:04:27)**。
+- README/CHANGELOG/docs/reproduction 同步更新到 0.38.0；workflow 增加 `ci --help` 的 `--retest-from`/`--retest-verdicts` 断言，并在 container 与 demo-e2e 增加 CI 选择性复测门禁（基线后仅重测 `llm01-1`，退出码 1，校验 `retest_from`/`retest`、merged summary、coverage、单 retest 分片、merge skipped、日志与签名 failed manifest 验真）。
+
 ## 0.37.0 — 2026-12-29
 
 ### 选择性复测（scan --retest-from）

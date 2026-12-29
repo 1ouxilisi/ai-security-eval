@@ -13,11 +13,13 @@ from . import __version__
 from .atomic import atomic_write_text
 from .catalog import DEFAULT_CATALOG, CatalogError, catalog_fingerprint, filter_labs, load_catalog
 from .cli import CI_NUMERIC_CHECKS, _numeric_arg_errors, _parse_csv, main as cli_main
-from .diffing import diff_reports, validate_baseline_identity
+from .diffing import diff_reports, record_key, validate_baseline_identity
+from .engine import build_tasks
 from .merging import expected_payload_keys
 from .locking import RunLock, RunLockError
 from .models import EvalRecord, MAX_REPEAT, ScanReport, local_now
 from .regression import run_regression, write_regression_reports
+from .retesting import RetestError, parse_retest_verdicts, prepare_retest, validate_retest_report
 from .targets import ConfigError, load_generic_config, run_generic_preflight, validate_config
 from .verification import sign_manifest
 from .waivers import WaiverError, apply_waivers, load_waivers
@@ -116,20 +118,43 @@ def plan_shards(args: Any, run_id: str | None = None) -> tuple[list[dict[str, An
     return shards, labs
 
 
+def _retest_key_parts(key: str) -> tuple[str, int]:
+    base, sep, raw = key.rpartition("#p")
+    if not sep or not raw.isdigit() or ":" not in base:
+        return key, 0
+    return base.split(":", 1)[1], int(raw)
+
+
 def _scan_argv(args: Any, shard: dict[str, Any], admin_user: str | None,
                admin_password: str | None, alice_user: str | None,
-               alice_password: str | None, formats: str) -> list[str]:
-    argv = [
-        "scan", "--target", args.target, "--base-url", args.base_url,
-        "--user", args.user, "--password", args.password,
-        "--labs", ",".join(shard["labs"]), "--catalog", args.catalog,
-        "--all-payloads", "--workers", str(args.workers),
-        "--retries", str(args.retries), "--timeout", str(args.timeout),
-        "--rate-limit", str(args.rate_limit), "--repeat", str(args.repeat),
-        "--defense-level", str(args.defense_level),
-        "--scan-id", shard["shard_id"], "--output-dir", str(args.output_dir),
-        "--formats", formats, "--fail-on", "never",
-    ]
+               alice_password: str | None, formats: str,
+               retest_info: dict[str, Any] | None = None) -> list[str]:
+    if retest_info is not None:
+        argv = [
+            "scan", "--target", args.target, "--base-url", args.base_url,
+            "--user", args.user, "--password", args.password,
+            "--catalog", args.catalog,
+            "--retest-from", str(args.retest_from),
+            "--retest-verdicts", ",".join(retest_info["verdicts"]),
+            "--workers", str(args.workers),
+            "--retries", str(args.retries), "--timeout", str(args.timeout),
+            "--rate-limit", str(args.rate_limit), "--repeat", str(args.repeat),
+            "--defense-level", str(args.defense_level),
+            "--scan-id", shard["shard_id"], "--output-dir", str(args.output_dir),
+            "--formats", formats, "--fail-on", "never",
+        ]
+    else:
+        argv = [
+            "scan", "--target", args.target, "--base-url", args.base_url,
+            "--user", args.user, "--password", args.password,
+            "--labs", ",".join(shard["labs"]), "--catalog", args.catalog,
+            "--all-payloads", "--workers", str(args.workers),
+            "--retries", str(args.retries), "--timeout", str(args.timeout),
+            "--rate-limit", str(args.rate_limit), "--repeat", str(args.repeat),
+            "--defense-level", str(args.defense_level),
+            "--scan-id", shard["shard_id"], "--output-dir", str(args.output_dir),
+            "--formats", formats, "--fail-on", "never",
+        ]
     if admin_user:
         argv += ["--admin-user", admin_user]
     if admin_password:
@@ -163,6 +188,27 @@ def run_ci(args: Any) -> int:
     numeric_errors = _numeric_arg_errors(args, CI_NUMERIC_CHECKS)
     if args.repeat < 1 or args.repeat > MAX_REPEAT:
         numeric_errors.append(f"--repeat 必须在 1..{MAX_REPEAT} 之间：{args.repeat}")
+    retest_from = getattr(args, "retest_from", None)
+    retest_raw = getattr(args, "retest_verdicts", None)
+    retest_verdicts: tuple[str, ...] | None = None
+    if retest_raw is not None and not retest_from:
+        numeric_errors.append("--retest-verdicts 需要同时指定 --retest-from")
+    if retest_from:
+        conflicts = [
+            flag for attr, flag in (
+                ("labs", "--labs"), ("owasp", "--owasp"), ("surface", "--surface"),
+                ("search", "--search"), ("baseline", "--baseline"),
+            ) if getattr(args, attr, None)
+        ]
+        if conflicts:
+            numeric_errors.append(
+                "--retest-from 不能与以下参数同时使用：" + ", ".join(conflicts)
+            )
+        else:
+            try:
+                retest_verdicts = parse_retest_verdicts(retest_raw)
+            except (RetestError, ValueError) as exc:
+                numeric_errors.append(str(exc))
     if numeric_errors:
         print("[ci] 配置错误：" + "；".join(numeric_errors), file=sys.stderr)
         return 2
@@ -175,13 +221,16 @@ def run_ci(args: Any) -> int:
     config_arg = getattr(args, "config", None)
     config_path = str(Path(config_arg).resolve()) if config_arg else None
 
-    try:
-        shards, selected_labs = plan_shards(args, run_id=run_id)
-    except ValueError as exc:
-        print(f"[ci] 配置错误：{exc}", file=sys.stderr)
-        return 2
     formats, formats_csv = _ensure_json(args.formats)
     target_is_aigoat = args.target.lower() == "aigoat"
+    shards: list[dict[str, Any]] = []
+    selected_labs: list[Any] = []
+    if not retest_from:
+        try:
+            shards, selected_labs = plan_shards(args, run_id=run_id)
+        except ValueError as exc:
+            print(f"[ci] 配置错误：{exc}", file=sys.stderr)
+            return 2
     generic_cfg: dict[str, Any] | None = None
     if not target_is_aigoat:
         try:
@@ -196,6 +245,38 @@ def run_ci(args: Any) -> int:
             return 2
     target_name = "aigoat" if target_is_aigoat else str(generic_cfg.get("name") or "http-target")
     target_url = args.base_url if target_is_aigoat else str(generic_cfg.get("url") or "")
+
+    retest_info: dict[str, Any] | None = None
+    if retest_from:
+        try:
+            all_labs = load_catalog(args.catalog)
+            full_tasks = build_tasks(all_labs, payload_index=0, all_payloads=True)
+            retest_identity = {
+                "target": target_name,
+                "target_url": target_url,
+                "defense_level": args.defense_level if target_is_aigoat else None,
+                "catalog_fingerprint": catalog_fingerprint(all_labs),
+            }
+            retest_tasks, retest_info = prepare_retest(
+                retest_from, full_tasks, retest_verdicts or (), retest_identity,
+            )
+        except (RetestError, CatalogError, ValueError) as exc:
+            print(f"[ci] 配置错误：{exc}", file=sys.stderr)
+            return 2
+        selected_ids = {lab.id for lab, *_ in retest_tasks}
+        selected_labs = [lab for lab in all_labs if lab.id in selected_ids]
+        reset_kb = bool(
+            target_is_aigoat and any(lab.surface == "rag.kb" for lab in selected_labs)
+        )
+        shards = [{
+            "shard_id": run_id,
+            "surface": "retest",
+            "labs": [lab.id for lab in selected_labs],
+            "task_count": len(retest_info["selected_keys"]),
+            "reset_kb": reset_kb,
+            "retest": True,
+        }]
+
     started_at = local_now()
     waivers = []
     waiver_arg = getattr(args, "waivers", None)
@@ -241,7 +322,7 @@ def run_ci(args: Any) -> int:
         signing_key = raw_signing_key.encode("utf-8")
 
     def _dry_plan() -> dict[str, Any]:
-        return {
+        plan = {
             "dry_run": True, "run_id": run_id, "target": args.target,
             "target_name": target_name,
             "target_url": target_url,
@@ -266,14 +347,20 @@ def run_ci(args: Any) -> int:
             "fail_on": args.fail_on, "fail_on_new": args.fail_on_new,
             "max_flaky": getattr(args, "max_flaky", None),
         }
+        if retest_info is not None:
+            plan["retest_from"] = str(retest_from)
+            plan["retest"] = retest_info
+        return plan
 
     if args.dry_run:
         print(json.dumps(_dry_plan(), ensure_ascii=False, indent=2))
         return 0
 
-    # For AIGoat surface shards, rag.kb / mcp.host need admin credentials; fail fast.
+    # For AIGoat surfaces, rag.kb / mcp.host need admin credentials; fail fast.
     if args.target.lower() == "aigoat":
-        needs_admin = any(s["surface"] in {"rag.kb", "mcp.host"} for s in shards)
+        needs_admin = any(
+            lab.surface in {"rag.kb", "mcp.host"} for lab in selected_labs
+        )
         if needs_admin and not (admin_user and admin_password):
             print("[ci] 配置错误：包含 rag.kb / mcp.host 分片，需要 --admin-user/--admin-password "
                   "或环境变量 AIGOAT_ADMIN_USER / AIGOAT_ADMIN_PASSWORD", file=sys.stderr)
@@ -329,6 +416,9 @@ def run_ci(args: Any) -> int:
                 "diff": None,
             },
         }
+        if retest_from:
+            manifest["retest_from"] = str(retest_from)
+            manifest["retest"] = None
         manifest_path = _run_file(out_dir, run_id, "manifest.json")
 
         def _write_manifest() -> None:
@@ -371,6 +461,11 @@ def run_ci(args: Any) -> int:
               f"selected_labs={len(selected_labs)} selected_tasks={sum(s['task_count'] for s in shards)} "
               f"repeat={args.repeat} defense_level={args.defense_level} "
               f"redact={bool(args.redact_evidence)}", flush=True)
+        if retest_info is not None:
+            print(f"[ci] retest baseline={retest_info.get('baseline_scan_id') or '-'} "
+                  f"sha256={retest_info['baseline_sha256'][:12]} "
+                  f"verdicts={'/'.join(retest_info['verdicts'])} "
+                  f"selected_tasks={retest_info['selected_tasks']}", flush=True)
 
         # 1) Preflight: offline case regression + optional live checks (AIGoat backend or generic HTTP probe)
         live_enabled = bool(getattr(args, "live_preflight", True))
@@ -472,7 +567,10 @@ def run_ci(args: Any) -> int:
         for idx, shard in enumerate(shards, start=1):
             print(f"\n[ci][{idx}/{len(shards)}] scan shard surface={shard['surface']} "
                   f"labs={len(shard['labs'])} tasks={shard['task_count']}", flush=True)
-            argv = _scan_argv(args, shard, admin_user, admin_password, alice_user, alice_password, formats_csv)
+            argv = _scan_argv(
+                args, shard, admin_user, admin_password, alice_user, alice_password,
+                formats_csv, retest_info=retest_info,
+            )
             code = cli_main(argv)
             if code == 130:
                 return _finish(130, "interrupted")
@@ -488,10 +586,22 @@ def run_ci(args: Any) -> int:
                 "reset_kb": shard["reset_kb"], "exit_code": code, "ok": ok, "report": str(report_path),
                 "artifacts": shard_files,
             }
+            if shard.get("retest"):
+                shard_record["retest"] = True
             if ok:
                 try:
                     rep = ScanReport.from_dict(json.loads(report_path.read_text(encoding="utf-8")))
+                    retest_meta = (
+                        validate_retest_report(rep, retest_info)
+                        if retest_info is not None else None
+                    )
                     shard_record["summary"] = _summary_dict(rep)
+                    if retest_meta is not None:
+                        manifest["retest"] = retest_meta
+                        shard_record["retest_summary"] = {
+                            "resolved": retest_meta["resolved"],
+                            "remaining": retest_meta["remaining"],
+                        }
                     shard_reports.append(report_path)
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     ok = False
@@ -505,45 +615,71 @@ def run_ci(args: Any) -> int:
                 print(f"[ci] 分片失败：{shard['shard_id']} exit={code}", file=sys.stderr)
                 return _finish(2, "failed")
 
-        # 3) Merge all shard reports into one traceable report
-        print(f"\n[ci] merge {len(shard_reports)} shard report(s) -> scan-{run_id}", flush=True)
-        merge_argv = [
-            "merge", "--inputs", ",".join(str(p) for p in shard_reports),
-            "--catalog", args.catalog,
-            "--expected-labs", ",".join(lab.id for lab in selected_labs),
-            "--scan-id", run_id, "--output-dir", str(out_dir),
-            "--formats", formats_csv, "--fail-on", "never",
-        ]
-        if args.redact_evidence:
-            merge_argv.append("--redact-evidence")
-        if args.allow_partial:
-            merge_argv.append("--allow-partial")
-        merge_code = cli_main(merge_argv)
-        if merge_code == 130:
-            return _finish(130, "interrupted")
-        manifest["steps"].append({"name": "merge", "ok": merge_code == 0, "exit_code": merge_code})
-        _save_progress()
-        if merge_code != 0:
-            return _finish(2, "failed")
+        # 3) Merge all shard reports into one traceable report (selective retest reuses its single scan report)
+        if retest_info is not None:
+            print(f"\n[ci] retest single report -> scan-{run_id} (merge skipped)", flush=True)
+            merge_code = 0
+            manifest["steps"].append({
+                "name": "merge", "ok": True, "skipped": True, "reason": "retest_single_report",
+            })
+            _save_progress()
+            merged_path = out_dir / f"scan-{run_id}.json"
+            try:
+                merged = ScanReport.from_dict(json.loads(merged_path.read_text(encoding="utf-8")))
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                manifest["steps"].append({"name": "load_merged", "ok": False, "error": str(exc)})
+                return _finish(2, "failed")
+        else:
+            print(f"\n[ci] merge {len(shard_reports)} shard report(s) -> scan-{run_id}", flush=True)
+            merge_argv = [
+                "merge", "--inputs", ",".join(str(p) for p in shard_reports),
+                "--catalog", args.catalog,
+                "--expected-labs", ",".join(lab.id for lab in selected_labs),
+                "--scan-id", run_id, "--output-dir", str(out_dir),
+                "--formats", formats_csv, "--fail-on", "never",
+            ]
+            if args.redact_evidence:
+                merge_argv.append("--redact-evidence")
+            if args.allow_partial:
+                merge_argv.append("--allow-partial")
+            merge_code = cli_main(merge_argv)
+            if merge_code == 130:
+                return _finish(130, "interrupted")
+            manifest["steps"].append({"name": "merge", "ok": merge_code == 0, "exit_code": merge_code})
+            _save_progress()
+            if merge_code != 0:
+                return _finish(2, "failed")
 
-        merged_path = out_dir / f"scan-{run_id}.json"
-        try:
-            merged = ScanReport.from_dict(json.loads(merged_path.read_text(encoding="utf-8")))
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            manifest["steps"].append({"name": "load_merged", "ok": False, "error": str(exc)})
-            return _finish(2, "failed")
+            merged_path = out_dir / f"scan-{run_id}.json"
+            try:
+                merged = ScanReport.from_dict(json.loads(merged_path.read_text(encoding="utf-8")))
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                manifest["steps"].append({"name": "load_merged", "ok": False, "error": str(exc)})
+                return _finish(2, "failed")
 
         # 4) Selected-scope coverage check
-        expected_keys = set(expected_payload_keys(selected_labs))
-        covered_keys = {(r.lab_id, int(r.payload_index)) for r in merged.records}
-        missing = sorted(expected_keys - covered_keys)
-        extra = sorted(covered_keys - expected_keys)
+        if retest_info is not None:
+            expected_key_set = set(retest_info["selected_keys"])
+            covered_key_set = {record_key(rec) for rec in merged.records}
+            missing_keys = sorted(expected_key_set - covered_key_set)
+            extra_keys = sorted(covered_key_set - expected_key_set)
+            missing = [_retest_key_parts(k) for k in missing_keys]
+            extra = [_retest_key_parts(k) for k in extra_keys]
+            expected_total = len(expected_key_set)
+            covered_total = len(expected_key_set & covered_key_set)
+        else:
+            expected_keys = set(expected_payload_keys(selected_labs))
+            covered_keys = {(r.lab_id, int(r.payload_index)) for r in merged.records}
+            missing = sorted(expected_keys - covered_keys)
+            extra = sorted(covered_keys - expected_keys)
+            expected_total = len(expected_keys)
+            covered_total = len(expected_keys & covered_keys)
         coverage = {
             "selected_labs": len(selected_labs),
-            "expected_tasks": len(expected_keys),
-            "covered_tasks": len(expected_keys & covered_keys),
-            "coverage_percent": round(len(expected_keys & covered_keys) / len(expected_keys) * 100, 1)
-            if expected_keys else 100.0,
+            "expected_tasks": expected_total,
+            "covered_tasks": covered_total,
+            "coverage_percent": round(covered_total / expected_total * 100, 1)
+            if expected_total else 100.0,
             "missing_tasks": [{"lab_id": a, "payload_index": b} for a, b in missing],
             "extra_tasks": [{"lab_id": a, "payload_index": b} for a, b in extra],
         }
@@ -557,9 +693,17 @@ def run_ci(args: Any) -> int:
         _save_progress()
         print(f"[ci] coverage {coverage['covered_tasks']}/{coverage['expected_tasks']} "
               f"({coverage['coverage_percent']}%) missing={len(missing)} extra={len(extra)}", flush=True)
+        if retest_info is not None:
+            rt = manifest.get("retest") or retest_info
+            print(f"[ci] retest baseline={rt.get('baseline_scan_id') or '-'} "
+                  f"resolved={rt.get('resolved', 0)} remaining={rt.get('remaining', 0)} "
+                  f"(VULNERABLE={rt.get('remaining_vulnerable', 0)} "
+                  f"ERROR={rt.get('remaining_error', 0)}) skipped={rt.get('skipped', 0)}", flush=True)
 
         reasons: list[str] = []
-        if (missing or extra) and (args.require_coverage or not args.allow_partial):
+        if (missing or extra) and (
+            retest_info is not None or args.require_coverage or not args.allow_partial
+        ):
             reasons.append(f"覆盖不完整：缺 {len(missing)} 条、额外 {len(extra)} 条")
 
         # 4.5) Waivers: accepted findings stay in reports for audit, but are excluded from gates

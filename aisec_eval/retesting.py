@@ -194,3 +194,55 @@ def finalize_retest_info(
         "skipped_keys": skipped_keys,
     })
     return out
+
+
+def validate_retest_report(report: ScanReport, expected: dict[str, Any]) -> dict[str, Any]:
+    """Validate that a retest scan report matches the prepared baseline plan.
+
+    This is a defense-in-depth check for callers (such as the CI pipeline) that
+    invoke a retest scan and then consume its report: the report must be marked
+    partial, reference the exact baseline/verdicts/selected keys, contain one
+    non-duplicate record per selected task, and carry coherent transition
+    counters.
+    """
+    meta = report.metadata if isinstance(report.metadata, dict) else {}
+    rt = meta.get("retest")
+    if not isinstance(rt, dict):
+        raise RetestError("复测报告缺少 metadata.retest")
+    if rt.get("schema_version") != RETEST_SCHEMA:
+        raise RetestError(f"复测报告 schema_version 无效：{rt.get('schema_version')!r}")
+    if rt.get("partial") is not True:
+        raise RetestError("复测报告必须标记 partial=true")
+    if rt.get("baseline_sha256") != expected.get("baseline_sha256"):
+        raise RetestError("复测报告 baseline_sha256 与基线计划不一致")
+    if rt.get("verdicts") != list(expected.get("verdicts") or []):
+        raise RetestError("复测报告 verdicts 与基线计划不一致")
+    if rt.get("selected_keys") != list(expected.get("selected_keys") or []):
+        raise RetestError("复测报告 selected_keys 与基线计划不一致")
+    if rt.get("selected_tasks") != expected.get("selected_tasks"):
+        raise RetestError("复测报告 selected_tasks 与基线计划不一致")
+
+    selected = rt.get("selected_keys")
+    keys = [record_key(rec) for rec in report.records]
+    if (
+        not isinstance(selected, list)
+        or len(keys) != len(set(keys))
+        or set(keys) != set(selected)
+        or len(keys) != len(selected)
+    ):
+        raise RetestError("复测报告记录范围与基线选中任务不一致")
+
+    counts = {
+        name: rt.get(name)
+        for name in ("resolved", "remaining", "remaining_vulnerable", "remaining_error", "skipped")
+    }
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in counts.values()
+    ):
+        raise RetestError("复测报告统计字段无效")
+    if counts["remaining"] != counts["remaining_vulnerable"] + counts["remaining_error"]:
+        raise RetestError("复测报告 remaining 与 remaining_vulnerable/remaining_error 不一致")
+    if counts["resolved"] + counts["remaining"] + counts["skipped"] != len(selected):
+        raise RetestError("复测报告 resolved/remaining/skipped 与 selected_tasks 不一致")
+    return rt

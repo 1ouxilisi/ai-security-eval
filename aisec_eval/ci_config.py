@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import yaml
 
 from .models import MAX_REPEAT
+from .retesting import RetestError, parse_retest_verdicts
 
 CONFIG_VERSION = 1
 VALID_FORMATS = {"json", "md", "html", "junit", "sarif"}
@@ -21,6 +22,7 @@ STRING_KEYS = {
     "target", "base_url", "user", "admin_user", "alice_user", "catalog",
     "owasp", "surface", "search", "split_by", "output_dir", "run_id",
     "baseline", "waivers", "fail_on_new", "fail_on", "cases_dir",
+    "retest_from", "retest_verdicts",
 }
 BOOL_KEYS = {
     "redact_evidence", "resume", "allow_partial", "require_coverage",
@@ -42,6 +44,7 @@ PATH_INPUT_KEYS = {
     "waivers": "file",
     "catalog": "dir",
     "cases_dir": "dir",
+    "retest_from": "file",
 }
 
 
@@ -210,6 +213,11 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
                     text = _resolve_input_path(text, base_dir, "target", "file")
             elif key in PATH_INPUT_KEYS:
                 text = _resolve_input_path(text, base_dir, key, PATH_INPUT_KEYS[key])
+            elif key == "retest_verdicts":
+                try:
+                    text = ",".join(parse_retest_verdicts(text))
+                except RetestError as exc:
+                    raise CIConfigError(str(exc)) from exc
             values[key] = text
         elif key == "labs":
             values[key] = _validate_labs(value)
@@ -285,6 +293,8 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         "run_id": "--run-id",
         "formats": "--formats",
         "baseline": "--baseline",
+        "retest_from": "--retest-from",
+        "retest_verdicts": "--retest-verdicts",
         "waivers": "--waivers",
         "fail_on_new": "--fail-on-new",
         "fail_on": "--fail-on",

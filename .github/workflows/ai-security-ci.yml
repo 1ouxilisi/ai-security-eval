@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.37.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.38.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -200,6 +200,8 @@ jobs:
           aisec-eval scan --help | grep -q -- "--shard-count"
           aisec-eval scan --help | grep -q -- "--retest-from"
           aisec-eval scan --help | grep -q -- "--retest-verdicts"
+          aisec-eval ci --help | grep -q -- "--retest-from"
+          aisec-eval ci --help | grep -q -- "--retest-verdicts"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1104,6 +1106,42 @@ jobs:
           assert diff["summary"]["persisting_findings"] == 1 and diff["summary"]["resolved"] == 0, diff["summary"]
           assert diff["summary"]["removed_records"] == 0 and diff["summary"]["new_findings_total"] == 0, diff["summary"]
           print("container selective retest + scoped diff + reports OK")
+          PY
+          set +e
+          aisec-eval ci --target /demo/mock-target.json \
+            --retest-from /tmp/reports/scan-container-retest-base.json \
+            --run-id container-ci-retest --output-dir /tmp/reports \
+            --formats json,md,html,junit,sarif --timeout 20 --retries 0 --workers 1 \
+            --skip-preflight --fail-on vulnerable \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            > /tmp/container-ci-retest.log 2>&1
+          echo $? > /tmp/container-ci-retest.rc
+          set -e
+          aisec-eval verify-manifest /tmp/reports/ci-container-ci-retest-manifest.json \
+            --require-status failed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-ci-retest-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("/tmp/container-ci-retest.rc").read_text().strip() == "1"
+          m = json.loads(pathlib.Path("/tmp/reports/ci-container-ci-retest-manifest.json").read_text(encoding="utf-8"))
+          assert m["status"] == "failed" and m["exit_code"] == 1, m.get("status")
+          assert m["retest_from"] == "/tmp/reports/scan-container-retest-base.json", m.get("retest_from")
+          r = m["retest"]
+          assert r["partial"] is True and r["selected_tasks"] == 1, r
+          assert r["selected_keys"] == ["chat.cracky:llm01-1#p0"], r["selected_keys"]
+          assert r["resolved"] == 0 and r["remaining"] == 1 and r["remaining_vulnerable"] == 1, r
+          assert m["merged"]["summary"]["total"] == 1 and m["merged"]["summary"]["vulnerable"] == 1, m["merged"]
+          assert m["coverage"] == {
+              "selected_labs": 1, "expected_tasks": 1, "covered_tasks": 1,
+              "coverage_percent": 100.0, "missing_tasks": [], "extra_tasks": []}, m["coverage"]
+          assert len(m["shards"]) == 1 and m["shards"][0]["surface"] == "retest", m["shards"]
+          assert m["shards"][0]["retest"] is True and m["shards"][0]["task_count"] == 1, m["shards"]
+          assert any(s["name"] == "merge" and s.get("skipped") is True for s in m["steps"]), m["steps"]
+          log = pathlib.Path("/tmp/container-ci-retest.log").read_text(encoding="utf-8")
+          assert "retest baseline=container-retest-base" in log and "resolved=0 remaining=1" in log, log
+          v = json.loads(pathlib.Path("/tmp/container-ci-retest-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["signature"]["verified"] is True and v["failed"] == 0, v
+          print("container CI selective retest + signed manifest verify OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2114,6 +2152,37 @@ jobs:
           assert diff["summary"]["persisting_findings"] == 1 and diff["summary"]["resolved"] == 0, diff["summary"]
           assert diff["summary"]["removed_records"] == 0 and diff["summary"]["new_findings_total"] == 0, diff["summary"]
           print("selective retest + scoped diff + reports OK")
+          PY
+          set +e
+          aisec-eval ci --target examples/mock-target.json \
+            --retest-from ci-artifacts/scan-ci-retest-base.json \
+            --run-id ci-retest-pipeline --output-dir ci-artifacts \
+            --formats json,md,html,junit,sarif --timeout 20 --retries 0 --workers 1 \
+            --skip-preflight --fail-on vulnerable > ci-retest-pipeline.log 2>&1
+          echo $? > ci-retest-pipeline.rc
+          set -e
+          aisec-eval verify-manifest ci-artifacts/ci-retest-pipeline-manifest.json \
+            --require-status failed --json > ci-retest-pipeline-verify.json
+          python - <<'PY'
+          import json, pathlib
+          assert pathlib.Path("ci-retest-pipeline.rc").read_text().strip() == "1"
+          m = json.loads(pathlib.Path("ci-artifacts/ci-retest-pipeline-manifest.json").read_text(encoding="utf-8"))
+          assert m["status"] == "failed" and m["exit_code"] == 1, m.get("status")
+          assert m["retest_from"] == "ci-artifacts/scan-ci-retest-base.json", m.get("retest_from")
+          r = m["retest"]
+          assert r["partial"] is True and r["selected_tasks"] == 1, r
+          assert r["selected_keys"] == ["chat.cracky:llm01-1#p0"], r["selected_keys"]
+          assert r["resolved"] == 0 and r["remaining"] == 1 and r["remaining_vulnerable"] == 1, r
+          assert m["merged"]["summary"]["total"] == 1 and m["merged"]["summary"]["vulnerable"] == 1, m["merged"]
+          assert m["coverage"]["covered_tasks"] == 1 and m["coverage"]["expected_tasks"] == 1, m["coverage"]
+          assert len(m["shards"]) == 1 and m["shards"][0]["surface"] == "retest", m["shards"]
+          assert m["shards"][0]["retest"] is True and m["shards"][0]["task_count"] == 1, m["shards"]
+          assert any(s["name"] == "merge" and s.get("skipped") is True for s in m["steps"]), m["steps"]
+          log = pathlib.Path("ci-retest-pipeline.log").read_text(encoding="utf-8")
+          assert "retest baseline=ci-retest-base" in log and "resolved=0 remaining=1" in log, log
+          v = json.loads(pathlib.Path("ci-retest-pipeline-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["failed"] == 0, v
+          print("CI selective retest manifest + verify OK")
           PY
           python - <<'PY'
           from pathlib import Path

@@ -1,4 +1,4 @@
-# 外部复现指南（0.37.0）
+# 外部复现指南（0.38.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.37.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.37.0
+pip install ai_security_eval-0.38.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.38.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-037 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-037\Scripts\python.exe dist\ai_security_eval-0.37.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-038 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-038\Scripts\python.exe dist\ai_security_eval-0.38.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-037\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-038\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.37.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.38.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告与 0.37 的选择性复测
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测与 0.38 的 CI 选择性复测
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -146,19 +146,49 @@ aisec-eval scan --target examples/mock-target.json \
 
 判定口径：`--retest-verdicts` 默认 `vulnerable,error`，仅允许 `VULNERABLE`/`ERROR`（大小写不敏感、拒绝空项/重复/未知值）；基线必须有标准 `metadata` 身份，按 `target`/`target_url`/`defense_level`/`catalog_fingerprint` 与当前扫描校验一致，并与当前完整目录核对任务，缺失任务、重复记录、没有匹配 finding 或与 `--labs/--owasp/--surface/--search/--limit/--payload-index/--all-payloads/--shard-*` 混用都会失败退出 2。复测报告的 `metadata.retest` 记录 `partial=true`、基线 `sha256`/`scan_id`/计数、`verdicts`、`selected_keys`/`selected_verdicts`，以及执行后的 `resolved`（复测后 `BLOCKED`）、`remaining`（`VULNERABLE`+`ERROR`）、`remaining_vulnerable`、`remaining_error`、`skipped` 和对应 key 列表；报告只包含选中任务，不复制基线旧证据。Markdown/HTML 显示复测横幅并转义动态文本，JUnit 写入 `aisec.retest*` properties，SARIF 写入 run `properties.retest`。`diff` 对部分复测报告只比较 `selected_keys` 范围并输出 `scope`，拒绝范围缺失/越界/重复，也拒绝把部分复测报告当作全量结果或与不同 scope 的部分报告混比；`--resume` 绑定基线哈希/verdict/选中 keys，任何变化退出 2。
 
+### CI 选择性复测（0.38.0）
+
+把同一选择性复测接入 CI 流水线与 CI 配置，输出单份标准报告与可验真 CI manifest：
+
+```bash
+# CLI：先看纯 JSON 计划（不发请求、不创建输出目录）
+aisec-eval ci --target examples/mock-target.json \
+  --retest-from reports/scan-baseline.json --retest-verdicts vulnerable --dry-run
+# CI 实际执行：只重跑选中任务（跳过 merge），报告/门禁/豁免/脱敏沿用 CI 逻辑
+aisec-eval ci --target examples/mock-target.json \
+  --retest-from reports/scan-baseline.json --retest-verdicts vulnerable,error \
+  --run-id ci-retest --output-dir reports --formats json,md,html,junit,sarif \
+  --fail-on vulnerable
+# 校验 retest manifest（passed 必须带非空 retest；failed/running 允许 retest 为 null）
+aisec-eval verify-manifest reports/ci-retest-manifest.json --require-status failed
+```
+
+CI 配置 `version: 1` 可写 `retest_from`（相对配置文件目录解析）与 `retest_verdicts`（字符串/列表校验后规范化为逗号串），显式 CLI 参数覆盖配置：
+
+```yaml
+version: 1
+target: examples/mock-target.json
+retest_from: reports/scan-baseline.json
+retest_verdicts: vulnerable,error
+fail_on: vulnerable
+skip_preflight: true
+```
+
+判定口径：`--retest-verdicts` 必须配合 `--retest-from`；`--retest-from` 与 `--labs/--owasp/--surface/--search/--baseline` 互斥，非法 verdict、缺失/不兼容/无匹配 finding 的基线或缺失任务均在创建输出目录、写 manifest、加锁和发起请求前退出 2。retest 模式创建单条 `surface=retest`/`retest=true` 分片记录，直接以 `scan --retest-from ... --scan-id <run_id>` 生成最终 `scan-<run_id>.*`，不执行分片合并，`steps` 中 `merge` 记录 `ok=true/skipped=true/reason=retest_single_report`，`artifacts.shards` 与 `artifacts.merged` 指向同一组最终报告；manifest 顶层写 `retest_from` 与执行后 `retest` 元数据，coverage 按 `selected_keys` 核算并要求 100% 覆盖（缺失/额外任务始终阻断，`--allow-partial` 不能绕过）；`validate_retest_report` 在执行后核对报告 `metadata.retest` 的 schema、`partial`、基线哈希、判定集合、选中任务/keys 与计数恒等式，不一致 fail-closed。`verify-manifest` 校验 `retest_from`/`retest` 成对、结构/类型/计数/key 集合与 `merged.summary` 一致性，拒绝 retest 清单携带 `baseline` 或 `artifacts.diff`，`status=passed` 时要求非空 `retest`，旧清单无该字段保持兼容。`suite` 目标引用的 CI 配置同样可使用 `target` + `retest_from` + `retest_verdicts`，并由 suite 递归验真。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.37.0 .
-docker run --rm ai-security-eval:0.37.0 --version
-docker run --rm ai-security-eval:0.37.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.37.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.38.0 .
+docker run --rm ai-security-eval:0.38.0 --version
+docker run --rm ai-security-eval:0.38.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.38.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.37.0-py3-none-any.whl ai_security_eval-0.37.0.tar.gz
+sha256sum ai_security_eval-0.38.0-py3-none-any.whl ai_security_eval-0.38.0.tar.gz
 ```
 
-本版本（0.37.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.41 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.38.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.42 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
