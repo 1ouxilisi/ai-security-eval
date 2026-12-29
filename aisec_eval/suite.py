@@ -43,7 +43,7 @@ from .suite_baseline import (
     validate_snapshot_payload,
     validate_suite_baseline_manifest_object,
 )
-from .suite_reporting import render_suite_junit, render_suite_sarif
+from .suite_reporting import render_suite_html, render_suite_junit, render_suite_sarif
 from .verification import (
     MANIFEST_SCHEMA_VERSION,
     _sha256_file,
@@ -61,7 +61,7 @@ SUITE_TARGET_TIMEOUT_EXIT = 124
 SUITE_TERMINATE_GRACE_SECONDS = 5.0
 SUITE_KILL_GRACE_SECONDS = 1.0
 SUITE_MANIFEST_TYPE = "suite"
-SUITE_FORMATS = ("md", "junit", "sarif")
+SUITE_FORMATS = ("md", "html", "junit", "sarif")
 DEFAULT_SUITE_FORMATS = "md"
 DEFAULT_SUITE_OUTPUT_DIR = Path("reports")
 
@@ -244,16 +244,16 @@ def _validate_suite_formats(value: Any, *, where: str = "formats") -> str:
         items = [x.strip().lower() for x in value]
     else:
         raise SuiteConfigError(
-            f"{where} 必须是逗号分隔字符串或非空字符串数组（允许：md,junit,sarif）"
+            f"{where} 必须是逗号分隔字符串或非空字符串数组（允许：md,html,junit,sarif）"
         )
     if not items:
         raise SuiteConfigError(
-            f"{where} 不能为空（允许：md,junit,sarif；md 始终生成）"
+            f"{where} 不能为空（允许：md,html,junit,sarif；md 始终生成）"
         )
     invalid = sorted({x for x in items if x not in SUITE_FORMATS})
     if invalid:
         raise SuiteConfigError(
-            f"{where} 含未知格式：{', '.join(invalid)}（允许：md,junit,sarif）"
+            f"{where} 含未知格式：{', '.join(invalid)}（允许：md,html,junit,sarif）"
         )
     selected = set(items)
     selected.add("md")
@@ -272,6 +272,7 @@ def _suite_report_paths(stem: str, suite_dir: Path, formats: str) -> dict[str, P
     selected = set(formats.split(","))
     return {
         "md": suite_dir / f"{stem}.md",
+        "html": suite_dir / f"{stem}.html" if "html" in selected else None,
         "junit": suite_dir / f"{stem}-junit.xml" if "junit" in selected else None,
         "sarif": suite_dir / f"{stem}.sarif" if "sarif" in selected else None,
     }
@@ -2106,6 +2107,11 @@ def _execute_suite(
 
     try:
         markdown = _render_summary_markdown(manifest)
+        html_text = (
+            render_suite_html(suite_dir, manifest)
+            if report_paths["html"] is not None
+            else None
+        )
         junit_bytes = (
             render_suite_junit(suite_dir, manifest)
             if report_paths["junit"] is not None
@@ -2129,6 +2135,11 @@ def _execute_suite(
         atomic_write_text(summary_path, markdown)
         summary_record = _file_record(summary_path, suite_dir, role="summary")
         manifest["artifacts"].append(summary_record)
+        if report_paths["html"] is not None and html_text is not None:
+            atomic_write_text(report_paths["html"], html_text)
+            manifest["artifacts"].append(
+                _file_record(report_paths["html"], suite_dir, role="html")
+            )
         if report_paths["junit"] is not None and junit_bytes is not None:
             atomic_write_bytes(report_paths["junit"], junit_bytes)
             manifest["artifacts"].append(
@@ -2171,7 +2182,7 @@ def _execute_suite(
         return 2
 
     selected_formats = set(formats.split(","))
-    for fmt in ("junit", "sarif"):
+    for fmt in ("html", "junit", "sarif"):
         if fmt in selected_formats:
             continue
         stale = _suite_report_paths(stem, suite_dir, fmt)[fmt]
@@ -2230,6 +2241,8 @@ def _execute_suite(
     )
     print(f"[suite] manifest：{manifest_path}", flush=True)
     print(f"[suite] 摘要：{summary_path}", flush=True)
+    if report_paths["html"] is not None:
+        print(f"[suite] HTML：{report_paths['html']}", flush=True)
     if report_paths["junit"] is not None:
         print(f"[suite] JUnit：{report_paths['junit']}", flush=True)
     if report_paths["sarif"] is not None:
@@ -2574,6 +2587,11 @@ def run_suite(
             "manifest": str(manifest_path),
             "summary": str(summary_path),
             "formats": effective_formats,
+            "html": (
+                str(dry_report_paths["html"])
+                if dry_report_paths["html"] is not None
+                else None
+            ),
             "junit": (
                 str(dry_report_paths["junit"])
                 if dry_report_paths["junit"] is not None
@@ -2942,6 +2960,7 @@ def verify_suite_payload(
     by_rel: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
     target_manifest_roles: set[str] = set()
     summary_roles: list[str] = []
+    html_roles: list[str] = []
     junit_roles: list[str] = []
     sarif_roles: list[str] = []
     baseline_snapshot_roles: list[str] = []
@@ -2951,16 +2970,18 @@ def verify_suite_payload(
         role = record.get("role")
         rel = record.get("relative_path")
         if role not in (
-            "target-manifest", "summary", "junit", "sarif", "baseline-snapshot"
+            "target-manifest", "summary", "html", "junit", "sarif", "baseline-snapshot"
         ):
             merr(
                 f"suite artifacts 记录 role 非法：{role!r}"
-                "（仅支持 target-manifest/summary/junit/sarif/baseline-snapshot）"
+                "（仅支持 target-manifest/summary/html/junit/sarif/baseline-snapshot）"
             )
         if role == "target-manifest" and isinstance(rel, str):
             target_manifest_roles.add(rel)
         if role == "summary" and isinstance(rel, str):
             summary_roles.append(rel)
+        if role == "html" and isinstance(rel, str):
+            html_roles.append(rel)
         if role == "junit" and isinstance(rel, str):
             junit_roles.append(rel)
         if role == "sarif" and isinstance(rel, str):
@@ -3254,6 +3275,7 @@ def verify_suite_payload(
         else:
             report_stem = ""
     for role, fmt, suffix, role_paths in (
+        ("html", "html", ".html", html_roles),
         ("junit", "junit", "-junit.xml", junit_roles),
         ("sarif", "sarif", ".sarif", sarif_roles),
     ):

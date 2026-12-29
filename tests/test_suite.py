@@ -22,7 +22,7 @@ from aisec_eval import suite_baseline as suite_baseline_mod
 from aisec_eval.bundling import create_bundle, verify_bundle
 from aisec_eval.models import local_now
 from aisec_eval.suite import SuiteConfigError, load_suite_config, run_suite
-from aisec_eval.suite_reporting import render_suite_junit, render_suite_sarif
+from aisec_eval.suite_reporting import render_suite_html, render_suite_junit, render_suite_sarif
 from aisec_eval.verification import sign_manifest, verify_manifest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1870,7 +1870,7 @@ def test_suite_parallel_real_subprocess_with_signed_targets(
         suite_dir = tmp_path / "out" / "suite-real-par"
         manifest_path = suite_dir / "suite-real-par-manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert manifest["tool_version"] == "0.35.0"
+        assert manifest["tool_version"] == "0.36.0"
         assert manifest["max_parallel"] == 2
         assert [t["id"] for t in manifest["targets"]] == ["alpha", "beta"]
         assert [t["status"] for t in manifest["targets"]] == ["passed", "passed"]
@@ -1934,7 +1934,7 @@ def test_suite_target_timeout_config_cli_manifest_and_legacy(
     out_dir = tmp_path / "out" / "suite-to-default"
     manifest_path = out_dir / "suite-to-default-manifest.json"
     original = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert original["tool_version"] == "0.35.0"
+    assert original["tool_version"] == "0.36.0"
     assert original["target_timeout_sec"] == 0
     md = (out_dir / "suite-to-default.md").read_text(encoding="utf-8")
     assert "单目标超时：target_timeout_sec=0（0 表示不限制）" in md
@@ -2251,7 +2251,7 @@ def test_suite_timeout_config_cli_manifest_and_legacy(
     out_dir = tmp_path / "out" / "suite-sto-default"
     manifest_path = out_dir / "suite-sto-default-manifest.json"
     original = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert original["tool_version"] == "0.35.0"
+    assert original["tool_version"] == "0.36.0"
     assert original["suite_timeout_sec"] == 0
     md = (out_dir / "suite-sto-default.md").read_text(encoding="utf-8")
     assert "套件总超时：suite_timeout_sec=0（0 表示不限制）" in md
@@ -3220,7 +3220,7 @@ def test_suite_gate_config_cli_dry_run_and_manifest_verification(
     manifest_path = suite_dir / "suite-gate-pass-manifest.json"
     raw = manifest_path.read_bytes()
     data = json.loads(raw.decode("utf-8"))
-    assert data["tool_version"] == "0.35.0"
+    assert data["tool_version"] == "0.36.0"
     assert data["status"] == "passed" and data["exit_code"] == 0
     assert data["suite_gate"] == {
         "max_vulnerable": 0,
@@ -3579,7 +3579,7 @@ def test_suite_gate_legacy_027_resume_recomputes_policy(
     assert "复用=['alpha']；重跑=['beta']" in output
     assert len(fake.actual_calls) == 3
     second = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert second["tool_version"] == "0.35.0"
+    assert second["tool_version"] == "0.36.0"
     assert second["status"] == "failed" and second["exit_code"] == 1
     assert second["suite_gate"] == {
         "max_vulnerable": 1,
@@ -3613,7 +3613,7 @@ def test_suite_formats_config_cli_dry_run_reports_bundle_and_legacy_verify(
     string_path = _write_suite_config(base, targets, formats="MD")
     assert load_suite_config(string_path)["formats"] == "md"
 
-    for bad in ("", ",", [], ["md", 1], "md,html", "html", 1, True, None):
+    for bad in ("", ",", [], ["md", 1], "md,pdf", "pdf", 1, True, None):
         bad_path = _write_suite_config(base, targets, formats=bad)
         with pytest.raises(SuiteConfigError, match="formats"):
             load_suite_config(bad_path)
@@ -3651,7 +3651,7 @@ def test_suite_formats_config_cli_dry_run_reports_bundle_and_legacy_verify(
     assert cli_payload["sarif"] is None
     assert cli.main([
         "suite", "--config", str(canonical_path), "--output-dir", str(out_dry),
-        "--run-id", "fmt-cli-bad", "--formats", "html",
+        "--run-id", "fmt-cli-bad", "--formats", "pdf",
     ]) == 2
     assert not out_dry.exists()
 
@@ -3792,7 +3792,7 @@ def test_suite_formats_config_cli_dry_run_reports_bundle_and_legacy_verify(
     ) == 0, capsys.readouterr().err
     resumed = json.loads(legacy_manifest_path.read_text(encoding="utf-8"))
     assert resumed["formats"] == "md,junit,sarif"
-    assert resumed["tool_version"] == "0.35.0"
+    assert resumed["tool_version"] == "0.36.0"
     assert (legacy_dir / "suite-legacy-fmt-junit.xml").is_file()
     assert (legacy_dir / "suite-legacy-fmt.sarif").is_file()
     assert verify_manifest(legacy_manifest_path, require_status="passed")["ok"] is True
@@ -5086,3 +5086,331 @@ def test_suite_baseline_signature_unsigned_tampered_and_legacy_compatibility(
         baseline_signing_key_env="AISEC_031_TAMPER_KEY",
     ) == 0
     assert len(fake.actual_calls) == 2
+
+
+def test_suite_html_config_cli_dry_run_report_verify_bundle_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = tmp_path / "html-cfg"
+    base.mkdir()
+    cfg_a = _write_ci_target_config(base, "a")
+    cfg_b = _write_ci_target_config(base, "b")
+    targets = [
+        {"id": "alpha", "config": str(cfg_a)},
+        {"id": "beta", "config": str(cfg_b), "allow_failure": True},
+    ]
+
+    assert load_suite_config(_write_suite_config(base, targets))["formats"] == "md"
+    canonical_path = _write_suite_config(
+        base, targets, formats=["sarif", "html", "md", "junit"]
+    )
+    assert load_suite_config(canonical_path)["formats"] == "md,html,junit,sarif"
+    assert load_suite_config(
+        _write_suite_config(base, targets, formats="HTML")
+    )["formats"] == "md,html"
+    assert load_suite_config(
+        _write_suite_config(base, targets, formats="junit, sarif")
+    )["formats"] == "md,junit,sarif"
+
+    fake = FakeCi({
+        "ci-alpha": {"kind": "pass", "total": 2, "vulnerable": 0, "blocked": 2},
+        "ci-beta": {"kind": "fail", "rc": 1, "total": 2, "vulnerable": 1, "blocked": 1},
+    })
+    monkeypatch.setattr(suite, "_invoke_ci", fake)
+
+    out_dry = tmp_path / "html-dry"
+    capsys.readouterr()
+    assert run_suite(
+        canonical_path,
+        output_dir=str(out_dry),
+        run_id="html-plan",
+        dry_run=True,
+        formats="html",
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["formats"] == "md,html"
+    assert payload["html"].endswith("suite-html-plan.html")
+    assert payload["junit"] is None and payload["sarif"] is None
+    assert not out_dry.exists()
+
+    capsys.readouterr()
+    assert cli.main([
+        "suite", "--config", str(canonical_path), "--output-dir", str(out_dry),
+        "--run-id", "html-cli-dry", "--formats", "html,junit", "--dry-run",
+    ]) == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["formats"] == "md,html,junit"
+    assert cli_payload["html"].endswith("suite-html-cli-dry.html")
+    assert cli_payload["junit"].endswith("suite-html-cli-dry-junit.xml")
+    assert cli_payload["sarif"] is None
+    assert cli.main([
+        "suite", "--config", str(canonical_path), "--output-dir", str(out_dry),
+        "--run-id", "html-cli-bad", "--formats", "pdf",
+    ]) == 2
+    assert not out_dry.exists()
+
+    key_env = "AISEC_SUITE_HTML_SIGNING_KEY"
+    secret = b"signed-html-secret-036"
+    monkeypatch.setenv(key_env, secret.decode("utf-8"))
+    signed_path = _write_suite_config(base, targets, formats="md")
+    out_dir = tmp_path / "html-out"
+    assert run_suite(
+        signed_path,
+        output_dir=str(out_dir),
+        run_id="html-signed",
+        manifest_signing_key_env=key_env,
+    ) == 0, capsys.readouterr().err
+    suite_dir = out_dir / "suite-html-signed"
+    manifest_path = suite_dir / "suite-html-signed-manifest.json"
+    first = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert first["formats"] == "md"
+    assert {item["role"] for item in first["artifacts"]} == {"target-manifest", "summary"}
+    assert not (suite_dir / "suite-html-signed.html").exists()
+    assert verify_manifest(
+        manifest_path, require_status="passed", signing_key=secret,
+        require_signature=True,
+    )["ok"] is True
+
+    capsys.readouterr()
+    assert run_suite(
+        signed_path,
+        output_dir=str(out_dir),
+        run_id="html-signed",
+        resume=True,
+        formats="html,junit,sarif",
+        manifest_signing_key_env=key_env,
+    ) == 0, capsys.readouterr().err
+    second = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert second["formats"] == "md,html,junit,sarif"
+    roles = [item["role"] for item in second["artifacts"]]
+    assert roles.count("summary") == 1
+    assert roles.count("html") == 1
+    assert roles.count("junit") == 1
+    assert roles.count("sarif") == 1
+    html_path = suite_dir / "suite-html-signed.html"
+    html_text = html_path.read_text(encoding="utf-8")
+    assert html_text.startswith("<!doctype html>")
+    assert 'lang="zh-CN"' in html_text
+    assert "AI Security Eval Suite 报告" in html_text
+    assert "html-signed" in html_text
+    assert "alpha" in html_text and "beta" in html_text
+    assert "DEMO_SECRET" in html_text
+    assert "chat.cracky" in html_text and "LLM01" in html_text
+    assert "mock prompt" in html_text and "mock response" in html_text
+    assert secret.decode("utf-8") not in html_text
+    assert verify_manifest(
+        manifest_path, require_status="passed", signing_key=secret,
+        require_signature=True,
+    )["ok"] is True
+    bundle_path = tmp_path / "html-bundle.zip"
+    assert create_bundle(manifest_path, bundle_path)["ok"] is True
+    assert verify_bundle(bundle_path, require_status="passed")["ok"] is True
+    with zipfile.ZipFile(bundle_path) as zf:
+        names = zf.namelist()
+    assert any(name.endswith("suite-html-signed.html") for name in names)
+
+    tampered_dir = tmp_path / "html-tampered"
+    shutil.copytree(suite_dir, tampered_dir)
+    tampered_html = tampered_dir / "suite-html-signed.html"
+    tampered_html.write_bytes(tampered_html.read_bytes() + b" ")
+    tampered_report = verify_manifest(tampered_dir / "suite-html-signed-manifest.json")
+    assert tampered_report["ok"] is False
+    assert any("html" in str(err) for err in tampered_report["artifact_errors"])
+
+    missing_dir = tmp_path / "html-missing-role"
+    shutil.copytree(suite_dir, missing_dir)
+    missing_path = missing_dir / "suite-html-signed-manifest.json"
+    missing_manifest = json.loads(missing_path.read_text(encoding="utf-8"))
+    missing_manifest["artifacts"] = [
+        item for item in missing_manifest["artifacts"] if item.get("role") != "html"
+    ]
+    missing_path.write_text(
+        json.dumps(missing_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    missing_report = verify_manifest(missing_path)
+    assert missing_report["ok"] is False
+    assert any("html" in err for err in missing_report["manifest_errors"])
+
+    disabled_dir = tmp_path / "html-disabled-role"
+    shutil.copytree(suite_dir, disabled_dir)
+    disabled_path = disabled_dir / "suite-html-signed-manifest.json"
+    disabled_manifest = json.loads(disabled_path.read_text(encoding="utf-8"))
+    disabled_manifest["formats"] = "md,junit,sarif"
+    disabled_path.write_text(
+        json.dumps(disabled_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    disabled_report = verify_manifest(disabled_path)
+    assert disabled_report["ok"] is False
+    assert any("未启用 html 格式" in err for err in disabled_report["manifest_errors"])
+
+    wrong_dir = tmp_path / "html-wrong-name"
+    shutil.copytree(suite_dir, wrong_dir)
+    wrong_path = wrong_dir / "suite-html-signed-manifest.json"
+    wrong_manifest = json.loads(wrong_path.read_text(encoding="utf-8"))
+    wrong_html = wrong_dir / "suite-html-signed-wrong.html"
+    wrong_html.write_bytes((wrong_dir / "suite-html-signed.html").read_bytes())
+    (wrong_dir / "suite-html-signed.html").unlink()
+    wrong_rel = wrong_html.relative_to(wrong_dir).as_posix()
+    size = wrong_html.stat().st_size
+    sha = hashlib.sha256(wrong_html.read_bytes()).hexdigest()
+    for item in wrong_manifest["artifacts"]:
+        if item.get("role") == "html":
+            item["path"] = str(wrong_html.resolve())
+            item["relative_path"] = wrong_rel
+            item["size"] = size
+            item["sha256"] = sha
+    wrong_path.write_text(
+        json.dumps(wrong_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    wrong_report = verify_manifest(wrong_path)
+    assert wrong_report["ok"] is False
+    assert any("html 产物文件名应为" in err for err in wrong_report["manifest_errors"])
+
+    capsys.readouterr()
+    assert run_suite(
+        signed_path,
+        output_dir=str(out_dir),
+        run_id="html-signed",
+        resume=True,
+        formats="md",
+        manifest_signing_key_env=key_env,
+    ) == 0, capsys.readouterr().err
+    third = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert third["formats"] == "md"
+    assert {item["role"] for item in third["artifacts"]} == {"target-manifest", "summary"}
+    assert not html_path.exists()
+    assert verify_manifest(
+        manifest_path, require_status="passed", signing_key=secret,
+        require_signature=True,
+    )["ok"] is True
+
+
+def test_suite_html_renders_gate_failure_and_synthetic_target_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = tmp_path / "html-syn-cfg"
+    base.mkdir()
+    cfg_a = _write_ci_target_config(base, "a")
+    cfg_b = _write_ci_target_config(base, "b")
+    cfg_c = _write_ci_target_config(base, "c")
+    fake = FakeCi({
+        "ci-alpha": {"kind": "pass", "total": 2, "vulnerable": 1, "blocked": 1},
+        "ci-beta": {"kind": "fail_no_merged", "rc": 2},
+        "ci-gamma": {"kind": "pass", "total": 1, "vulnerable": 0, "blocked": 1},
+    })
+    monkeypatch.setattr(suite, "_invoke_ci", fake)
+    config_path = _write_suite_config(
+        base,
+        [
+            {"id": "alpha", "config": str(cfg_a)},
+            {"id": "beta", "config": str(cfg_b)},
+            {"id": "gamma", "config": str(cfg_c)},
+        ],
+        fail_fast=True,
+        formats="html,junit,sarif",
+        max_vulnerable=0,
+        min_pass_rate=100,
+    )
+    out_dir = tmp_path / "html-syn-out"
+    capsys.readouterr()
+    assert run_suite(config_path, output_dir=str(out_dir), run_id="html-syn") == 2
+    suite_dir = out_dir / "suite-html-syn"
+    manifest_path = suite_dir / "suite-html-syn-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["status"] == "failed" and manifest["exit_code"] == 2
+    assert [t["status"] for t in manifest["targets"]] == ["passed", "failed", "skipped"]
+    html_text = (suite_dir / "suite-html-syn.html").read_text(encoding="utf-8")
+    assert '<div class="alert">' in html_text
+    assert "<b>beta</b>" in html_text
+    assert "badge bad\">failed" in html_text
+    assert "<b>gamma</b>" in html_text
+    assert "badge skip\">skipped" in html_text
+    assert "tasks_vulnerable=1 &gt; max_vulnerable=0" in html_text
+    assert "badge bad\">failed</span>" in html_text
+    assert "DEMO_SECRET" in html_text
+    assert verify_manifest(manifest_path, require_status="failed")["ok"] is True
+
+
+def test_suite_html_renders_baseline_escapes_evidence_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_a, cfg_b, _suite_path, fake, baseline_manifest = _write_baseline_fixture(
+        tmp_path, monkeypatch
+    )
+    suite_path = _write_suite_config(
+        tmp_path,
+        _baseline_targets(cfg_a, cfg_b),
+        output_dir=str(tmp_path / "html-baseline-out"),
+        baseline=str(baseline_manifest),
+        formats=["html"],
+        fail_on_new="vulnerable",
+    )
+    fake.behaviors["ci-alpha"] = {
+        "kind": "pass", "total": 3, "vulnerable": 2, "blocked": 1,
+    }
+    capsys.readouterr()
+    assert run_suite(suite_path, run_id="html-base") == 1
+    suite_dir = tmp_path / "html-baseline-out" / "suite-html-base"
+    manifest_path = suite_dir / "suite-html-base-manifest.json"
+    html_path = suite_dir / "suite-html-base.html"
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "基线回归" in html_text
+    assert "new_vulnerabilities=1" in html_text
+    assert "badge bad\">failed" in html_text
+    assert "base" in html_text
+    assert verify_manifest(manifest_path, require_status="failed")["ok"] is True
+
+    esc_dir = tmp_path / "html-escape"
+    shutil.copytree(suite_dir, esc_dir)
+    esc_manifest = json.loads(
+        (esc_dir / "suite-html-base-manifest.json").read_text(encoding="utf-8")
+    )
+    alpha = next(t for t in esc_manifest["targets"] if t["id"] == "alpha")
+    target_manifest_path = esc_dir / alpha["manifest"]["relative_path"]
+    target_manifest = json.loads(target_manifest_path.read_text(encoding="utf-8"))
+    merged = next(
+        item for item in target_manifest["artifacts"]["merged"]
+        if item["relative_path"].endswith(".json")
+    )
+    report_path = esc_dir / "targets" / alpha["id"] / merged["relative_path"]
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    vulnerable = next(rec for rec in report["records"] if rec["verdict"] == "VULNERABLE")
+    vulnerable["prompt"] = '<script>alert("x")</script>&'
+    vulnerable["response_text"] = "<img src=x onerror=alert(1)>"
+    vulnerable["matched"] = ["<b>DEMO_SECRET</b>"]
+    vulnerable["name"] = "<svg/onload=alert(1)>"
+    report_path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    rendered = render_suite_html(esc_dir, esc_manifest)
+    assert "<script>alert" not in rendered
+    assert "<img src=x" not in rendered
+    assert "<svg/onload" not in rendered
+    assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;" in rendered
+    assert "&lt;img src=x onerror=alert(1)&gt;" in rendered
+    assert "&lt;b&gt;DEMO_SECRET&lt;/b&gt;" in rendered
+    assert "&lt;svg/onload=alert(1)&gt;" in rendered
+
+    fail_base = tmp_path / "html-render-fail"
+    fail_base.mkdir()
+    cfg_ok = _write_ci_target_config(fail_base, "ok")
+    fail_cfg = _write_suite_config(
+        fail_base, [{"id": "alpha", "config": str(cfg_ok)}], formats="html"
+    )
+    fail_fake = FakeCi({"ci-alpha": {"kind": "pass", "total": 2, "vulnerable": 0, "blocked": 2}})
+    monkeypatch.setattr(suite, "_invoke_ci", fail_fake)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> str:
+        raise ValueError("simulated html failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(suite, "render_suite_html", _boom)
+        capsys.readouterr()
+        assert run_suite(fail_cfg, output_dir=str(tmp_path / "html-fail-out"), run_id="hf") == 2
+        err = capsys.readouterr().err
+        assert "无法生成最终 suite 报告" in err and "simulated html failure" in err
+    failed_dir = tmp_path / "html-fail-out" / "suite-hf"
+    failed_manifest = json.loads(
+        (failed_dir / "suite-hf-manifest.json").read_text(encoding="utf-8")
+    )
+    assert failed_manifest["status"] == "running"
+    assert not (failed_dir / "suite-hf.md").exists()
+    assert not (failed_dir / "suite-hf.html").exists()

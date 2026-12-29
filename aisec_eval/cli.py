@@ -1131,7 +1131,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser(
         "suite",
-        help="多目标套件编排：预验证全部目标 → 执行 CI（支持 --max-parallel 并行、--target-timeout 单目标超时、--suite-timeout 套件总超时、目标级 allow_failure 非阻塞、汇总门禁 max_vulnerable/min_pass_rate/max_allowed_failures、--baseline 基线回归门禁、基线签名校验与 --formats 汇总 JUnit/SARIF 报告与 --resume 续跑）→ 汇总门禁与可验真 suite manifest",
+        help="多目标套件编排：预验证全部目标 → 执行 CI（支持 --max-parallel 并行、--target-timeout 单目标超时、--suite-timeout 套件总超时、目标级 allow_failure 非阻塞、汇总门禁 max_vulnerable/min_pass_rate/max_allowed_failures、--baseline 基线回归门禁、基线签名校验与 --formats 汇总 HTML/JUnit/SARIF 报告与 --resume 续跑）→ 汇总门禁与可验真 suite manifest",
     )
     sp.add_argument("--config", required=True, help="suite YAML 配置文件（version: 1，targets 引用 CI 配置，可选 allow_failure: true）")
     sp.add_argument("--output-dir", default=None,
@@ -1143,7 +1143,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-fail-fast", dest="fail_fast", action="store_false",
                     help="关闭配置中的 fail_fast")
     sp.add_argument("--formats", default=None, metavar="LIST",
-                    help="suite 汇总报告格式（逗号分隔：md,junit,sarif；md 始终生成，覆盖配置 formats）")
+                    help="suite 汇总报告格式（逗号分隔：md,html,junit,sarif；md 始终生成，覆盖配置 formats）")
     sp.add_argument("--repeat", type=int, default=None, metavar="N",
                     help="覆盖所有目标 CI 的重复试验次数（1..50；覆盖配置 repeat，透传到每个目标）")
     sp.add_argument("--max-parallel", type=int, default=None, metavar="N",

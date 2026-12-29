@@ -3,8 +3,9 @@ version: 1
 output_dir: reports
 # 首个阻断目标（allow_failure=false）未通过后是否跳过剩余目标；可被 CLI --fail-fast/--no-fail-fast 覆盖
 fail_fast: false
-# suite 汇总报告格式（可选；默认 md；支持 md/junit/sarif，逗号分隔字符串或字符串数组；
-# md 始终生成，可被 CLI --formats 覆盖）：junit 生成 suite-<run>-junit.xml，sarif 生成 suite-<run>.sarif
+# suite 汇总报告格式（可选；默认 md；支持 md/html/junit/sarif，逗号分隔字符串或字符串数组；
+# md 始终生成，可被 CLI --formats 覆盖）：html 生成 suite-<run>.html，junit 生成 suite-<run>-junit.xml，
+# sarif 生成 suite-<run>.sarif
 formats: md
 # 单目标硬超时（秒，0 表示不限制，范围 0..86400）；可被 CLI --target-timeout 覆盖
 target_timeout_sec: 0

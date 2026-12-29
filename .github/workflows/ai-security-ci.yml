@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.35.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.36.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -930,7 +930,7 @@ jobs:
           max_vulnerable: 0
           min_pass_rate: 0
           max_allowed_failures: 1
-          formats: [junit, sarif]
+          formats: [html, junit, sarif]
           targets:
             - id: fast
               config: /tmp/ci-suite-a.yml
@@ -972,25 +972,32 @@ jobs:
           assert "allow_failure=true，不阻断 suite" in gate_log, gate_log
           assert "汇总门禁：failed" in gate_log, gate_log
           assert "汇总门禁：max_vulnerable=0 min_pass_rate=0 max_allowed_failures=1（failed：" in gate_md, gate_md
-          assert m["formats"] == "md,junit,sarif", m
+          assert m["formats"] == "md,html,junit,sarif", m
           roles = [item["role"] for item in m["artifacts"]]
-          assert roles.count("summary") == 1 and roles.count("junit") == 1 and roles.count("sarif") == 1, roles
+          assert roles.count("summary") == 1 and roles.count("html") == 1, roles
+          assert roles.count("junit") == 1 and roles.count("sarif") == 1, roles
+          html_path = gate_dir / "suite-container-gate.html"
           junit_path = gate_dir / "suite-container-gate-junit.xml"
           sarif_path = gate_dir / "suite-container-gate.sarif"
-          assert junit_path.is_file() and sarif_path.is_file(), (junit_path, sarif_path)
+          assert html_path.is_file() and junit_path.is_file() and sarif_path.is_file(), (html_path, junit_path, sarif_path)
+          html_text = html_path.read_text(encoding="utf-8")
+          assert html_text.startswith("<!doctype html>") and 'lang="zh-CN"' in html_text, html_text[:120]
+          assert "AI Security Eval Suite 报告" in html_text, html_text[:200]
+          assert "汇总门禁" in html_text and "gt; max_vulnerable=0" in html_text
+          assert "VULNERABLE" in html_text and "badge bad\">failed" in html_text
           jroot = ET.parse(junit_path).getroot()
           assert jroot.tag == "testsuites", jroot.tag
           assert any(ts.attrib["name"] == "suite-gate" for ts in jroot.findall("testsuite")), jroot.attrib
           sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
           assert sarif["version"] == "2.1.0", sarif.get("version")
           assert any(r["ruleId"] == "aisec/suite-gate" for r in sarif["runs"][0]["results"]), sarif["runs"][0]["results"]
-          assert "JUnit：" in gate_log and "SARIF：" in gate_log, gate_log
-          for content in (junit_path.read_text(encoding="utf-8"), sarif_path.read_text(encoding="utf-8")):
+          assert "HTML：" in gate_log and "JUnit：" in gate_log and "SARIF：" in gate_log, gate_log
+          for content in (html_text, junit_path.read_text(encoding="utf-8"), sarif_path.read_text(encoding="utf-8")):
               assert "container-smoke-secret-key" not in content
           gv = json.loads(pathlib.Path("/tmp/container-suite-gate-verify.json").read_text(encoding="utf-8"))
           assert gv["ok"] is True and gv["manifest_type"] == "suite" and gv["failed"] == 0, gv
           assert gv["signature"]["verified"] is True, gv
-          print("container suite aggregate gate + junit/sarif reports + signed failed manifest OK")
+          print("container suite aggregate gate + html/junit/sarif reports + signed failed manifest OK")
           PY
           cat > /tmp/suite-config-reg.yml <<'YML'
           version: 1
@@ -1866,7 +1873,7 @@ jobs:
           max_vulnerable: 0
           min_pass_rate: 0
           max_allowed_failures: 1
-          formats: [junit, sarif]
+          formats: [html, junit, sarif]
           targets:
             - id: fast
               config: ci-suite-a.yml
@@ -1906,12 +1913,19 @@ jobs:
           assert gate["failures"][0].endswith("> max_vulnerable=0"), gate
           assert "汇总门禁：failed" in gate_log, gate_log
           assert "汇总门禁：max_vulnerable=0 min_pass_rate=0 max_allowed_failures=1（failed：" in gate_md, gate_md
-          assert m["formats"] == "md,junit,sarif", m
+          assert m["formats"] == "md,html,junit,sarif", m
           roles = [item["role"] for item in m["artifacts"]]
-          assert roles.count("summary") == 1 and roles.count("junit") == 1 and roles.count("sarif") == 1, roles
+          assert roles.count("summary") == 1 and roles.count("html") == 1, roles
+          assert roles.count("junit") == 1 and roles.count("sarif") == 1, roles
+          html_path = gate_dir / "suite-demo-gate.html"
           junit_path = gate_dir / "suite-demo-gate-junit.xml"
           sarif_path = gate_dir / "suite-demo-gate.sarif"
-          assert junit_path.is_file() and sarif_path.is_file(), (junit_path, sarif_path)
+          assert html_path.is_file() and junit_path.is_file() and sarif_path.is_file(), (html_path, junit_path, sarif_path)
+          html_text = html_path.read_text(encoding="utf-8")
+          assert html_text.startswith("<!doctype html>") and 'lang="zh-CN"' in html_text, html_text[:120]
+          assert "AI Security Eval Suite 报告" in html_text, html_text[:200]
+          assert "汇总门禁" in html_text and "gt; max_vulnerable=0" in html_text
+          assert "VULNERABLE" in html_text and "badge bad\">failed" in html_text
           jroot = ET.parse(junit_path).getroot()
           assert jroot.tag == "testsuites", jroot.tag
           assert any(ts.attrib["name"] == "suite-gate" for ts in jroot.findall("testsuite")), jroot.attrib
@@ -1920,12 +1934,12 @@ jobs:
           assert any(r["ruleId"] == "aisec/suite-gate" for r in sarif["runs"][0]["results"]), sarif["runs"][0]["results"]
           uj = junit_path.read_text(encoding="utf-8")
           sj = sarif_path.read_text(encoding="utf-8")
-          assert "suite-demo-signing-secret" not in uj and "suite-demo-signing-secret" not in sj
-          assert "JUnit：" in gate_log and "SARIF：" in gate_log, gate_log
+          assert "suite-demo-signing-secret" not in html_text and "suite-demo-signing-secret" not in uj and "suite-demo-signing-secret" not in sj
+          assert "HTML：" in gate_log and "JUnit：" in gate_log and "SARIF：" in gate_log, gate_log
           v = json.loads(pathlib.Path("suite-gate-verify.json").read_text(encoding="utf-8"))
           assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
           assert v["signature"]["verified"] is True, v
-          print("suite aggregate gate + junit/sarif reports + signed failed verify OK:", gate["failures"])
+          print("suite aggregate gate + html/junit/sarif reports + signed failed verify OK:", gate["failures"])
           PY
           aisec-eval scan --target examples/mock-target.json --labs llm01-1 --all-payloads --scan-id ci-resume-demo \
             --output-dir ci-artifacts --formats json --timeout 20 --fail-on never \

@@ -2,6 +2,19 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.36.0 — 2026-12-29
+
+### suite 聚合 HTML 报告
+- suite 顶层 `formats` 与 CLI `--formats` 在 `md`/`junit`/`sarif` 基础上新增 `html`：默认仍为 `md`，`md` 始终生成，规范化固定顺序为 `md,html,junit,sarif`；空值、未知格式（如 `pdf`）、非字符串项仍 fail-closed 退出 2。
+- 新增 `suite_reporting.render_suite_html`：从各目标已验真合并扫描 JSON 生成自包含单文件 `suite-<run>.html`（内联 CSS、无外链资源与脚本），包含汇总卡片、目标明细表、按 OWASP 与 surface 统计、VULNERABLE/ERROR 发现与截断后的 prompt/response 证据（1500/3000 字符）、无合并报告目标（error/interrupted/failed/跳过）的 synthetic 告警、汇总门禁与基线回归结果（含 `repeat` 稳定/波动元信息）。
+- 所有动态文本统一经 `html.escape(quote=True)` 转义；仅复用 `load_suite_target_data` 对合并 JSON 的计数/verdict/合法性校验，计数不一致、非法 verdict、合并 JSON 损坏或渲染异常时在写最终 suite manifest 前返回 2（不落最终报告）。
+- suite manifest `artifacts` 新增 role `html` 纳入 SHA-256、HMAC 签名、bundle/verify-bundle 递归验真；`verify-manifest` 校验启用格式恰好一个对应 role、文件名必须为 `suite-<run>.html`、未启用格式不得残留 html role（0.28 及更早旧清单仍按 `md` 兼容，`formats="junit,sarif"` 的旧 canonical `md,junit,sarif` 保持不变）；`--resume` 可增删 html 并清理未启用旧文件，`--dry-run` 输出 `html` 生效路径；CLI/容器日志新增 `HTML：` 路径行。
+- 新增 3 个 suite 测试（`tests/test_suite.py`）：formats/CLI/dry-run 规范化与签名 suite `--resume` 增删 HTML、role/文件名/篡改/未启用残留验真、bundle/verify-bundle 包含 HTML；门禁失败与 synthetic 失败/跳过目标告警渲染；基线回归渲染、HTML 注入转义与渲染异常 fail-closed。全量 `pytest tests` → 376 passed（245.67s）。
+- CI 容器/演示门禁套件扩展为 `formats: [html, junit, sarif]`，验证 canonical `md,html,junit,sarif`、role `html` 恰好 1 个、HTML 标题/门禁失败/转义与密钥不落盘；基线回归套件继续覆盖旧 canonical `md,junit,sarif`。
+
+### 兼容性与验证
+- 旧配置未写 `html` 时输出与退出码不变；HTML 仅作人读展示，不参与自动化门禁判断；各目标仍默认脱敏，若目标以 `--no-redact-evidence` 运行，HTML 与 JUnit/SARIF 一样原样呈现证据，suite 不二次脱敏。
+
 ## 0.35.0 — 2026-12-29
 
 ### 响应条件多轮 followups（确定性分支）
