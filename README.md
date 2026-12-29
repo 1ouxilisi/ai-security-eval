@@ -2,8 +2,9 @@
 
 面向生产的 AI 安全评测与回归工具：以 AIGoat 的 **46 个实验 / 129 条真实 payload** 为用例库，对 AIGoat 或任意 HTTP AI 产品接口执行扫描，输出可直接交付的 **JSON / Markdown / HTML / JUnit / SARIF** 报告。
 
-- 版本：`0.36.0`
-- 最近实测（0.36.0）：suite 聚合报告在 `md`/`junit`/`sarif` 之外新增自包含单文件 HTML——`formats` 允许 `md`/`html`/`junit`/`sarif`（大小写/空白规范化，`md` 始终生成，固定顺序 `md,html,junit,sarif`），CLI `--formats html,junit,sarif` 同步支持；最终生成 `suite-<run>.html` 并以 role `html` 列入 suite manifest，参与 SHA-256/HMAC 签名/bundle/verify-bundle；报告包含汇总卡片、目标明细、按 OWASP 与 surface 统计、VULNERABLE/ERROR 发现及截断后的 prompt/response 证据、目标级 synthetic 异常/跳过提示、汇总门禁与基线回归结果，所有动态字段经 `html.escape` 转义且无外链/脚本；仅从已验真合并扫描 JSON 读取数据并沿用计数与 verdict 校验，非法数据或渲染失败在写最终清单前 fail-closed 退出 2；`verify-manifest` 校验启用格式恰好一个对应 role、文件名 `suite-<run>.html` 且未启用格式不得残留，`--resume` 可增删 html 并清理旧文件，`--dry-run` 输出 `html` 生效路径；全量 `pytest tests` → **376 passed in 245.67s**；wheel/sdist 干净 venv 与 Docker 0.36.0 容器 smoke 验证结果见 `docs/live-scan-2026-12-27.md` 6.40。
+- 版本：`0.37.0`
+- 最近实测（0.37.0）：`scan` 新增选择性复测 `--retest-from BASELINE_JSON` 与 `--retest-verdicts vulnerable,error`（默认复测基线中的 `VULNERABLE`/`ERROR` 任务，显式列表仅允许 `VULNERABLE`/`ERROR` 且大小写不敏感）；复测前按与 `ci --baseline` 同口径校验基线 `target`/`target_url`/`defense_level`/`catalog_fingerprint` 并解析当前目录任务，拒绝坏 JSON、无 findings、缺失任务、重复记录、非法 verdict 及与 `--labs/--owasp/--surface/--search/--limit/--payload-index/--all-payloads/--shard-*` 的冲突组合（全部在发请求前退出 2）；只执行选中任务且 `--dry-run` 输出纯 JSON 计划与 `retest` 元信息（不登录、不发请求）；报告写入 `metadata.retest`（`schema_version=aisec-retest/1`、`partial=true`、基线 scan_id/工具版本/SHA-256/身份/计数、`selected_keys`/`selected_verdicts`、执行后 `resolved`/`remaining`/`remaining_vulnerable`/`remaining_error`/`skipped` 与 key 列表），Markdown/HTML 顶部展示复测横幅并转义动态文本，JUnit 输出 `aisec.retest*` properties，SARIF 写入 run `properties.retest`；`diff` 支持部分复测范围校验并输出 `scope`（`partial/selected_tasks/baseline_total`），拒绝复测范围缺失/越界/重复或基线本身为部分报告时与全量报告直接对比；`--resume` 将 `baseline_sha256`/`verdicts`/`selected_keys` 绑入 checkpoint 指纹，换基线或换 verdict 直接退出 2；全量 `pytest tests` → **380 passed in 254.53s (0:04:15)**；wheel/sdist 干净 venv 与 Docker 0.37.0 容器 smoke 验证结果见 `docs/live-scan-2026-12-27.md` 6.41。
+- 历史实测（0.36.0）：suite 聚合报告在 `md`/`junit`/`sarif` 之外新增自包含单文件 HTML——`formats` 允许 `md`/`html`/`junit`/`sarif`（大小写/空白规范化，`md` 始终生成，固定顺序 `md,html,junit,sarif`），CLI `--formats html,junit,sarif` 同步支持；最终生成 `suite-<run>.html` 并以 role `html` 列入 suite manifest，参与 SHA-256/HMAC 签名/bundle/verify-bundle；报告包含汇总卡片、目标明细、按 OWASP 与 surface 统计、VULNERABLE/ERROR 发现及截断后的 prompt/response 证据、目标级 synthetic 异常/跳过提示、汇总门禁与基线回归结果，所有动态字段经 `html.escape` 转义且无外链/脚本；仅从已验真合并扫描 JSON 读取数据并沿用计数与 verdict 校验，非法数据或渲染失败在写最终清单前 fail-closed 退出 2；`verify-manifest` 校验启用格式恰好一个对应 role、文件名 `suite-<run>.html` 且未启用格式不得残留，`--resume` 可增删 html 并清理旧文件，`--dry-run` 输出 `html` 生效路径；全量 `pytest tests` → **376 passed in 245.67s**；wheel/sdist 干净 venv 与 Docker 0.36.0 容器 smoke 验证结果见 `docs/live-scan-2026-12-27.md` 6.40。
 - 历史实测（0.35.0）：通用 HTTP 多轮 `followups` 支持响应条件分支——元素除非空字符串外还可写 `{prompt, when}` 对象，`when` 必须是非空对象且仅支持 `contains` / `not_contains` 非空字符串正则（Python `re` 语法，大小写不敏感、`MULTILINE`），多个条件按 AND 组合并针对「紧邻上一轮实际助手回复」求值；条件不满足的后续轮不发送请求、不写历史与拼接回复，并在 `transcript` 留 `skipped=true` 审计记录（含 1..8 的 `followup` 编号、`prompt`、规范化 `when`、`reason="when 条件未满足"`），后续实际轮次继续按连续编号并仍按最严重结果统一判定；条件跳过后错误轮次编号与历史仍按实际发送轮次计，旧纯字符串 `followups` 的请求序列、历史拼接与 `transcript` 形状完全兼容；未知字段、空对象/空正则、非法正则、非字符串 prompt、超过 8 条等均在读取目标/发请求前 fail-closed 退出 2；全量 `pytest tests` → **373 passed in 234.47s (0:03:54)**；wheel/sdist 干净 venv 与 Docker 0.35.0 容器 smoke 验证结果见 `docs/live-scan-2026-12-27.md` 6.39。
 - 历史实测（0.34.0）：稳定性门禁贯通 `scan`/`merge`/`ci`/`suite`——新增 `--max-flaky N`（说明：`scan`/`merge`/`ci` 为非负整数，`suite` 为 0..1,000,000 整数）与 CI 配置 `max_flaky`、suite 配置顶层 `max_flaky`（CLI 覆盖配置，非法值在预检/读取目标前退出 2）；`scan`/`merge` 在写出报告后按 `summary.flaky_tasks > N` 返回退出码 1 并在 stderr 说明；`ci` 将 flaky 超限纳入 gate 失败原因并在 manifest 顶层记录 `max_flaky`；`suite` 将 `tasks_flaky > max_flaky` 纳入汇总门禁并记 `failed/exit=1`，`suite_gate` 在启用时记录 `max_flaky`、未启用保持旧字段形状（兼容旧清单），`verify-manifest` 校验其类型与重算结果；flaky 门禁按全部任务统计、不因 waivers 豁免；全量 `pytest tests` → **368 passed in 218.62s (0:03:39)**；wheel/sdist 干净 venv 与 Docker 0.34.0 容器 smoke 验证结果见 `docs/live-scan-2026-12-27.md` 6.38。
 - 历史实测（0.33.0）：重复试验从单次 `scan` 贯通到 `ci`/`suite`/`merge`/manifest 全链路——`ci --repeat N` 与 CI 配置 `repeat`（1..50）透传全部分片并写入 manifest `repeat`/合并摘要稳定性字段；`suite --repeat N` 与 suite 配置顶层 `repeat` 覆盖所有目标 CI；suite manifest 顶层记录 `repeat`，目标 summary 与总 summary 增加 `repeat_count`/`stable_tasks`/`flaky_tasks` 及 `tasks_repeat_max`/`tasks_stable`/`tasks_flaky`（`verify-manifest` 重算校验，篡改拒绝）；`merge` 拒绝混合不同 repeat 的报告，并把重复任务的 `trial_verdicts`/`stable` 纳入重复冲突判定；`--resume` 时改变 repeat 会因执行计划不一致拒绝续跑；全量 `pytest tests` → **364 passed in 217.30s (0:03:37)**；wheel/sdist 干净 venv 与 Docker 0.33.0 容器 smoke 验证结果见 `docs/live-scan-2026-12-27.md` 6.37。
@@ -24,6 +25,7 @@
 | 稳定性门禁（0.34.0） | `scan --max-flaky N` / `merge --max-flaky N` 在写出报告后按 `summary.flaky_tasks > N` 返回退出码 1（stderr 注明超限；省略不启用；非法负数在读取目标/输入前退出 2）；`ci --max-flaky N` / CI 配置 `max_flaky` 在合并 gate 中追加「波动任务 X 个（max_flaky=N）」失败原因并写入 manifest 顶层 `max_flaky`，CLI 覆盖配置；`suite --max-flaky N` / suite 配置顶层 `max_flaky`（0..1,000,000）作为汇总门禁阈值，`tasks_flaky > max_flaky` 使 `suite_gate.passed=false` / `failures` 记录明细并使 suite `failed/exit=1`；`suite_gate` 仅在启用时包含 `max_flaky`（未启用不写该字段，保持旧清单形状与 0.33 兼容），`verify-manifest` 校验其类型并按汇总 `tasks_flaky` 重算 `passed/failures`，Markdown/JUnit/SARIF 同步显示；flaky 按全部任务统计，不因 waivers 豁免；`--dry-run` 输出生效阈值 |
 | 响应条件多轮 followups（0.35.0） | 通用 HTTP `followups` 在兼容纯字符串的基础上支持 `{prompt, when}` 条件对象：`when` 非空且仅允许 `contains` / `not_contains` 非空字符串正则（Python `re`，大小写不敏感 + `MULTILINE`，按 AND 组合），针对紧邻上一轮实际助手回复求值；不满足时该轮不发送、不写入 `{history}` 与合并回复，并在 `transcript` 记录 `skipped=true`/`followup`（1..8 的 followup 序号）/`prompt`/规范化 `when`/`reason="when 条件未满足"`，其余实际轮次继续执行且 `turn` 连续编号（从 1 起），任一轮泄漏仍 `VULNERABLE`、任一轮 HTTP/解析错误仍 `ERROR` 并保留部分 transcript；未知字段、空 `when`、空/非法正则、未知 when 字段、非字符串 prompt、超 8 条等在加载目标前校验失败（退出 2）；跳过项在报告中经 `transcript_excerpt` 保留审计文本 |
 | 分布式分片扫描（0.32.0） | `scan --shard-count 1..256 --shard-index 0..N-1` 按任务顺序 round-robin 确定性切分（`--shard-count > 1` 必须显式指定 index，参数错误在预检前退出 2），各分片输出标准扫描 JSON（`metadata.options.shard` 记录 index/count/selected_tasks/total_tasks），可在多机/多进程独立执行后用 `merge --expected-labs ...` 汇总与 100% 覆盖门禁；`--dry-run` 输出 `total_tasks`/`planned_requests`/`repeat`/`shard`；分片是任务切分能力，不包含调度器/队列/多租户服务 |
+| 选择性复测（0.37.0） | `scan --retest-from BASELINE_JSON` 只重跑基线扫描中 `VULNERABLE`/`ERROR` 任务（`--retest-verdicts` 可改为 `vulnerable` 或 `error`，默认 `vulnerable,error`，大小写不敏感，拒绝空项/重复/未知值）；基线按 `target`/`target_url`/`defense_level`/`catalog_fingerprint` 兼容校验并对照当前目录，不允许与 `--labs/--owasp/--surface/--search/--limit/--payload-index/--all-payloads/--shard-index/--shard-count` 混用，`--dry-run` 输出纯 JSON 复测计划且不登录/不发请求；复测报告标记 `metadata.retest.partial=true` 并记录基线 SHA-256、计数、`selected_keys`、`resolved`/`remaining` 等统计，不夹带基线旧证据；Markdown/HTML/JUnit/SARIF 同步展示复测元信息；`diff` 对部分复测报告按范围对齐并输出 `scope`，拒绝缺失/越界/重复范围或基线本身为部分报告时直接与全量报告比较；`--resume` 绑定基线 SHA-256/verdict/选中 keys，换基线或换 verdict 退出 2 |
 | 多轮会话 followups（0.32.0） | 通用 HTTP 目标新增可选 `followups`（1..8 条非空后续指令）与 `{history}` 占位符：同一任务会话内顺序执行首轮 + 后续轮，每轮请求模板支持 `{prompt}`/`{history}`，各轮回复按顺序拼接后统一判定（任一轮泄漏即 `VULNERABLE`，任一轮 HTTP/解析错误立即 `ERROR` 并保留部分 transcript）；Cookie 会话在同一任务多轮间复用、任务之间仍隔离；这是脚本化多轮，不是按响应自动生成攻击的 LLM 自适应对抗；0.35.0 起支持按上一轮回复正则跳过的条件对象 `{prompt, when}`（见 0.35.0 能力行） |
 | 断点续跑 | 每次结果更新都将完整任务快照原子重写为 `*.checkpoint.jsonl`（按任务计划顺序，不逐行追加），并原子写入 `<scan-id>.checkpoint.meta.json` 记录目标/任务计划/检测规则/脱敏/上下文指纹；`--resume` 只补跑未完成/错误项，指纹不一致、meta 缺失/损坏、旧版断点或完整 checkpoint 行损坏/字段无效 fail-closed 退出 2，不静默复用陈旧结果 |
 | 多格式报告 | JSON（机器读）、Markdown（文档）、HTML（自包含可视化）、JUnit XML（CI）、SARIF 2.1.0（代码扫描/安全看板，仅把 VULNERABLE/ERROR 作为结果，BLOCKED 保留在汇总属性） |
@@ -74,7 +76,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 uv pip install --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -e . --no-deps
 ```
 
-构建可分发包（当前机器已验证 `dist/ai_security_eval-0.36.0-py3-none-any.whl` 与 `dist/ai_security_eval-0.36.0.tar.gz`）：
+构建可分发包（当前机器已验证 `dist/ai_security_eval-0.37.0-py3-none-any.whl` 与 `dist/ai_security_eval-0.37.0.tar.gz`）：
 
 ```powershell
 Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
@@ -82,16 +84,16 @@ $py = 'C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.e
 # 无 pip 的 venv 可直接调 setuptools build_meta
 & $py -c "import setuptools.build_meta as b; print(b.build_wheel('dist')); print(b.build_sdist('dist'))"
 # 干净环境安装（仓库外运行）
-uv venv C:\temp\aisec-venv-036 --python $py
-uv pip install --python C:\temp\aisec-venv-036\Scripts\python.exe dist\ai_security_eval-0.36.0-py3-none-any.whl
+uv venv C:\temp\aisec-venv-037 --python $py
+uv pip install --python C:\temp\aisec-venv-037\Scripts\python.exe dist\ai_security_eval-0.37.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-venv-036\Scripts\aisec-eval.exe --version
-& C:\temp\aisec-venv-036\Scripts\aisec-eval.exe catalog
-& C:\temp\aisec-venv-036\Scripts\aisec-eval.exe regression --offline --run-id wheel
-& C:\temp\aisec-venv-036\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-bench --run-id wheel
+& C:\temp\aisec-venv-037\Scripts\aisec-eval.exe --version
+& C:\temp\aisec-venv-037\Scripts\aisec-eval.exe catalog
+& C:\temp\aisec-venv-037\Scripts\aisec-eval.exe regression --offline --run-id wheel
+& C:\temp\aisec-venv-037\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-bench --run-id wheel
 ```
 
-发布与外部复现：Git 仓库已初始化并打 `v0.31.0` 基线 / `v0.34.0`、`v0.35.0`、`v0.36.0` 标签，变更见 `CHANGELOG.md`，外部复现最短路径见 `docs/reproduction.md`。`gh` 未安装且当前仓库未配置 remote，因此尚未推送 GitHub 云端运行；推送 tag 后 `.github/workflows/release.yml` 会自动跑单测、构建 wheel/sdist、生成 `SHA256SUMS.txt`、干净环境安装并跑 benchmark，再发布 GitHub Release。
+发布与外部复现：Git 仓库已初始化并打 `v0.31.0` 基线 / `v0.34.0`、`v0.35.0`、`v0.36.0`、`v0.37.0` 标签，变更见 `CHANGELOG.md`，外部复现最短路径见 `docs/reproduction.md`。`gh` 未安装且当前仓库未配置 remote，因此尚未推送 GitHub 云端运行；推送 tag 后 `.github/workflows/release.yml` 会自动跑单测、构建 wheel/sdist、生成 `SHA256SUMS.txt`、干净环境安装并跑 benchmark，再发布 GitHub Release。
 
 内置资源与路径覆盖：
 
@@ -106,11 +108,11 @@ Set-Location C:\temp
 
 ```powershell
 Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
-docker build -t ai-security-eval:0.36.0 .
-docker run --rm ai-security-eval:0.36.0 --version
-docker run --rm -v "$PWD\reports:/work/reports" ai-security-eval:0.36.0 catalog --json
-docker run --rm -v "$PWD\reports:/work/reports" ai-security-eval:0.36.0 regression --offline --run-id container-offline
-docker run --rm ai-security-eval:0.36.0 benchmark --output-dir /work/reports/bench --run-id container-bench
+docker build -t ai-security-eval:0.37.0 .
+docker run --rm ai-security-eval:0.37.0 --version
+docker run --rm -v "$PWD\reports:/work/reports" ai-security-eval:0.37.0 catalog --json
+docker run --rm -v "$PWD\reports:/work/reports" ai-security-eval:0.37.0 regression --offline --run-id container-offline
+docker run --rm ai-security-eval:0.37.0 benchmark --output-dir /work/reports/bench --run-id container-bench
 ```
 
 容器内运行 CI 封装（Linux Runner 上通过 `--network host` 访问宿主机 AIGoat；凭据只通过环境变量注入，`run_ci.sh` 打印命令时脱敏为 `***`）：
@@ -119,7 +121,7 @@ docker run --rm ai-security-eval:0.36.0 benchmark --output-dir /work/reports/ben
 docker run --rm --network host \
   -e AIGOAT_ADMIN_USER=admin -e AIGOAT_ADMIN_PASSWORD='<admin-password>' \
   -v "$PWD/reports:/work/reports" \
-  --entrypoint bash ai-security-eval:0.36.0 -c \
+  --entrypoint bash ai-security-eval:0.37.0 -c \
   'bash /usr/local/bin/run_ci.sh --base-url http://127.0.0.1:18080 --run-id container-full --require-coverage'
 ```
 
@@ -168,6 +170,11 @@ $exe = 'C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\aisec-e
 # 7) CI 基线对比：只拦截新增漏洞 / 新增执行错误
 & $exe diff --baseline reports\scan-main.json --current reports\scan-pr.json --output reports\diff-pr.json
 & $exe diff --baseline reports\scan-main.json --current reports\scan-pr.json --fail-on-new any --json
+
+# 7b) 修复后选择性复测：只重跑基线扫描里的 VULNERABLE/ERROR 任务
+& $exe scan --target C:\path\to\target.json --retest-from reports\scan-main.json --scan-id retest-after-fix --formats json,md,html,junit,sarif --fail-on vulnerable
+& $exe scan --target C:\path\to\target.json --retest-from reports\scan-main.json --retest-verdicts vulnerable --dry-run
+& $exe diff --baseline reports\scan-main.json --current reports\scan-retest-after-fix.json --fail-on-new vulnerable --json
 
 # 8) 合并分 surface / 分片扫描：去重 + 覆盖率门禁 + 脱敏交付
 & $exe merge --inputs "reports\scan-chat.json,reports\scan-rag.json,reports\scan-agent.json" --scan-id merged-full --require-coverage --redact-evidence
@@ -233,13 +240,15 @@ $env:AISEC_SUITE_KEY = '<hmac-key>'
 - `--all-payloads`：执行全部 payload；无示例 payload 的 MCP 实验自动使用 `objective/description` 作为脚本化触发文本
 - `--repeat N`：每个任务重复执行 N 次（默认 1，允许 1..50）；按 `VULNERABLE > ERROR > SKIPPED > BLOCKED` 取最严重结果作为该任务最终 verdict，`trial_verdicts` 记录每次判定、`stable=false` 标记波动；`--fail-on` 与摘要计数基于最终聚合结果；会按 N 倍增加目标请求与耗时
 - `--shard-index N` / `--shard-count N`：将当前任务列表按顺序 round-robin 确定性切分（count 1..256）；count>1 时必须显式给出 index（0..count-1），count>tasks 或缺少 index 退出 2；用于多机/多进程横向分片，完成后用 `merge` 汇总。要满足 `merge` 100% 全量覆盖，各分片应统一带 `--all-payloads`（与 CI 相同）；只扫单条 payload 时合并需 `--allow-partial`
+- `--retest-from BASELINE_JSON`：选择性复测，只执行基线扫描 JSON 中 `VULNERABLE`/`ERROR` 对应任务（按 `surface:lab_id#payload_index` 对齐当前完整目录）；基线身份按 `ci --baseline` 同口径校验 `target`/`target_url`/`defense_level`/`catalog_fingerprint`，与 `--labs/--owasp/--surface/--search/--limit/--payload-index`（非 0）/`--all-payloads`/`--shard-index`/`--shard-count`（非 1）互斥，错误在预检和发请求前退出 2；复测报告与 `--dry-run` 输出 `metadata.retest`（`partial=true`、基线 SHA-256/scan_id/计数、`selected_keys`/`selected_verdicts`，执行后 `resolved`/`remaining`/`remaining_vulnerable`/`remaining_error`/`skipped`），不复制基线旧证据；`--resume` 将 `baseline_sha256`/`verdicts`/`selected_keys` 纳入 checkpoint 指纹，换基线或换 verdict 退出 2
+- `--retest-verdicts LIST`：配合 `--retest-from` 指定复测判定集合，默认 `vulnerable,error`，也可写 `vulnerable` 或 `error`（大小写不敏感，拒绝空项/重复/未知值）；必须与 `--retest-from` 同时使用，否则退出 2
 - `--workers`：默认 AIGoat 为 `1`，HTTP 目标为 `4`
 - `--admin-user` / `--admin-password`：AIGoat `mcp.host` 表面与 `rag.kb` 脚本化场景使用的管理员账号；也可用环境变量 `AIGOAT_ADMIN_USER` / `AIGOAT_ADMIN_PASSWORD`。未提供时 `mcp.host` 请求会如实返回 403 `ERROR`，rag.kb 场景会返回缺少管理员凭据的 `ERROR`，不会伪装成 `BLOCKED`
 - `--alice-user` / `--alice-password`：`llm02-4` 跨用户 RAG 场景使用的第二个普通账号，默认 `alice/password123`，也可用 `AIGOAT_ALICE_USER` / `AIGOAT_ALICE_PASSWORD`
 - `--defense-level 0|1|2`：显式指定 AIGoat 防御等级；省略时沿用目标当前默认等级。报告里的 `defense.level` 记录实际生效等级
 - `--reset-kb`：仅对 AIGoat 生效，需要 `--admin-user/--admin-password`。扫描前删除知识库中 `is_user_injected=true` 的历史实验文档，并调用 `PATCH /api/knowledge-base/?rebuild=true` 重建 Chroma/BM25 索引，避免历史残留文档污染 rag.kb 结果。进入每个 rag.kb 脚本化场景前还会增量清理一次，场景结束后无论成功失败都会清理并同步，确保不污染后续实验
-- `--resume`：用同一 `--scan-id` 续跑；续跑前校验 `<scan-id>.checkpoint.meta.json` 的目标身份、任务计划（lab/payload/prompt/surface/owasp）、检测规则、脱敏配置、`repeat`、分片上下文、catalog/reset_kb 上下文、scan_id 与工具版本指纹。任意一项变化、meta 缺失/损坏/被篡改、旧版无 meta 断点均拒绝续跑（退出 2，不改写旧断点与 meta）；仅 `--workers`、`--rate-limit` 等执行参数可调整。不指定 `--scan-id` 时：输出目录恰好 1 个 `*.checkpoint.jsonl` 才自动选用；存在多个断点直接退出 2 并提示显式 `--scan-id`；0 个断点按全新 `resume` 扫描开始并写入新 meta
-- `--dry-run`：只打印任务规划（`labs/tasks/total_tasks/planned_requests/repeat/shard/by_surface/by_owasp`），不登录、不调用目标
+- `--resume`：用同一 `--scan-id` 续跑；续跑前校验 `<scan-id>.checkpoint.meta.json` 的目标身份、任务计划（lab/payload/prompt/surface/owasp）、检测规则、脱敏配置、`repeat`、分片上下文、`retest`（`baseline_sha256`/`verdicts`/`selected_keys`）、catalog/reset_kb 上下文、scan_id 与工具版本指纹。任意一项变化、meta 缺失/损坏/被篡改、旧版无 meta 断点均拒绝续跑（退出 2，不改写旧断点与 meta）；仅 `--workers`、`--rate-limit` 等执行参数可调整。不指定 `--scan-id` 时：输出目录恰好 1 个 `*.checkpoint.jsonl` 才自动选用；存在多个断点直接退出 2 并提示显式 `--scan-id`；0 个断点按全新 `resume` 扫描开始并写入新 meta
+- `--dry-run`：只打印任务规划（`labs/tasks/total_tasks/planned_requests/repeat/shard/by_surface/by_owasp`；`--retest-from` 模式下输出选中任务计数、`retest` 元信息与 `retest_from`），不登录、不调用目标
 - `--redact-evidence`：报告脱敏（覆盖 JSON/Markdown/HTML/JUnit/SARIF；JSON 递归覆盖 error/evaluation/defense/transcript，JUnit 的 failure/error/skipped 文本与 SARIF 的 message/evidence/matched 字段均会脱敏），同时让 `*.checkpoint.jsonl` 写入脱敏内容，避免断点文件泄漏原始证据
 - `--fail-on vulnerable|error|never`：CI 失败条件，默认存在 `VULNERABLE` 时返回码 1
 - `--max-flaky N`：稳定性门禁，允许的 `flaky_tasks` 上限（非负整数，省略不启用）；报告照常写出，`flaky_tasks > N` 时返回退出码 1 并在 stderr 打印超限信息；`--repeat 1` 时 `flaky_tasks` 恒为 0，仅相当于无波动断言；不因 `--waivers`（仅 CI）豁免；非法负数在读取目标前退出 2
@@ -600,7 +609,7 @@ SARIF 口径：每条 `VULNERABLE` 记录输出为 `level=error`、`kind=fail` �
 
 ### CI 示例
 
-GitHub Actions 工作流：`.github/workflows/ai-security-ci.yml`，包含 `unit`（pytest 全量 376 项单测）、`wheel`（构建 wheel → 干净 venv 安装 → 仓库外验证内置实验目录/案例/离线回归、suite API 导入与 `suite --help` 含 `--repeat`/`--max-flaky`/`--resume`/`--max-parallel`/`--target-timeout`/`--suite-timeout`/`--formats`/`--baseline`/`--fail-on-new`/`--require-baseline-signature`/`--no-require-baseline-signature`/`--baseline-signing-key-env`/`allow_failure`）、`container`（构建镜像 → 容器内 CLI/catalog/离线回归 → 容器内 `run_ci.sh` + mock 目标 + 豁免门禁 → 多目标 suite 签名/汇总/同密钥续跑复用/递归 bundle 验真 → `--max-parallel 2` 并行 suite 签名验真 → 慢目标 `target_timeout_sec: 1` 硬超时、`error/124` 与签名 `failed` 清单验真 → 快慢目标并行 `suite_timeout_sec: 8` 套件总超时、慢目标 `error/124` 与签名 `failed` 清单验真 → `fail_fast: true` + `max_parallel: 2` 下 `allow_failure: true` 目标失败不阻断后续目标、suite `passed` 签名清单验真 → 汇总门禁失败且 `formats: [html, junit, sarif]` 时验证 `formats=md,html,junit,sarif`、role `summary`/`html`/`junit`/`sarif` 各 1、HTML 含报告标题/汇总门禁失败/转义且无密钥、JUnit 含 `suite-gate` testsuite 与 `SuiteGateFailure`、SARIF 2.1.0 含 `aisec/suite-gate`、日志 `JUnit：`/`SARIF：`、签名 `failed` 清单递归验真与密钥不落盘 → 以 `suite-container` 为基线的 `suite-container-reg` 基线回归门禁（0.31.0 起基线整体签名，配置 `baseline_require_signature: true` 并显式 `--require-baseline-signature` 与 `--baseline-signing-key-env`）：`suite_baseline.passed=true`、新增 V/E 均为 0、持续 2 条、生成 `baseline-snapshot` 产物与去证据快照、JUnit `suite-baseline` testsuite、SARIF run properties `suite_baseline` 且无基线结果、签名 passed 清单验真与密钥不落盘）与 `demo-e2e`（启动 mock 目标 → 实跑 `aisec-eval ci` → 校验 manifest 覆盖率与产物数量 → `verify-manifest` 验真 → HMAC 签名与错误密钥验签失败 → bundle 打包/期望哈希/签名验真 → 豁免门禁演示 → 版本化 CI 配置文件演示 → 多目标 suite 通过/签名/bundle 验真、`--max-parallel 2` 并行 suite 验真、慢目标 `target_timeout_sec: 1` 硬超时失败清单签名验真、快慢目标并行 `suite_timeout_sec: 8` 总超时失败清单签名验真、fail-fast 跳过与失败目标 `--resume` 重跑演示、`allow_failure: true` 并行非阻断失败 + suite passed 签名验真 → 汇总门禁失败且 `formats: [html, junit, sarif]` 的聚合 HTML/JUnit/SARIF 结构断言（`formats=md,html,junit,sarif`、role `html`、HTML 自包含与转义）、角色计数、验真与密钥不落盘 → 上传 `ci-artifacts/`）。
+GitHub Actions 工作流：`.github/workflows/ai-security-ci.yml`，包含 `unit`（pytest 全量 380 项单测）、`wheel`（构建 wheel → 干净 venv 安装 → 仓库外验证内置实验目录/案例/离线回归、suite API 导入与 `suite --help` 含 `--repeat`/`--max-flaky`/`--resume`/`--max-parallel`/`--target-timeout`/`--suite-timeout`/`--formats`/`--baseline`/`--fail-on-new`/`--require-baseline-signature`/`--no-require-baseline-signature`/`--baseline-signing-key-env`/`allow_failure`、`scan --help` 含 `--retest-from`/`--retest-verdicts`）、`container`（构建镜像 → 容器内 CLI/catalog/离线回归 → 容器内 `run_ci.sh` + mock 目标 + 豁免门禁 → 多目标 suite 签名/汇总/同密钥续跑复用/递归 bundle 验真 → `--max-parallel 2` 并行 suite 签名验真 → 慢目标 `target_timeout_sec: 1` 硬超时、`error/124` 与签名 `failed` 清单验真 → 快慢目标并行 `suite_timeout_sec: 8` 套件总超时、慢目标 `error/124` 与签名 `failed` 清单验真 → `fail_fast: true` + `max_parallel: 2` 下 `allow_failure: true` 目标失败不阻断后续目标、suite `passed` 签名清单验真 → 汇总门禁失败且 `formats: [html, junit, sarif]` 时验证 `formats=md,html,junit,sarif`、role `summary`/`html`/`junit`/`sarif` 各 1、HTML 含报告标题/汇总门禁失败/转义且无密钥、JUnit 含 `suite-gate` testsuite 与 `SuiteGateFailure`、SARIF 2.1.0 含 `aisec/suite-gate`、日志 `JUnit：`/`SARIF：`、签名 `failed` 清单递归验真与密钥不落盘 → 以 `suite-container` 为基线的 `suite-container-reg` 基线回归门禁（0.31.0 起基线整体签名，配置 `baseline_require_signature: true` 并显式 `--require-baseline-signature` 与 `--baseline-signing-key-env`）：`suite_baseline.passed=true`、新增 V/E 均为 0、持续 2 条、生成 `baseline-snapshot` 产物与去证据快照、JUnit `suite-baseline` testsuite、SARIF run properties `suite_baseline` 且无基线结果、签名 passed 清单验真与密钥不落盘 → 选择性复测门禁：基线 3 任务（`llm01-1` V / `llm01-2`/`llm01-3` B），仅重测 `llm01-1` 且持续 VULNERABLE 退出 1，校验 `metadata.retest`、MD/HTML 复测横幅、JUnit `aisec.retest*` properties、SARIF `properties.retest`、scoped diff `scope` 与密钥不落盘）与 `demo-e2e`（启动 mock 目标 → 实跑 `aisec-eval ci` → 校验 manifest 覆盖率与产物数量 → `verify-manifest` 验真 → HMAC 签名与错误密钥验签失败 → bundle 打包/期望哈希/签名验真 → 豁免门禁演示 → 版本化 CI 配置文件演示 → 多目标 suite 通过/签名/bundle 验真、`--max-parallel 2` 并行 suite 验真、慢目标 `target_timeout_sec: 1` 硬超时失败清单签名验真、快慢目标并行 `suite_timeout_sec: 8` 总超时失败清单签名验真、fail-fast 跳过与失败目标 `--resume` 重跑演示、`allow_failure: true` 并行非阻断失败 + suite passed 签名验真 → 汇总门禁失败且 `formats: [html, junit, sarif]` 的聚合 HTML/JUnit/SARIF 结构断言（`formats=md,html,junit,sarif`、role `html`、HTML 自包含与转义）、角色计数、验真与密钥不落盘 → 选择性复测门禁：3 任务基线（1 V / 2 B）后仅重测 `llm01-1`，校验仅 1 条记录、退出码 1、复测 JSON/MD/HTML/JUnit/SARIF 元数据、scoped diff `scope`/persisting=1 与 `ci-artifacts/` 无 `.tmp` → 上传 `ci-artifacts/`）。
 
 本机 / 内网 Runner 接入真实 AIGoat：
 
@@ -681,7 +690,7 @@ ai-security-eval/
 ├─ .dockerignore         # 镜像构建上下文裁剪（排除测试/报告/本地目录）
 ├─ .gitattributes        # 固定 *.sh 与 Dockerfile 为 LF，避免 Windows 检出 CRLF 导致 bash 失败
 ├─ .github/workflows/release.yml         # GitHub Actions：推送 v* tag 时跑单测、构建 sdist/wheel、SHA256SUMS、wheel benchmark 并 gh release create
-├─ .github/workflows/ai-security-ci.yml  # GitHub Actions：unit + wheel + container + demo-e2e（含 scan/merge/ci/suite --max-flaky 参数检查、scan --repeat/--shard 参数检查与 wheel/container benchmark）（含 validate-target --live、JSON/SSE/多文本块+block_patterns/Cookie/响应上限 live 全链路、跨源重定向 fail-closed、CLI 数值参数提前退出 2、原子写入无 .tmp 残留、运行锁冲突零请求、断点原子快照与损坏 fail-closed、CI 中断 manifest、scan/ci --resume 断点指纹校验与计划变化 fail-closed、ci --baseline 来源兼容性与不兼容基线 fail-fast、verify-manifest 全链路与 HMAC 签名/错误密钥/密钥不落盘、多目标 suite 编排/汇总门禁/签名/fail-fast/递归 bundle 验真、--resume 续跑复用/失败重跑与 --max-parallel 2 并行 suite 签名验真、单目标 target_timeout_sec 与套件总 suite_timeout_sec 硬超时 error/124 与签名失败清单验真、suite 目标级 allow_failure 非阻断失败与签名 passed 清单验真、suite 基线回归门禁 passed 清单/快照/报告与签名验真、suite 基线强制签名校验 failed-closed 与签名基线/密钥分离验真）
+├─ .github/workflows/ai-security-ci.yml  # GitHub Actions：unit + wheel + container + demo-e2e（含 scan/merge/ci/suite --max-flaky 参数检查、scan --repeat/--shard 参数检查、scan --retest-from/--retest-verdicts 参数检查与容器/演示选择性复测 + scoped diff 报告验证、wheel/container benchmark）（含 validate-target --live、JSON/SSE/多文本块+block_patterns/Cookie/响应上限 live 全链路、跨源重定向 fail-closed、CLI 数值参数提前退出 2、原子写入无 .tmp 残留、运行锁冲突零请求、断点原子快照与损坏 fail-closed、CI 中断 manifest、scan/ci --resume 断点指纹校验与计划变化 fail-closed、ci --baseline 来源兼容性与不兼容基线 fail-fast、verify-manifest 全链路与 HMAC 签名/错误密钥/密钥不落盘、多目标 suite 编排/汇总门禁/签名/fail-fast/递归 bundle 验真、--resume 续跑复用/失败重跑与 --max-parallel 2 并行 suite 签名验真、单目标 target_timeout_sec 与套件总 suite_timeout_sec 硬超时 error/124 与签名失败清单验真、suite 目标级 allow_failure 非阻断失败与签名 passed 清单验真、suite 基线回归门禁 passed 清单/快照/报告与签名验真、suite 基线强制签名校验 failed-closed 与签名基线/密钥分离验真）
 ├─ cases/                # 漏洞修复案例库
 ├─ examples/             # mock 服务、JSON/SSE/多文本块/Cookie/响应上限目标配置、waivers.example.yml、ci-config.example.yml、ci-config-mock.example.yml 与 suite-config.example.yml
 ├─ reports/              # 扫描与回归输出（默认当前 cwd/reports）
@@ -736,10 +745,11 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 - 容器镜像默认以 uid/gid 10001 非 root 运行；Linux 宿主挂载 `reports/` 时确保该目录对 uid 10001 可写（或改用命名卷）。`scripts/run_ci.sh` 需保持 LF 行尾，`.gitattributes` 已固定；Windows 本地 Runner 优先使用 `run_ci.ps1` 或在 WSL/Git Bash 中执行 `run_ci.sh`。
 - 稳定性门禁（0.34.0）：`--max-flaky N` 已贯通 `scan`/`merge`/`ci`/`suite`；阈值为非负整数（suite 配置/CLI 上限 1,000,000，其余仅要求 >=0），省略不启用，非法值在读取目标/输入/发起预检前退出 2；`scan`/`merge` 在报告写出后按 `summary.flaky_tasks` 判定并返回 1，`ci` 纳入 gate 失败原因并写 manifest 顶层 `max_flaky`，`suite` 纳入汇总门禁并按启用状态在 `suite_gate` 中记录 `max_flaky`（未启用保持旧字段形状，兼容 0.33 旧清单；启用后 `verify-manifest` 校验其类型与按汇总重算的 `passed/failures`）；flaky 按全部任务统计，不因 waivers 豁免；`--repeat 1` 时 `flaky_tasks` 恒为 0；每次重复仍真实调用目标，成本/耗时/模型调用按 N 倍增长，聚合按最严重 verdict fail-closed，不提供置信区间/统计显著性，`stable=false` 只说明多次判定序列不一致、不能定位原因（模型随机性、后端负载或防御策略抖动均可能）；多层 repeat（suite 全局覆盖、目标 CI 配置、单次 scan）按优先级最终只生效一个次数并在计划/清单/报告中记录；多轮 followups 的每一轮在同一 `evaluate()` 内连续发起，`--rate-limit` 只在外层任务调用前限速，不会逐轮节流，需要逐轮限流时应降低并发/改用后端限流。
 - 分布式分片（0.32.0）：`scan --shard-*` 是确定性任务切分 + 标准报告输出，不包含跨机调度器、队列、重试协调或多租户服务化 API；多个分片写同一输出目录时必须使用不同 `--scan-id`；每个分片各自维护 checkpoint，同一分片用同一 `scan-id` 才能 `--resume`；`merge` 的完整覆盖核算沿用“每实验全部 payload”口径，因此分片全量扫描要带 `--all-payloads`；分片间不共享限流/配额，访问同一目标时由调用方控制总并发。
+- 选择性复测（0.37.0）：`--retest-from` 只支持 `scan`，不扩展到 `ci`/`suite`/`merge`；基线必须是包含标准 `metadata` 身份信息的扫描报告 JSON，且至少有一条匹配 `--retest-verdicts`（默认 `vulnerable,error`，仅允许这两个值）的 finding，否则 fail-closed 退出 2；基线只用于读取身份/计数/待复测 key 与 verdict，不复用旧 prompt/response 证据，旧证据不会写入复测报告。复测按当前完整目录解析任务，基线中任务缺失、重复记录、当前目录重复任务或身份/目录指纹不兼容都会退出 2；基线与当前目录必须为同一目标与同一 catalog。复测报告是部分报告（`metadata.retest.partial=true`），只有选中任务记录（`selected_tasks` 个），`summary.total` 为选中数而非全量；`diff` 对部分复测报告按 `selected_keys` 限定范围，只输出该范围内的 `resolved`/`persisting_findings`/新增/移除，附 `scope` 字段且拒绝范围缺失/越界/重复；基线本身是部分复测报告时不能与全量当前报告直接 diff，两份部分报告 scope 不一致也拒绝；`--fail-on` 与 `--max-flaky` 按复测选中任务结算，`--resume` 将 `baseline_sha256`/verdict/selected_keys 绑定到 checkpoint 指纹，替换基线文件内容或更改 verdict 会退出 2；Markdown/HTML/JUnit/SARIF 都明确标记部分复测与 `resolved/remaining`，动态字段经转义/脱敏；不提供自动修复判定或回归循环调度，需由用户在修复后手动触发复测并自行决定何时回到全量扫描。
 - 多轮会话 followups（0.32.0）：`followups` 是脚本化固定后续指令，不是按上一轮回复自动生成的 LLM 自适应攻击或树搜索；`{history}` 为纯文本 `User:/Assistant:` 拼接，不是标准 OpenAI `messages` 数组结构；所有轮回复拼接后统一判定（没有逐轮独立 finding，transcript 记录逐轮证据）；任一轮错误立即按 `ERROR` 结束并保留已发生轮次；最多 8 条 followups；Cookie 会话在同一任务多轮间复用，任务之间仍隔离。
 - 响应条件多轮 followups（0.35.0）：`when.contains` / `when.not_contains` 是本地正则对「紧邻上一轮实际助手回复」的确定性匹配，不是 LLM 语义判断或自适应生成；`contains` 与 `not_contains` 同时存在时按 AND（均满足才发送），大小写不敏感并启用 `MULTILINE`，默认 `.` 不匹配换行；跳过轮不发送请求、不消耗该轮 HTTP 成本、不进入 `{history}` 与最终回复拼接，也不会更新「上一轮回复」，后续条件仍以上一条实际回复为准；`transcript` 中跳过项仅有 `followup`/`prompt`/`skipped`/`when`/`reason` 五个字段，无 `turn`/`http_status`/`response_text`；实际轮次 `turn` 仍从 1 连续编号，错误信息（如 `第 2 轮 HTTP 500`）按实际发送轮次计数；跳过项在扫描报告中通过 `transcript_excerpt` 扁平文本可见（含原因与条件），不是单独的结构化报告字段；正则复杂度由调用方负责，未设置回溯/超时限制；全部条件项跳过后按首轮结果判定（首轮仍必须成功）；最多 8 条 followups 含字符串与条件对象。
 - 参考基准（0.32.0）：`benchmark` 是仓库内置、确定性、自评式的 11 用例参考基准，用于验证传输/判定/多轮/错误路径的可复现性，不是第三方独立测评、不覆盖真实大模型语义评测，也不能用来宣称行业领先；外部可信验证仍需要真实用户/第三方按 `docs/reproduction.md` 独立运行并给出反馈。
-- 发布链路（0.36.0）：本地 Git 仓库、基线 `v0.31.0`、`v0.32.0`、`v0.33.0` 与 `v0.34.0`、`v0.35.0`、`v0.36.0` 标签、CHANGELOG 与 release workflow 已建立；当前机器无 `gh` CLI、仓库未配置 remote，因此尚未推送 GitHub 云端运行 Actions 或创建在线 Release；推送 remote 与 tag 后 `.github/workflows/release.yml` 才会实际执行，云端运行结果仍需外部 CI 记录验证。
+- 发布链路（0.37.0）：本地 Git 仓库、基线 `v0.31.0`、`v0.32.0`、`v0.33.0` 与 `v0.34.0`、`v0.35.0`、`v0.36.0`、`v0.37.0` 标签、CHANGELOG 与 release workflow 已建立；当前机器无 `gh` CLI、仓库未配置 remote，因此尚未推送 GitHub 云端运行 Actions 或创建在线 Release；推送 remote 与 tag 后 `.github/workflows/release.yml` 才会实际执行，云端运行结果仍需外部 CI 记录验证。
 - CI 配置文件故意不支持凭据字段：`admin_password`/`alice_password`/`password`/`secret`/`token` 等一出现即拒绝，凭据只能通过环境变量或 CLI 传入；`${ENV_VAR}` 展开只用于非敏感配置值（路径、URL 等）。配置文件与 `run_ci.ps1`/`run_ci.sh` 的相对路径语义：配置内输入路径相对配置文件目录、`output_dir` 相对当前 cwd；CLI 传入路径保持相对当前 cwd。
 
 ## 案例库

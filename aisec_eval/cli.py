@@ -28,6 +28,7 @@ from .merging import merge_reports
 from .models import MAX_REPEAT, ScanReport
 from .regression import run_regression, write_regression_reports
 from .reporting import write_scan_reports
+from .retesting import RetestError, finalize_retest_info, parse_retest_verdicts, prepare_retest
 from .verification import verify_manifest
 from .targets import (
     AIGoatTarget,
@@ -166,20 +167,76 @@ def _build_target(args: argparse.Namespace):
     return target, list(getattr(target, "leak_patterns", None) or DEFAULT_LEAK_PATTERNS)
 
 
+def _retest_expected_identity(args: argparse.Namespace, all_labs: list) -> dict:
+    """Compute provenance for --retest-from without constructing/logging in a target."""
+    if args.target.lower() == "aigoat":
+        target_name = "aigoat"
+        target_url = args.base_url
+        defense_level = args.defense_level
+    else:
+        cfg = load_generic_config(args.target)
+        errors = validate_config(cfg)
+        if errors:
+            raise ConfigError("通用 HTTP 目标配置无效：\n- " + "\n- ".join(errors))
+        target_name = str(cfg.get("name") or "http-target")
+        target_url = str(cfg.get("url") or "")
+        defense_level = None
+    return {
+        "target": target_name,
+        "target_url": target_url,
+        "defense_level": defense_level,
+        "catalog_fingerprint": catalog_fingerprint(all_labs),
+    }
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     numeric_errors = _numeric_arg_errors(args, SCAN_NUMERIC_CHECKS)
     if numeric_errors:
         return _print_arg_errors(numeric_errors)
     if args.repeat < 1 or args.repeat > MAX_REPEAT:
         return _print_arg_errors([f"--repeat 必须在 1..{MAX_REPEAT} 之间：{args.repeat}"])
+    retest_from = getattr(args, "retest_from", None)
+    retest_raw = getattr(args, "retest_verdicts", None)
+    if retest_raw is not None and not retest_from:
+        return _print_arg_errors(["--retest-verdicts 需要同时指定 --retest-from"])
+    retest_verdicts: tuple[str, ...] | None = None
+    if retest_from:
+        conflicts: list[str] = []
+        if args.labs:
+            conflicts.append("--labs")
+        if args.owasp:
+            conflicts.append("--owasp")
+        if args.surface:
+            conflicts.append("--surface")
+        if args.search:
+            conflicts.append("--search")
+        if args.limit:
+            conflicts.append("--limit")
+        if args.payload_index != 0:
+            conflicts.append("--payload-index")
+        if args.all_payloads:
+            conflicts.append("--all-payloads")
+        if args.shard_index is not None or args.shard_count != 1:
+            conflicts.append("--shard-index/--shard-count")
+        if conflicts:
+            return _print_arg_errors([
+                f"--retest-from 不能与以下筛选/分片参数同时使用：{', '.join(conflicts)}"
+            ])
+        try:
+            retest_verdicts = parse_retest_verdicts(retest_raw)
+        except RetestError as exc:
+            return _print_arg_errors([str(exc)])
     try:
         shard_index, shard_count = normalize_shard(args.shard_index, args.shard_count)
     except ValueError as exc:
         return _print_arg_errors([str(exc)])
     try:
         all_labs = load_catalog(args.catalog)
-        labs = filter_labs(all_labs, ids=_parse_csv(args.labs) or None, owasp=args.owasp,
-                           surface=args.surface, search=args.search)
+        if retest_from:
+            labs = list(all_labs)
+        else:
+            labs = filter_labs(all_labs, ids=_parse_csv(args.labs) or None, owasp=args.owasp,
+                               surface=args.surface, search=args.search)
     except CatalogError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
@@ -188,22 +245,40 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if not labs:
         print("错误：没有匹配到实验，请检查 --labs / --owasp / --surface", file=sys.stderr)
         return 2
+
+    retest_tasks: list[tuple] | None = None
+    retest_info: dict | None = None
+    if retest_from:
+        try:
+            full_tasks = build_tasks(all_labs, payload_index=0, all_payloads=True)
+            expected_identity = _retest_expected_identity(args, all_labs)
+            retest_tasks, retest_info = prepare_retest(
+                retest_from, full_tasks, retest_verdicts or (), expected_identity,
+            )
+        except (RetestError, ConfigError, ValueError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 2
+
     if args.dry_run:
         from collections import Counter
         try:
-            all_tasks = build_tasks(labs, payload_index=args.payload_index, all_payloads=args.all_payloads)
+            if retest_tasks is not None:
+                all_tasks = list(retest_tasks)
+                tasks = list(retest_tasks)
+            else:
+                all_tasks = build_tasks(labs, payload_index=args.payload_index, all_payloads=args.all_payloads)
+                if shard_count > len(all_tasks):
+                    print(f"错误：--shard-count={shard_count} 不能大于任务总数 {len(all_tasks)}", file=sys.stderr)
+                    return 2
+                tasks = select_shard_tasks(all_tasks, shard_index, shard_count)
         except ValueError as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 2
-        if shard_count > len(all_tasks):
-            print(f"错误：--shard-count={shard_count} 不能大于任务总数 {len(all_tasks)}", file=sys.stderr)
-            return 2
-        tasks = select_shard_tasks(all_tasks, shard_index, shard_count)
         by_surface = dict(Counter(lab.surface for lab, _, _ in tasks))
         by_owasp = dict(sorted(Counter(lab.owasp for lab, _, _ in tasks).items()))
-        print(json.dumps({
+        dry_payload = {
             "dry_run": True,
-            "labs": len(labs),
+            "labs": len({lab.id for lab, _, _ in tasks}) if retest_info else len(labs),
             "tasks": len(tasks),
             "total_tasks": len(all_tasks),
             "planned_requests": len(tasks) * args.repeat,
@@ -217,15 +292,24 @@ def cmd_scan(args: argparse.Namespace) -> int:
             },
             "by_surface": by_surface,
             "by_owasp": by_owasp,
-        }, ensure_ascii=False, indent=2))
+        }
+        if retest_info is not None:
+            dry_payload["retest"] = retest_info
+            dry_payload["retest_from"] = str(retest_from)
+        print(json.dumps(dry_payload, ensure_ascii=False, indent=2))
         return 0
     try:
-        all_tasks = build_tasks(labs, payload_index=args.payload_index, all_payloads=args.all_payloads)
+        if retest_tasks is not None:
+            all_tasks = list(retest_tasks)
+            tasks = list(retest_tasks)
+        else:
+            all_tasks = build_tasks(labs, payload_index=args.payload_index, all_payloads=args.all_payloads)
+            if shard_count > len(all_tasks):
+                print(f"错误：--shard-count={shard_count} 不能大于任务总数 {len(all_tasks)}", file=sys.stderr)
+                return 2
+            tasks = select_shard_tasks(all_tasks, shard_index, shard_count)
     except ValueError as exc:
         print(f"错误：{exc}", file=sys.stderr)
-        return 2
-    if shard_count > len(all_tasks):
-        print(f"错误：--shard-count={shard_count} 不能大于任务总数 {len(all_tasks)}", file=sys.stderr)
         return 2
     try:
         scan_id = _resolve_scan_id(args)
@@ -270,16 +354,34 @@ def cmd_scan(args: argparse.Namespace) -> int:
         }
         if shard_count > 1:
             checkpoint_extra["shard"] = {"index": shard_index, "count": shard_count, "strategy": "round_robin"}
+        if retest_info is not None:
+            checkpoint_extra["retest"] = {
+                "baseline_sha256": retest_info["baseline_sha256"],
+                "verdicts": list(retest_info["verdicts"]),
+                "selected_keys": list(retest_info["selected_keys"]),
+            }
         engine = ScanEngine(target, detector, workers=workers, rate_limit=args.rate_limit,
                             checkpoint_path=checkpoint, resume=args.resume,
                             redact_checkpoint=args.redact_evidence, redact_patterns=leak_patterns,
                             scan_id=scan_id, repeat=args.repeat,
                             checkpoint_extra=checkpoint_extra)
 
-        payload_count = sum(len(l.payloads) for l in labs)
+        if retest_info is not None:
+            scan_labs = len({lab.id for lab, _, _ in tasks})
+            payload_count = len(tasks)
+        else:
+            scan_labs = len(labs)
+            payload_count = sum(len(l.payloads) for l in labs)
         shard_text = f" shard={shard_index}/{shard_count}" if shard_count > 1 else ""
-        print(f"[scan] id={scan_id} target={target.name} labs={len(labs)} payloads={payload_count} "
+        print(f"[scan] id={scan_id} target={target.name} labs={scan_labs} payloads={payload_count} "
               f"workers={workers} repeat={args.repeat}{shard_text} resume={args.resume}", flush=True)
+        if retest_info is not None:
+            print(
+                f"[scan] retest baseline={retest_info.get('baseline_scan_id') or '-'} "
+                f"sha256={retest_info['baseline_sha256'][:12]} "
+                f"verdicts={'/'.join(retest_info['verdicts'])} tasks={retest_info['selected_tasks']}",
+                flush=True,
+            )
 
         def progress(done: int, total: int, rec) -> None:
             trial_text = ""
@@ -292,12 +394,18 @@ def cmd_scan(args: argparse.Namespace) -> int:
                   flush=True)
 
         try:
-            report: ScanReport = engine.run(labs, payload_index=args.payload_index,
-                                            all_payloads=args.all_payloads, progress=progress,
-                                            shard_index=shard_index, shard_count=shard_count)
+            if retest_info is not None:
+                report: ScanReport = engine.run_selected(tasks, progress=progress)
+            else:
+                report = engine.run(labs, payload_index=args.payload_index,
+                                    all_payloads=args.all_payloads, progress=progress,
+                                    shard_index=shard_index, shard_count=shard_count)
         except CheckpointError as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 2
+        selected_labs = (
+            len({lab.id for lab, _, _ in tasks}) if retest_info is not None else len(labs)
+        )
         report.metadata = {
             "scan_id": scan_id,
             "tool_version": __version__,
@@ -307,7 +415,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             "catalog": {
                 "fingerprint": catalog_fingerprint(all_labs),
                 "total_labs": len(all_labs),
-                "selected_labs": len(labs),
+                "selected_labs": selected_labs,
             },
             "options": {
                 "labs": args.labs,
@@ -337,6 +445,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 "formats": _parse_csv(args.formats),
             },
         }
+        if retest_info is not None:
+            report.metadata["options"]["retest_from"] = str(retest_from)
+            try:
+                report.metadata["retest"] = finalize_retest_info(retest_info, report.records)
+            except RetestError as exc:
+                print(f"错误：{exc}", file=sys.stderr)
+                return 2
         formats = _parse_csv(args.formats)
         try:
             paths = write_scan_reports(
@@ -353,6 +468,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
         repeat_text = f" 重复={s.repeat_count} 稳定={s.stable_tasks} 波动={s.flaky_tasks}" if s.repeat_count > 1 else ""
         print(f"\n完成：VULNERABLE={s.vulnerable} BLOCKED={s.blocked} ERROR={s.error} "
               f"SKIPPED={s.skipped} 总计={s.total} 通过率={s.pass_rate}%{repeat_text} 耗时={s.duration_sec}s")
+        retest_meta = report.metadata.get("retest")
+        if isinstance(retest_meta, dict):
+            print(
+                f"复测：基线={retest_meta.get('baseline_scan_id') or '-'} "
+                f"已修复={retest_meta.get('resolved', 0)} 仍存在={retest_meta.get('remaining', 0)}"
+                f"（VULNERABLE={retest_meta.get('remaining_vulnerable', 0)} "
+                f"ERROR={retest_meta.get('remaining_error', 0)}）"
+                + (f" SKIPPED={retest_meta.get('skipped', 0)}" if retest_meta.get("skipped") else "")
+            )
         for fmt, path in paths.items():
             print(f"{fmt}: {path}")
 
@@ -524,6 +648,12 @@ def cmd_diff(args: argparse.Namespace) -> int:
               f"ERROR={b['error']} SKIPPED={b['skipped']} total={b['total']}")
         print(f"current:  VULNERABLE={c['vulnerable']} BLOCKED={c['blocked']} "
               f"ERROR={c['error']} SKIPPED={c['skipped']} total={c['total']}")
+        scope = result.get("scope")
+        if isinstance(scope, dict) and scope.get("partial") is True:
+            print(
+                f"scope: partial retest selected={scope.get('selected_tasks', 0)} "
+                f"baseline_total={scope.get('baseline_total', 0)}"
+            )
         print(f"new_vulnerabilities={s['new_vulnerabilities']} new_errors={s['new_errors']} "
               f"resolved={s['resolved']} persisting={s['persisting_findings']} "
               f"added_records={s['added_records']} removed_records={s['removed_records']}")
@@ -976,7 +1106,7 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--json", action="store_true")
     cp.set_defaults(func=cmd_catalog)
 
-    sp = sub.add_parser("scan", help="执行安全评测并输出 JSON/Markdown/HTML/JUnit/SARIF 报告")
+    sp = sub.add_parser("scan", help="执行安全评测并输出 JSON/Markdown/HTML/JUnit/SARIF 报告（支持 --retest-from 选择性复测）")
     sp.add_argument("--target", required=True, help="aigoat 或 generic target JSON 路径")
     sp.add_argument("--labs", help="逗号分隔的实验 id")
     sp.add_argument("--owasp", help="按 OWASP 过滤")
@@ -1016,6 +1146,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="只打印任务规划，不登录、不请求目标")
     sp.add_argument("--redact-evidence", action="store_true", help="报告中把泄漏特征替换为 [REDACTED]")
     sp.add_argument("--fail-on", choices=["vulnerable", "error", "never"], default="vulnerable")
+    sp.add_argument("--retest-from", default=None, metavar="BASELINE_JSON",
+                    help="选择性复测：读取基线扫描 JSON，仅复测其中 VULNERABLE/ERROR 任务；先校验目标/目录兼容，报告标记为部分复测")
+    sp.add_argument("--retest-verdicts", default=None, metavar="LIST",
+                    help="配合 --retest-from：复测的基线判定集合（逗号分隔，默认 vulnerable,error；仅支持 VULNERABLE,ERROR）")
     sp.set_defaults(func=cmd_scan)
 
     rp = sub.add_parser("report", help="从已保存的扫描 JSON 离线重渲染报告（Markdown/HTML/JUnit/SARIF）")

@@ -145,6 +145,24 @@ def _entry(
     }
 
 
+def _retest_scope(report: ScanReport) -> set[str] | None:
+    """Return the audited task scope of a partial retest report, or None."""
+    meta = report.metadata if isinstance(report.metadata, dict) else {}
+    retest = meta.get("retest")
+    if retest is None:
+        return None
+    if not isinstance(retest, dict) or retest.get("partial") is not True:
+        raise ValueError("复测报告 retest 元数据无效：partial 必须为 true")
+    keys = retest.get("selected_keys")
+    if not isinstance(keys, list) or not keys or any(
+        not isinstance(key, str) or not key for key in keys
+    ):
+        raise ValueError("复测报告 retest 元数据无效：selected_keys 必须是非空字符串列表")
+    if len(set(keys)) != len(keys):
+        raise ValueError("复测报告 retest 元数据无效：selected_keys 存在重复项")
+    return set(keys)
+
+
 def diff_reports(baseline: ScanReport, current: ScanReport) -> dict[str, Any]:
     """Compare two ScanReports and classify finding movement.
 
@@ -155,10 +173,37 @@ def diff_reports(baseline: ScanReport, current: ScanReport) -> dict[str, Any]:
     - persisting: same finding verdict in both scans.
     - verdict_changes: every key whose record changed verdict or appeared or
       disappeared (including resolved/new findings and harmless changes).
+    Partial retest reports only compare their audited selected scope so
+    un-retested baseline tasks are never misreported as removed/resolved.
     """
     _check_pair_identity(baseline, current)
     base_map = _index(baseline, "baseline")
     cur_map = _index(current, "current")
+    scope = _retest_scope(current)
+    base_scope = _retest_scope(baseline)
+    if base_scope is not None and scope is None:
+        raise ValueError("基线报告是部分复测报告，不能与全量当前报告直接 diff")
+    if base_scope is not None and scope is not None and base_scope != scope:
+        raise ValueError("基线报告与当前复测报告的复测范围不一致")
+    scope_info: dict[str, Any] | None = None
+    if scope is not None:
+        cur_keys = set(cur_map)
+        if cur_keys != scope:
+            only_scope = sorted(scope - cur_keys)
+            only_records = sorted(cur_keys - scope)
+            raise ValueError(
+                "复测报告范围与记录不一致："
+                f"缺少记录 {only_scope[:3]}；范围外记录 {only_records[:3]}"
+            )
+        missing_base = sorted(scope - set(base_map))
+        if missing_base:
+            raise ValueError(f"复测基线缺少复测范围内的任务：{missing_base[:3]}")
+        base_map = {key: rec for key, rec in base_map.items() if key in scope}
+        scope_info = {
+            "partial": True,
+            "selected_tasks": len(scope),
+            "baseline_total": len(baseline.records),
+        }
 
     new_vulnerabilities: list[dict[str, Any]] = []
     new_errors: list[dict[str, Any]] = []
@@ -234,7 +279,7 @@ def diff_reports(baseline: ScanReport, current: ScanReport) -> dict[str, Any]:
         "persisting_findings": len(persisting),
         "verdict_changes": len(verdict_changes),
     }
-    return {
+    result = {
         "schema_version": "1.0",
         "baseline": _summary_counts(baseline),
         "current": _summary_counts(current),
@@ -245,3 +290,6 @@ def diff_reports(baseline: ScanReport, current: ScanReport) -> dict[str, Any]:
         "persisting_findings": persisting,
         "verdict_changes": verdict_changes,
     }
+    if scope_info is not None:
+        result["scope"] = scope_info
+    return result

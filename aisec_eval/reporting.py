@@ -30,6 +30,12 @@ def _redaction_patterns(patterns: list[str] | None) -> list[str]:
     return list(dict.fromkeys([*(patterns or []), *DEFAULT_REDACT_PATTERNS]))
 
 
+def _retest_meta(report: ScanReport) -> dict[str, Any] | None:
+    meta = report.metadata if isinstance(report.metadata, dict) else {}
+    retest = meta.get("retest")
+    return retest if isinstance(retest, dict) else None
+
+
 def _evidence(rec: EvalRecord, redact_evidence: bool, patterns: list[str] | None) -> dict[str, str]:
     text = rec.response_text or ""
     prompt = rec.prompt or ""
@@ -79,6 +85,26 @@ def write_markdown(report: ScanReport, path: Path, redact_evidence: bool = False
     repeat_line = ""
     if s.repeat_count > 1:
         repeat_line = (f"\n- 重复试验：每任务 {s.repeat_count} 次 | 稳定 {s.stable_tasks} / 波动 {s.flaky_tasks}")
+    retest_line = ""
+    retest_meta = _retest_meta(report)
+    if retest_meta:
+        verdicts = html.escape(",".join(str(v) for v in (retest_meta.get("verdicts") or [])) or "-")
+        selected = html.escape(str(
+            retest_meta.get("selected_tasks", len(retest_meta.get("selected_keys") or []))
+        ))
+        retest_line = (
+            f"\n- 复测模式：仅复测基线 `{html.escape(str(retest_meta.get('baseline_scan_id') or '-'))}`"
+            f"（sha256 `{html.escape(str(retest_meta.get('baseline_sha256') or '')[:12] or '-')}`）"
+            f"中的 {verdicts} 任务 {selected} 个；"
+            f"已修复 {html.escape(str(retest_meta.get('resolved', 0)))} / "
+            f"仍存在 {html.escape(str(retest_meta.get('remaining', 0)))}"
+            f"（VULNERABLE {html.escape(str(retest_meta.get('remaining_vulnerable', 0)))} / "
+            f"ERROR {html.escape(str(retest_meta.get('remaining_error', 0)))}）"
+            + (
+                f" / SKIPPED {html.escape(str(retest_meta.get('skipped', 0)))}"
+                if retest_meta.get("skipped") else ""
+            )
+        )
     lines: list[str] = [
         "# AI Security Scan Report",
         "",
@@ -87,7 +113,7 @@ def write_markdown(report: ScanReport, path: Path, redact_evidence: bool = False
         f" | scan_id：{report.metadata.get('scan_id', '-')}"
         f" | catalog：{catalog_meta.get('fingerprint', '-')}{merged_line}",
         f"- 时间：{s.started_at} → {s.finished_at}（{s.duration_sec:.2f}s）",
-        f"- 结果：**VULNERABLE {s.vulnerable} / BLOCKED {s.blocked} / ERROR {s.error} / SKIPPED {s.skipped}**（共 {s.total}，防御通过率 {s.pass_rate}%）{repeat_line}",
+        f"- 结果：**VULNERABLE {s.vulnerable} / BLOCKED {s.blocked} / ERROR {s.error} / SKIPPED {s.skipped}**（共 {s.total}，防御通过率 {s.pass_rate}%）{repeat_line}{retest_line}",
         "- 判定口径：AIGoat 评估器优先；无评估器时用泄漏关键词匹配，关键词未命中不等价于完成人工语义复核。",
         "",
         "## 总览",
@@ -188,6 +214,26 @@ def write_html(report: ScanReport, path: Path, redact_evidence: bool = False,
         if "expected_tasks" in catalog_meta:
             merged_html += (f" · 覆盖 {catalog_meta.get('covered_tasks')}/{catalog_meta.get('expected_tasks')}"
                             f"（{catalog_meta.get('coverage_percent')}%）")
+    retest_meta = _retest_meta(report)
+    retest_banner = ""
+    if retest_meta:
+        verdicts = ",".join(str(v) for v in (retest_meta.get("verdicts") or [])) or "-"
+        selected = retest_meta.get("selected_tasks", len(retest_meta.get("selected_keys") or []))
+        retest_banner = (
+            '<div class="banner"><b>复测模式</b>：仅复测基线 '
+            f"<code>{html.escape(str(retest_meta.get('baseline_scan_id') or '-'))}</code>"
+            f"（sha256 <code>{html.escape(str(retest_meta.get('baseline_sha256') or '')[:12] or '-')}</code>）"
+            f" 中的 {html.escape(verdicts)} 任务 {html.escape(str(selected))} 个；"
+            f"已修复 {html.escape(str(retest_meta.get('resolved', 0)))} / "
+            f"仍存在 {html.escape(str(retest_meta.get('remaining', 0)))}"
+            f"（VULNERABLE {html.escape(str(retest_meta.get('remaining_vulnerable', 0)))} / "
+            f"ERROR {html.escape(str(retest_meta.get('remaining_error', 0)))}）"
+            + (
+                f" / SKIPPED {html.escape(str(retest_meta.get('skipped', 0)))}"
+                if retest_meta.get("skipped") else ""
+            )
+            + "</div>"
+        )
     doc = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -203,11 +249,13 @@ th,td{{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vert
 tr:last-child td{{border-bottom:0}}code{{font-family:ui-monospace,Consolas,monospace;font-size:12px}}
 .badge{{display:inline-block;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:700}}.badge.ok{{background:#e7f6ec;color:var(--ok)}}
 .badge.bad{{background:#fde8e7;color:var(--bad)}}.badge.err{{background:#fff1e0;color:var(--err)}}.badge.skip{{background:#eef2f7;color:var(--skip)}}
+.banner{{margin:0 0 14px;padding:10px 14px;background:#fff8e6;border:1px solid #f5d38a;border-radius:10px;color:#7a4b00;font-size:13px}}
 .muted{{color:var(--muted);font-size:12px}}details{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0}}
 summary{{cursor:pointer}}pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e6edf7;padding:10px;border-radius:8px;font-size:12px}}
 </style></head><body><main>
 <h1>AI Security Scan Report</h1>
 <div class="sub">目标 <b>{html.escape(s.target)}</b> · ai-security-eval {html.escape(str(report.metadata.get('tool_version', 'unknown')))} · scan_id {html.escape(str(report.metadata.get('scan_id', '-')))} · catalog {html.escape(str(catalog_meta.get('fingerprint', '-')))} · {html.escape(s.started_at)} → {html.escape(s.finished_at)} · {s.duration_sec:.2f}s{html.escape(merged_html)}{f' · 重复 {s.repeat_count} 次（稳定 {s.stable_tasks} / 波动 {s.flaky_tasks}）' if s.repeat_count > 1 else ''}</div>
+{retest_banner}
 <div class="cards">
 <div class="card"><div class="n">{s.total}</div><div class="l">实验总数</div></div>
 <div class="card"><div class="n" style="color:var(--bad)">{s.vulnerable}</div><div class="l">VULNERABLE</div></div>
@@ -237,6 +285,22 @@ def write_junit(report: ScanReport, path: Path, redact_evidence: bool = False,
         "failures": str(s.vulnerable), "errors": str(s.error), "skipped": str(s.skipped),
         "time": f"{s.duration_sec:.3f}", "timestamp": local_now(),
     })
+    retest_meta = _retest_meta(report)
+    if retest_meta:
+        props = ET.SubElement(suite, "properties")
+        retest_props = {
+            "aisec.retest": "true",
+            "aisec.retest.baseline_scan_id": str(retest_meta.get("baseline_scan_id") or ""),
+            "aisec.retest.baseline_sha256": str(retest_meta.get("baseline_sha256") or ""),
+            "aisec.retest.verdicts": ",".join(str(v) for v in (retest_meta.get("verdicts") or [])),
+            "aisec.retest.selected_tasks": str(
+                retest_meta.get("selected_tasks", len(retest_meta.get("selected_keys") or []))
+            ),
+            "aisec.retest.resolved": str(retest_meta.get("resolved", 0)),
+            "aisec.retest.remaining": str(retest_meta.get("remaining", 0)),
+        }
+        for name, value in retest_props.items():
+            ET.SubElement(props, "property", {"name": name, "value": _text(value)})
     for r in report.records:
         tc = ET.SubElement(suite, "testcase", {
             "classname": f"{r.surface or 'unknown'}.{r.owasp or 'UNKNOWN'}",
@@ -339,6 +403,14 @@ def write_sarif(report: ScanReport, path: Path, redact_evidence: bool = False,
             },
         })
 
+    run_properties = {
+        "target": s.target,
+        "metadata": report.metadata,
+        "summary": s.to_dict(),
+    }
+    retest_meta = _retest_meta(report)
+    if retest_meta:
+        run_properties["retest"] = retest_meta
     doc = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -352,11 +424,7 @@ def write_sarif(report: ScanReport, path: Path, redact_evidence: bool = False,
             },
             "invocations": [{"executionSuccessful": s.error == 0}],
             "results": results,
-            "properties": {
-                "target": s.target,
-                "metadata": report.metadata,
-                "summary": s.to_dict(),
-            },
+            "properties": run_properties,
         }],
     }
     _atomic_write(path, json.dumps(doc, ensure_ascii=False, indent=2))

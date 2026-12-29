@@ -2,6 +2,22 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.37.0 — 2026-12-29
+
+### 选择性复测（scan --retest-from）
+- 新增 `aisec_eval/retesting.py`：`RETEST_SCHEMA="aisec-retest/1"`、`parse_retest_verdicts`（默认 `VULNERABLE,ERROR`，大小写不敏感，拒绝空项/重复/未知判定，返回规范顺序）、`load_retest_baseline`（文件存在/UTF-8 JSON 对象/ScanReport 解析校验并计算原始文件 SHA-256）、`prepare_retest`（基线身份兼容校验、重复记录检测、按 verdict 选任务、当前目录任务缺失/重复检测、记录基线计数与 `selected_keys`/`selected_verdicts`）、`finalize_retest_info`（执行后校验范围与记录一致性并追加 `resolved=BLOCKED`/`remaining=VULNERABLE+ERROR`/`remaining_vulnerable`/`remaining_error`/`skipped` 及对应 key 列表）；任何缺失、范围外、重复或未知判定均 fail-closed 抛 `RetestError`。
+- `scan` 新增 `--retest-from BASELINE_JSON` 与 `--retest-verdicts LIST`：`--retest-verdicts` 必须配合 `--retest-from`；复测与 `--labs/--owasp/--surface/--search/--limit/--payload-index`（非 0）/`--all-payloads`/`--shard-index`/`--shard-count`（非 1）互斥，非法参数组合与基线校验失败都在登录目标/发请求前退出 2；`--dry-run` 在复测模式输出选中任务计数、`planned_requests=tasks×repeat`、`retest` 元信息与 `retest_from`，且不实例化通用目标、不产生登录请求。
+- `ScanEngine` 拆分 `_run_tasks` 并新增 `run_selected(tasks, progress=...)`，普通 `run()` 行为保持不变；复测直接执行选中任务，不重算全量任务。
+- 复测报告写入 `metadata.retest`（`schema_version`、`partial=true`、`baseline_scan_id`、`baseline_tool_version`、`baseline_sha256`、`baseline_counts`、`baseline_identity`、`verdicts`、`selected_tasks`、`selected_keys`、`selected_verdicts`、`resolved`、`remaining`、`remaining_vulnerable`、`remaining_error`、`skipped` 及 key 列表）；只保存基线元数据/计数，不复制基线 prompt/response 证据。`metadata.options.retest_from` 与 `catalog.selected_labs` 记录复测上下文，日志打印 `[scan] retest baseline=... sha256=<12位> verdicts=... tasks=N` 与复测结算摘要。
+- Markdown/HTML 顶部/结果行输出复测横幅（基线 scan_id、sha256、verdict 集合、选中数、已修复/仍存在/跳过），动态值经 `html.escape` 转义；JUnit 在 testcases 前新增 `<properties>`（`aisec.retest=true`、baseline_scan_id/sha256、verdicts、selected_tasks、resolved、remaining 等，经 `_text` 脱敏）；SARIF 写入 `runs[0].properties.retest`；`report` 离线重渲染保留全部复测元数据。
+- checkpoint 元数据在复测模式纳入 `retest.baseline_sha256`/`verdicts`/`selected_keys`，`--resume` 同基线同参数复用已完成结果且不发请求，替换基线文件内容或更改 verdict 因指纹不一致退出 2。
+- `diff` 支持部分复测范围：当前为部分复测报告时按 `selected_keys` 限定比较基线记录，校验当前记录键恰等于范围、基线包含全部范围键，在结果附 `scope={partial,selected_tasks,baseline_total}`；基线是部分复测报告而当前为全量报告、或两份部分报告 scope 不一致时拒绝直接 diff（`ValueError` 退出 2）；CLI 文本输出 `scope: partial retest selected=N baseline_total=M`；未复测的基线任务不会误判为 removed/resolved。
+
+### 兼容性与验证
+- 内置目录仍为 46 实验 / 129 payload；未使用 `--retest-from` 时 `scan`/`ci`/`suite`/`merge`/`diff` 原有行为、报告字段与退出码不变，JUnit `<properties>` 与 SARIF `retest` 仅在复测报告出现。
+- 新增 `tests/test_release_037.py`（4 个测试函数）：复测选择/报告/离线重渲染/scoped diff/`--resume` 复用与基线变更拒绝/仍漏洞门禁与脱敏；dry-run、身份与 catalog 指纹拒绝、非法参数组合、缺失任务与重复记录；Markdown/HTML 恶意 scan_id 转义、JUnit 回读与 XML 安全、diff 范围 fail-closed 与基线为部分报告拒绝；verdict 解析与 finalize 单元测试。全量 `pytest tests` → **380 passed in 254.53s (0:04:15)**。
+- README/CHANGELOG/docs/reproduction 同步更新到 0.37.0；workflow 增加 `scan --help` 的 `--retest-from`/`--retest-verdicts` 断言以及容器与 demo-e2e 的选择性复测 + scoped diff + 报告元数据门禁（仅重测 `llm01-1`、已修复 0 / 仍存在 1、退出码 1、scope 校验）。
+
 ## 0.36.0 — 2026-12-29
 
 ### suite 聚合 HTML 报告

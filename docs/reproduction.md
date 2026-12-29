@@ -1,4 +1,4 @@
-# 外部复现指南（0.36.0）
+# 外部复现指南（0.37.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.36.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.36.0
+pip install ai_security_eval-0.37.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.37.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-036 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-036\Scripts\python.exe dist\ai_security_eval-0.36.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-037 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-037\Scripts\python.exe dist\ai_security_eval-0.37.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-036\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-037\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.36.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.37.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支与 0.36 的 suite HTML 报告
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告与 0.37 的选择性复测
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -104,8 +104,6 @@ aisec-eval suite --config examples/suite-config.example.yml --max-flaky 0 --dry-
 
 判定口径：`when.contains` / `when.not_contains`（至少一个）对紧邻上一轮实际助手回复做大小写不敏感 + `MULTILINE` 正则搜索，多键 AND；不满足时不发送该轮、不进入 `{history}` 与最终回复拼接，并在 `transcript` 留下 `skipped=true`/`followup`/`prompt`/`when`/`reason` 审计记录；跳过不更新「上一轮回复」，后续实际轮次 `turn` 从 1 连续编号，任一轮泄漏仍判 `VULNERABLE`。非法 `when`、空正则、坏正则、未知字段或非字符串 `prompt` 在加载目标前退出 2。
 
-
-
 ### suite 聚合 HTML 报告（0.36.0）
 
 `suite` 顶层 `formats` 或在 CLI 指定 `--formats html,junit,sarif` 时输出自包含 HTML 报告（`md` 始终生成，规范化顺序 `md,html,junit,sarif`）：
@@ -126,19 +124,41 @@ aisec-eval suite --config suite.yml --run-id suite-html --resume --formats md
 
 判定口径：HTML 仅从各目标已验真合并扫描 JSON 生成，继承原有计数/verdict/合法性校验；所有动态字段经 `html.escape` 转义，不引用外部 CSS/JS/字体。`verify-manifest` 要求启用 `html` 时 role `html` 恰好 1 个且文件名为 `suite-<run>.html`，未启用时不得残留；`bundle`/`verify-bundle` 递归包含并校验该文件，签名 suite 续跑增删格式后需用同一 HMAC 密钥重签。报告包含汇总卡片、目标明细、OWASP/表面统计、VULNERABLE/ERROR 发现及截断后的 prompt/response 证据、无合并报告目标的 synthetic 告警、汇总门禁与基线回归结果。与 JUnit/SARIF 一致，suite 不二次脱敏；若目标以 `--no-redact-evidence` 运行，原始证据会进入 HTML。
 
+### 选择性复测（0.37.0）
+
+对已有的全量/基线扫描，只重跑需要复核的任务，避免修复后全量重扫：
+
+```bash
+# 先看复测计划（纯 JSON；不登录目标、不发请求）
+aisec-eval scan --target examples/mock-target.json \
+  --retest-from reports/scan-baseline.json --retest-verdicts vulnerable,error --dry-run
+# 修复后只复测基线里的 VULNERABLE/ERROR 任务，并生成全部报告格式
+aisec-eval scan --target examples/mock-target.json \
+  --retest-from reports/scan-baseline.json --scan-id retest-after-fix \
+  --output-dir reports --formats json,md,html,junit,sarif --fail-on vulnerable
+# 部分复测报告与基线按复测范围比较（输出 scope）
+aisec-eval diff --baseline reports/scan-baseline.json \
+  --current reports/scan-retest-after-fix.json --fail-on-new vulnerable --json
+# 同基线同参数续跑复用已完成任务；替换基线或 verdict 会退出 2
+aisec-eval scan --target examples/mock-target.json \
+  --retest-from reports/scan-baseline.json --scan-id retest-after-fix --resume
+```
+
+判定口径：`--retest-verdicts` 默认 `vulnerable,error`，仅允许 `VULNERABLE`/`ERROR`（大小写不敏感、拒绝空项/重复/未知值）；基线必须有标准 `metadata` 身份，按 `target`/`target_url`/`defense_level`/`catalog_fingerprint` 与当前扫描校验一致，并与当前完整目录核对任务，缺失任务、重复记录、没有匹配 finding 或与 `--labs/--owasp/--surface/--search/--limit/--payload-index/--all-payloads/--shard-*` 混用都会失败退出 2。复测报告的 `metadata.retest` 记录 `partial=true`、基线 `sha256`/`scan_id`/计数、`verdicts`、`selected_keys`/`selected_verdicts`，以及执行后的 `resolved`（复测后 `BLOCKED`）、`remaining`（`VULNERABLE`+`ERROR`）、`remaining_vulnerable`、`remaining_error`、`skipped` 和对应 key 列表；报告只包含选中任务，不复制基线旧证据。Markdown/HTML 显示复测横幅并转义动态文本，JUnit 写入 `aisec.retest*` properties，SARIF 写入 run `properties.retest`。`diff` 对部分复测报告只比较 `selected_keys` 范围并输出 `scope`，拒绝范围缺失/越界/重复，也拒绝把部分复测报告当作全量结果或与不同 scope 的部分报告混比；`--resume` 绑定基线哈希/verdict/选中 keys，任何变化退出 2。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.36.0 .
-docker run --rm ai-security-eval:0.36.0 --version
-docker run --rm ai-security-eval:0.36.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.36.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.37.0 .
+docker run --rm ai-security-eval:0.37.0 --version
+docker run --rm ai-security-eval:0.37.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.37.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.36.0-py3-none-any.whl ai_security_eval-0.36.0.tar.gz
+sha256sum ai_security_eval-0.37.0-py3-none-any.whl ai_security_eval-0.37.0.tar.gz
 ```
 
-本版本（0.36.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.40 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.37.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.41 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

@@ -410,6 +410,18 @@ class ScanEngine:
         all_tasks = build_tasks(labs, payload_index=payload_index, all_payloads=all_payloads)
         index, count = normalize_shard(shard_index, shard_count)
         tasks = select_shard_tasks(all_tasks, index, count)
+        return self._run_tasks(tasks, progress=progress)
+
+    def run_selected(self, tasks: Iterable[tuple[Lab, int, str]],
+                     progress: Callable[[int, int, EvalRecord], None] | None = None) -> ScanReport:
+        """Run an explicit task list (used by selective retest)."""
+        selected = list(tasks)
+        if not selected:
+            raise ValueError("至少需要一个任务才能执行扫描")
+        return self._run_tasks(selected, progress=progress)
+
+    def _run_tasks(self, tasks: list[tuple[Lab, int, str]],
+                   progress: Callable[[int, int, EvalRecord], None] | None = None) -> ScanReport:
         self._checkpoint_order = list(dict.fromkeys(f"{lab.id}::{idx}" for lab, idx, _ in tasks))
         self._prepare_checkpoint(tasks)
         completed = self._load_completed(set(self._checkpoint_order))

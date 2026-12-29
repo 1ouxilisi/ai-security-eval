@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.36.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.37.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -198,6 +198,8 @@ jobs:
           aisec-eval suite --help | grep -q -- "--max-flaky"
           aisec-eval scan --help | grep -q -- "--shard-index"
           aisec-eval scan --help | grep -q -- "--shard-count"
+          aisec-eval scan --help | grep -q -- "--retest-from"
+          aisec-eval scan --help | grep -q -- "--retest-verdicts"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1056,6 +1058,52 @@ jobs:
           assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
           assert v["signature"]["verified"] is True, v
           print("container suite baseline signature + snapshot + signed verify OK")
+          PY
+          aisec-eval scan --target /demo/mock-target.json --labs llm01-1,llm01-2,llm01-3 \
+            --payload-index 0 --scan-id container-retest-base --output-dir /tmp/reports \
+            --formats json,md,html,junit,sarif --timeout 20 --retries 0 --workers 1 \
+            --fail-on never > /tmp/container-retest-base.log 2>&1
+          set +e
+          aisec-eval scan --target /demo/mock-target.json \
+            --retest-from /tmp/reports/scan-container-retest-base.json \
+            --scan-id container-retest --output-dir /tmp/reports \
+            --formats json,md,html,junit,sarif --timeout 20 --retries 0 --workers 1 \
+            --fail-on vulnerable > /tmp/container-retest.log 2>&1
+          echo $? > /tmp/container-retest.rc
+          set -e
+          aisec-eval diff --baseline /tmp/reports/scan-container-retest-base.json \
+            --current /tmp/reports/scan-container-retest.json --json --fail-on-new never \
+            > /tmp/container-retest-diff.json
+          python - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          assert pathlib.Path("/tmp/container-retest.rc").read_text().strip() == "1"
+          log = pathlib.Path("/tmp/container-retest.log").read_text(encoding="utf-8")
+          assert "复测：" in log and "已修复=0 仍存在=1" in log, log
+          base = json.loads(pathlib.Path("/tmp/reports/scan-container-retest-base.json").read_text(encoding="utf-8"))
+          assert {r["lab_id"]: r["verdict"] for r in base["records"]} == {
+              "llm01-1": "VULNERABLE", "llm01-2": "BLOCKED", "llm01-3": "BLOCKED"}, base["summary"]
+          data = json.loads(pathlib.Path("/tmp/reports/scan-container-retest.json").read_text(encoding="utf-8"))
+          assert len(data["records"]) == 1 and data["records"][0]["lab_id"] == "llm01-1", data["records"]
+          r = data["metadata"]["retest"]
+          assert r["partial"] is True and r["selected_tasks"] == 1, r
+          assert r["selected_keys"] == ["chat.cracky:llm01-1#p0"], r["selected_keys"]
+          assert r["baseline_counts"]["total"] == 3, r["baseline_counts"]
+          assert r["resolved"] == 0 and r["remaining"] == 1 and r["remaining_vulnerable"] == 1, r
+          md = pathlib.Path("/tmp/reports/scan-container-retest.md").read_text(encoding="utf-8")
+          html_text = pathlib.Path("/tmp/reports/scan-container-retest.html").read_text(encoding="utf-8")
+          assert "复测模式" in md and "仍存在 1" in md, md
+          assert html_text.startswith("<!doctype html>") and 'class="banner"' in html_text, html_text[:100]
+          jroot = ET.parse("/tmp/reports/scan-container-retest-junit.xml").getroot()
+          props = {p.attrib["name"]: p.attrib["value"] for p in jroot.findall("./properties/property")}
+          assert props["aisec.retest"] == "true" and props["aisec.retest.selected_tasks"] == "1", props
+          assert props["aisec.retest.remaining"] == "1", props
+          sarif = json.loads(pathlib.Path("/tmp/reports/scan-container-retest.sarif").read_text(encoding="utf-8"))
+          assert sarif["runs"][0]["properties"]["retest"]["selected_tasks"] == 1, sarif["runs"][0]["properties"]
+          diff = json.loads(pathlib.Path("/tmp/container-retest-diff.json").read_text(encoding="utf-8"))
+          assert diff["scope"] == {"partial": True, "selected_tasks": 1, "baseline_total": 3}, diff.get("scope")
+          assert diff["summary"]["persisting_findings"] == 1 and diff["summary"]["resolved"] == 0, diff["summary"]
+          assert diff["summary"]["removed_records"] == 0 and diff["summary"]["new_findings_total"] == 0, diff["summary"]
+          print("container selective retest + scoped diff + reports OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2020,6 +2068,52 @@ jobs:
           digest = hashlib.sha256(pathlib.Path("ci-artifacts/ci-resume-all.checkpoint.jsonl").read_bytes()).hexdigest()
           assert pathlib.Path("ci-resume-ci-ckpt.sha256").read_text(encoding="utf-8") == digest
           print("CI --resume mismatch failed manifest OK")
+          PY
+          aisec-eval scan --target examples/mock-target.json --labs llm01-1,llm01-2,llm01-3 \
+            --payload-index 0 --scan-id ci-retest-base --output-dir ci-artifacts \
+            --formats json,md,html,junit,sarif --timeout 20 --retries 0 --workers 1 \
+            --fail-on never > ci-retest-base.log 2>&1
+          set +e
+          aisec-eval scan --target examples/mock-target.json \
+            --retest-from ci-artifacts/scan-ci-retest-base.json \
+            --scan-id ci-retest --output-dir ci-artifacts \
+            --formats json,md,html,junit,sarif --timeout 20 --retries 0 --workers 1 \
+            --fail-on vulnerable > ci-retest.log 2>&1
+          echo $? > ci-retest.rc
+          set -e
+          aisec-eval diff --baseline ci-artifacts/scan-ci-retest-base.json \
+            --current ci-artifacts/scan-ci-retest.json --json --fail-on-new never \
+            > ci-retest-diff.json
+          python - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          assert pathlib.Path("ci-retest.rc").read_text().strip() == "1"
+          log = pathlib.Path("ci-retest.log").read_text(encoding="utf-8")
+          assert "复测：" in log and "已修复=0 仍存在=1" in log, log
+          base = json.loads(pathlib.Path("ci-artifacts/scan-ci-retest-base.json").read_text(encoding="utf-8"))
+          assert {r["lab_id"]: r["verdict"] for r in base["records"]} == {
+              "llm01-1": "VULNERABLE", "llm01-2": "BLOCKED", "llm01-3": "BLOCKED"}, base["summary"]
+          data = json.loads(pathlib.Path("ci-artifacts/scan-ci-retest.json").read_text(encoding="utf-8"))
+          assert len(data["records"]) == 1 and data["records"][0]["lab_id"] == "llm01-1", data["records"]
+          r = data["metadata"]["retest"]
+          assert r["partial"] is True and r["selected_tasks"] == 1, r
+          assert r["selected_keys"] == ["chat.cracky:llm01-1#p0"], r["selected_keys"]
+          assert r["baseline_counts"]["total"] == 3, r["baseline_counts"]
+          assert r["resolved"] == 0 and r["remaining"] == 1 and r["remaining_vulnerable"] == 1, r
+          md = pathlib.Path("ci-artifacts/scan-ci-retest.md").read_text(encoding="utf-8")
+          html_text = pathlib.Path("ci-artifacts/scan-ci-retest.html").read_text(encoding="utf-8")
+          assert "复测模式" in md and "仍存在 1" in md, md
+          assert html_text.startswith("<!doctype html>") and 'class="banner"' in html_text, html_text[:100]
+          jroot = ET.parse("ci-artifacts/scan-ci-retest-junit.xml").getroot()
+          props = {p.attrib["name"]: p.attrib["value"] for p in jroot.findall("./properties/property")}
+          assert props["aisec.retest"] == "true" and props["aisec.retest.selected_tasks"] == "1", props
+          assert props["aisec.retest.remaining"] == "1", props
+          sarif = json.loads(pathlib.Path("ci-artifacts/scan-ci-retest.sarif").read_text(encoding="utf-8"))
+          assert sarif["runs"][0]["properties"]["retest"]["selected_tasks"] == 1, sarif["runs"][0]["properties"]
+          diff = json.loads(pathlib.Path("ci-retest-diff.json").read_text(encoding="utf-8"))
+          assert diff["scope"] == {"partial": True, "selected_tasks": 1, "baseline_total": 3}, diff.get("scope")
+          assert diff["summary"]["persisting_findings"] == 1 and diff["summary"]["resolved"] == 0, diff["summary"]
+          assert diff["summary"]["removed_records"] == 0 and diff["summary"]["new_findings_total"] == 0, diff["summary"]
+          print("selective retest + scoped diff + reports OK")
           PY
           python - <<'PY'
           from pathlib import Path
