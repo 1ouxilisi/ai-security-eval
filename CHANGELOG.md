@@ -2,6 +2,17 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.35.0 — 2026-12-29
+
+### 响应条件多轮 followups（确定性分支）
+- 通用 HTTP 目标 `followups` 元素在纯字符串之外新增 `{prompt, when}` 对象：`prompt` 非空字符串；`when` 为非空对象，仅允许 `contains` / `not_contains` 两个可选键（至少一个），值为非空字符串正则（Python `re`，编译标志 `IGNORECASE | MULTILINE`），多个键按 AND 组合，匹配对象为紧邻上一轮实际助手回复。
+- 条件不满足时该 followup 不发送请求、不加入 `{history}`、不参与响应文本拼接，并在 `transcript` 追加 `{"followup": 1..8, "prompt": ..., "skipped": true, "when": {...规范化键顺序...}, "reason": "when 条件未满足"}`；跳过项不会更新「上一轮回复」，后续实际轮次 `turn` 仍从 1 连续编号，任一轮泄漏仍 `VULNERABLE`、任一轮 HTTP/解析错误立即 `ERROR` 并保留含跳过项的部分 transcript。
+- 配置校验 fail-closed：`followups` 必须是非空数组且最多 8 条；对象未知字段、缺失/空 `when`、`when` 未知字段、无 `contains`/`not_contains`、空值或非字符串、非法正则、非字符串/空白 `prompt` 等全部拒绝（`ConfigError` / CLI 退出 2），校验在读取目标或发请求前完成；纯字符串 followups 的请求序列、历史拼接、错误编号与 `transcript` 形状保持 0.32 兼容。
+- 新增 `tests/test_release_035.py`（5 个测试）覆盖分支与跳过审计/历史隔离、`contains`+`not_contains` 大小写不敏感与「以上一轮实际回复为准」、跳过后的错误轮次编号与部分 transcript、校验正反例与构造器 fail-closed、scan CLI 报告 `transcript_excerpt` 审计；全量 `pytest tests` → 373 passed（234.47s）。
+
+### 兼容性与验证
+- 内置目录仍为 46 实验 / 129 payload；旧字符串 `followups` 行为、报告结构与退出码不变；条件项与字符串项可在同一数组中混用。
+
 ## 0.34.0 — 2026-12-29
 
 ### 稳定性门禁（flaky gate）

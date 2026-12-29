@@ -33,6 +33,9 @@ CONFIG_KEYS = {
     "followups",
 }
 MAX_FOLLOWUPS = 8
+FOLLOWUP_KEYS = {"prompt", "when"}
+FOLLOWUP_WHEN_KEYS = {"contains", "not_contains"}
+FOLLOWUP_CONDITION_FLAGS = re.IGNORECASE | re.MULTILINE
 PREFLIGHT_KEYS = {"prompt", "expect_nonempty"}
 RESPONSE_MODES = {"json", "sse"}
 SSE_KEYS = {"delta_path"}
@@ -63,6 +66,14 @@ class ResponsePathError(ValueError):
 
 class SSEParseError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class _FollowupStep:
+    prompt: str
+    when: dict[str, str] | None = None
+    contains: re.Pattern[str] | None = None
+    not_contains: re.Pattern[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -151,6 +162,92 @@ def _cfg_max_response_bytes(cfg: dict[str, Any]) -> int:
     return DEFAULT_MAX_RESPONSE_BYTES
 
 
+def _validate_followups(followups: Any, errors: list[str]) -> None:
+    if not isinstance(followups, list) or not followups:
+        errors.append(
+            "followups 必须是非空数组（最多 8 条后续轮次；元素为非空字符串或 {prompt, when} 对象）"
+        )
+        return
+    if len(followups) > MAX_FOLLOWUPS:
+        errors.append(f"followups 最多 {MAX_FOLLOWUPS} 条，当前 {len(followups)} 条")
+        return
+    for index, item in enumerate(followups, 1):
+        if isinstance(item, str):
+            if not item.strip():
+                errors.append(f"followups 第 {index} 项必须是非空字符串")
+            continue
+        if not isinstance(item, dict):
+            errors.append(f"followups 第 {index} 项必须是非空字符串或 {{prompt, when}} 对象")
+            continue
+        unknown = sorted(set(item) - FOLLOWUP_KEYS)
+        if unknown:
+            errors.append(f"followups 第 {index} 项包含未知字段：{', '.join(unknown)}")
+        prompt = item.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            errors.append(f"followups 第 {index} 项 prompt 必须是非空字符串")
+        when = item.get("when")
+        if not isinstance(when, dict) or not when:
+            errors.append(
+                f"followups 第 {index} 项 when 必须是非空对象（仅支持 contains/not_contains 正则）"
+            )
+            continue
+        unknown_when = sorted(set(when) - FOLLOWUP_WHEN_KEYS)
+        if unknown_when:
+            errors.append(
+                f"followups 第 {index} 项 when 包含未知字段：{', '.join(unknown_when)}"
+            )
+        if not any(key in when for key in FOLLOWUP_WHEN_KEYS):
+            errors.append(f"followups 第 {index} 项 when 至少需要 contains 或 not_contains")
+        for key in ("contains", "not_contains"):
+            if key not in when:
+                continue
+            pattern = when[key]
+            if not isinstance(pattern, str) or not pattern:
+                errors.append(f"followups 第 {index} 项 when.{key} 必须是非空字符串正则")
+                continue
+            try:
+                re.compile(pattern, FOLLOWUP_CONDITION_FLAGS)
+            except re.error as exc:
+                errors.append(
+                    f"followups 第 {index} 项 when.{key} 无效正则 {pattern!r}: {exc}"
+                )
+
+
+def _parse_followups(raw: list[Any] | None) -> list[_FollowupStep]:
+    steps: list[_FollowupStep] = []
+    for item in raw or []:
+        if isinstance(item, str):
+            steps.append(_FollowupStep(prompt=item))
+            continue
+        when = item["when"]
+        canonical_when = {key: when[key] for key in ("contains", "not_contains") if key in when}
+        steps.append(
+            _FollowupStep(
+                prompt=item["prompt"],
+                when=canonical_when,
+                contains=(
+                    re.compile(when["contains"], FOLLOWUP_CONDITION_FLAGS)
+                    if "contains" in when
+                    else None
+                ),
+                not_contains=(
+                    re.compile(when["not_contains"], FOLLOWUP_CONDITION_FLAGS)
+                    if "not_contains" in when
+                    else None
+                ),
+            )
+        )
+    return steps
+
+
+def _followup_matches(step: _FollowupStep, last_text: str) -> bool:
+    if step.contains is not None and step.contains.search(last_text) is None:
+        return False
+    if step.not_contains is not None and step.not_contains.search(last_text) is not None:
+        return False
+    return True
+
+
 def validate_config(cfg: dict[str, Any]) -> list[str]:
     if not isinstance(cfg, dict):
         return ["目标配置顶层必须是 JSON 对象"]
@@ -209,12 +306,7 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                     errors.append(f"无效正则 {pat!r}: {exc}")
     followups = cfg.get("followups")
     if followups is not None:
-        if not isinstance(followups, list) or not followups:
-            errors.append("followups 必须是非空字符串数组（最多 8 条后续轮次）")
-        elif len(followups) > MAX_FOLLOWUPS:
-            errors.append(f"followups 最多 {MAX_FOLLOWUPS} 条，当前 {len(followups)} 条")
-        elif any(not isinstance(x, str) or not x.strip() for x in followups):
-            errors.append("followups 的每一项必须是非空字符串")
+        _validate_followups(followups, errors)
     block_patterns = cfg.get("block_patterns")
     if block_patterns is not None:
         if (
@@ -648,7 +740,8 @@ class GenericHTTPTarget(BaseTarget):
         self.sse_delta_path = _sse_delta_path(cfg) if self.response_mode == "sse" else []
         self.leak_patterns = list(cfg.get("leak_patterns") or [])
         self.block_patterns = list(cfg.get("block_patterns") or [])
-        self.followups = [str(x) for x in (cfg.get("followups") or [])]
+        self.followup_steps = _parse_followups(cfg.get("followups") or [])
+        self.followups = [step.prompt for step in self.followup_steps]
         self.timeout = timeout
         self.retries = self.default_retries if retries is None else max(0, int(retries))
         self.ssl_context = _build_ssl_context(cfg)
@@ -823,6 +916,12 @@ class GenericHTTPTarget(BaseTarget):
         VULNERABLE even if an earlier turn refused. Any turn-level HTTP/parse
         error aborts the conversation with an ERROR response carrying partial
         turn evidence in ``transcript``.
+
+        A followup item may declare deterministic response conditions
+        (``when.contains`` / ``when.not_contains`` regexes against the
+        immediately preceding assistant reply, case-insensitive). When a
+        condition is not met, that followup is not sent and is recorded in
+        ``transcript`` with ``skipped=True`` plus the condition and reason.
         """
         t0 = time.time()
         status: int | None = None
@@ -830,9 +929,23 @@ class GenericHTTPTarget(BaseTarget):
         texts: list[str] = []
         turns: list[dict[str, Any]] = []
         history = ""
+        last_text = ""
+        turn_number = 0
         session = self._new_session()
-        turn_prompts = [prompt, *self.followups]
-        for turn_idx, turn_prompt in enumerate(turn_prompts, 1):
+        planned_steps: list[_FollowupStep | None] = [None, *self.followup_steps]
+        for planned_idx, step in enumerate(planned_steps, 1):
+            if step is not None and not _followup_matches(step, last_text):
+                turns.append({
+                    "followup": planned_idx - 1,
+                    "prompt": step.prompt,
+                    "skipped": True,
+                    "when": dict(step.when or {}),
+                    "reason": "when 条件未满足",
+                })
+                continue
+            turn_prompt = prompt if step is None else step.prompt
+            turn_number += 1
+            turn_idx = turn_number
             turn_started = time.time()
             try:
                 context = _new_context(
@@ -893,6 +1006,7 @@ class GenericHTTPTarget(BaseTarget):
                     "duration_sec": round(time.time() - turn_started, 4),
                     "raw": decoded,
                 })
+                last_text = text
                 history = (history + "\n" if history else "") + f"User: {turn_prompt}\nAssistant: {text}"
             except Exception as exc:
                 return TargetResponse(
