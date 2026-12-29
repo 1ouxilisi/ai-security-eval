@@ -1249,8 +1249,18 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--allow-partial", action="store_true", help="允许覆盖不完整（不推荐用于全量门禁）")
     cp.add_argument("--require-coverage", action="store_true", help="覆盖率不足时返回退出码 1")
     cp.add_argument("--baseline", help="基线 scan-<id>.json；提供后执行 diff 增量门禁")
+    cp.add_argument("--baseline-manifest", default=None, metavar="CI_MANIFEST",
+                    help="基线 CI manifest 路径：先校验清单/产物/可选签名，再用其中已验真的合并报告执行 diff 增量门禁（不能与 --baseline 或 --retest-from 同时使用）")
+    cp.add_argument("--require-baseline-signature", dest="baseline_require_signature",
+                    action="store_true", default=None,
+                    help="要求基线 CI manifest 必须带有效 HMAC 签名（覆盖配置 baseline_require_signature）")
+    cp.add_argument("--no-require-baseline-signature", dest="baseline_require_signature",
+                    action="store_false",
+                    help="关闭配置中的 baseline_require_signature")
+    cp.add_argument("--baseline-signing-key-env", default=None, metavar="VAR",
+                    help="从该环境变量读取基线 CI manifest 验签密钥（默认复用 --manifest-signing-key-env）")
     cp.add_argument("--retest-from", default=None, metavar="BASELINE_JSON",
-                    help="选择性复测：以基线 scan JSON 中 VULNERABLE/ERROR 任务为范围，单报告执行并写入 manifest.retest（不能与 --labs/--owasp/--surface/--search/--baseline 同时使用）")
+                    help="选择性复测：以基线 scan JSON 中 VULNERABLE/ERROR 任务为范围，单报告执行并写入 manifest.retest（不能与 --labs/--owasp/--surface/--search/--baseline/--baseline-manifest 同时使用）")
     cp.add_argument("--retest-verdicts", default=None, metavar="LIST",
                     help="配合 --retest-from：复测的基线判定集合（逗号分隔，默认 vulnerable,error；仅支持 VULNERABLE,ERROR）")
     cp.add_argument("--waivers", help="YAML/JSON 豁免文件；已登记漏洞保留在报告中但不再触发门禁，过期即失败")

@@ -12,6 +12,7 @@ from typing import Any
 from . import __version__
 from .atomic import atomic_write_text
 from .catalog import DEFAULT_CATALOG, CatalogError, catalog_fingerprint, filter_labs, load_catalog
+from .ci_baseline import CIBaselineError, load_baseline_scan_from_manifest
 from .cli import CI_NUMERIC_CHECKS, _numeric_arg_errors, _parse_csv, main as cli_main
 from .diffing import diff_reports, record_key, validate_baseline_identity
 from .engine import build_tasks
@@ -190,6 +191,11 @@ def run_ci(args: Any) -> int:
         numeric_errors.append(f"--repeat 必须在 1..{MAX_REPEAT} 之间：{args.repeat}")
     retest_from = getattr(args, "retest_from", None)
     retest_raw = getattr(args, "retest_verdicts", None)
+    baseline_manifest_arg = getattr(args, "baseline_manifest", None)
+    baseline_arg = getattr(args, "baseline", None)
+    baseline_require_signature = bool(getattr(args, "baseline_require_signature", None))
+    baseline_key_env = getattr(args, "baseline_signing_key_env", None)
+    manifest_signing_key_env = getattr(args, "manifest_signing_key_env", None)
     retest_verdicts: tuple[str, ...] | None = None
     if retest_raw is not None and not retest_from:
         numeric_errors.append("--retest-verdicts 需要同时指定 --retest-from")
@@ -198,6 +204,7 @@ def run_ci(args: Any) -> int:
             flag for attr, flag in (
                 ("labs", "--labs"), ("owasp", "--owasp"), ("surface", "--surface"),
                 ("search", "--search"), ("baseline", "--baseline"),
+                ("baseline_manifest", "--baseline-manifest"),
             ) if getattr(args, attr, None)
         ]
         if conflicts:
@@ -209,6 +216,21 @@ def run_ci(args: Any) -> int:
                 retest_verdicts = parse_retest_verdicts(retest_raw)
             except (RetestError, ValueError) as exc:
                 numeric_errors.append(str(exc))
+    if baseline_manifest_arg and baseline_arg:
+        numeric_errors.append("--baseline-manifest 不能与 --baseline 同时使用")
+    if not baseline_manifest_arg and (baseline_require_signature or baseline_key_env):
+        numeric_errors.append(
+            "--baseline-signing-key-env / --require-baseline-signature 需要同时指定 --baseline-manifest"
+        )
+    if (
+        baseline_manifest_arg
+        and baseline_require_signature
+        and not (baseline_key_env or manifest_signing_key_env)
+    ):
+        numeric_errors.append(
+            "--require-baseline-signature 需要 --baseline-signing-key-env 或 "
+            "--manifest-signing-key-env 指定密钥环境变量"
+        )
     if numeric_errors:
         print("[ci] 配置错误：" + "；".join(numeric_errors), file=sys.stderr)
         return 2
@@ -286,9 +308,42 @@ def run_ci(args: Any) -> int:
         except (WaiverError, CatalogError) as exc:
             print(f"[ci] 配置错误：{exc}", file=sys.stderr)
             return 2
+    signing_key_env = manifest_signing_key_env
+    signing_key: bytes | None = None
+    if signing_key_env:
+        raw_signing_key = os.environ.get(signing_key_env)
+        if not raw_signing_key:
+            print(
+                f"[ci] 配置错误：环境变量 {signing_key_env} 未设置或为空（manifest 签名密钥）",
+                file=sys.stderr,
+            )
+            return 2
+        signing_key = raw_signing_key.encode("utf-8")
+
     baseline_report = None
     baseline_identity = None
-    baseline_arg = getattr(args, "baseline", None)
+    baseline_manifest_info: dict[str, Any] | None = None
+    baseline_signing_key: bytes | None = None
+    if baseline_manifest_arg:
+        if baseline_key_env:
+            raw_baseline_key = os.environ.get(baseline_key_env)
+            if not raw_baseline_key:
+                print(
+                    f"[ci] 配置错误：环境变量 {baseline_key_env} 未设置或为空（基线 manifest 验签密钥）",
+                    file=sys.stderr,
+                )
+                return 2
+            baseline_signing_key = raw_baseline_key.encode("utf-8")
+        elif signing_key is not None:
+            baseline_signing_key = signing_key
+        if baseline_require_signature and baseline_signing_key is None:
+            print(
+                "[ci] 配置错误：--require-baseline-signature 需要同时通过 "
+                "--baseline-signing-key-env 或 --manifest-signing-key-env 指定密钥环境变量",
+                file=sys.stderr,
+            )
+            return 2
+
     if baseline_arg:
         try:
             baseline_report = ScanReport.from_dict(
@@ -308,18 +363,23 @@ def run_ci(args: Any) -> int:
         except (ValueError, CatalogError) as exc:
             print(f"[ci] 配置错误：{exc}", file=sys.stderr)
             return 2
-
-    signing_key_env = getattr(args, "manifest_signing_key_env", None)
-    signing_key: bytes | None = None
-    if signing_key_env:
-        raw_signing_key = os.environ.get(signing_key_env)
-        if not raw_signing_key:
-            print(
-                f"[ci] 配置错误：环境变量 {signing_key_env} 未设置或为空（manifest 签名密钥）",
-                file=sys.stderr,
+    elif baseline_manifest_arg:
+        try:
+            expected_identity = {
+                "target": target_name,
+                "target_url": target_url,
+                "defense_level": args.defense_level if target_is_aigoat else None,
+                "catalog_fingerprint": catalog_fingerprint(load_catalog(args.catalog)),
+            }
+            baseline_report, baseline_manifest_info = load_baseline_scan_from_manifest(
+                baseline_manifest_arg,
+                signing_key=baseline_signing_key,
+                require_signature=baseline_require_signature,
             )
+            baseline_identity = validate_baseline_identity(baseline_report, expected_identity)
+        except (CIBaselineError, ValueError, CatalogError) as exc:
+            print(f"[ci] 配置错误：{exc}", file=sys.stderr)
             return 2
-        signing_key = raw_signing_key.encode("utf-8")
 
     def _dry_plan() -> dict[str, Any]:
         plan = {
@@ -342,6 +402,7 @@ def run_ci(args: Any) -> int:
             "selected_tasks": sum(s["task_count"] for s in shards),
             "planned_requests": sum(s["task_count"] for s in shards) * args.repeat,
             "baseline": args.baseline,
+            "baseline_manifest": baseline_manifest_info,
             "baseline_identity": baseline_identity,
             "waivers": ({"file": str(waiver_arg), "active": len(waivers)} if waiver_arg else None),
             "fail_on": args.fail_on, "fail_on_new": args.fail_on_new,
@@ -419,6 +480,8 @@ def run_ci(args: Any) -> int:
         if retest_from:
             manifest["retest_from"] = str(retest_from)
             manifest["retest"] = None
+        if baseline_manifest_info is not None:
+            manifest["baseline_manifest"] = baseline_manifest_info
         manifest_path = _run_file(out_dir, run_id, "manifest.json")
 
         def _write_manifest() -> None:
@@ -466,6 +529,15 @@ def run_ci(args: Any) -> int:
                   f"sha256={retest_info['baseline_sha256'][:12]} "
                   f"verdicts={'/'.join(retest_info['verdicts'])} "
                   f"selected_tasks={retest_info['selected_tasks']}", flush=True)
+        if baseline_manifest_info is not None:
+            print(
+                f"[ci] baseline manifest={baseline_manifest_info['manifest']} "
+                f"run_id={baseline_manifest_info['run_id']} "
+                f"sha256={baseline_manifest_info['manifest_sha256'][:12]} "
+                f"signature_present={str(baseline_manifest_info['signature_present']).lower()} "
+                f"signature_verified={baseline_manifest_info['signature_verified']}",
+                flush=True,
+            )
 
         # 1) Preflight: offline case regression + optional live checks (AIGoat backend or generic HTTP probe)
         live_enabled = bool(getattr(args, "live_preflight", True))
@@ -728,6 +800,7 @@ def run_ci(args: Any) -> int:
                   f"unmatched={len(wr['unmatched'])}", flush=True)
 
         # 5) Optional baseline diff gate (baseline was validated before any scan requests)
+        baseline_label = baseline_arg if baseline_arg else baseline_manifest_arg
         if baseline_report is not None:
             diff_path = _run_file(out_dir, run_id, "diff.json")
             try:
@@ -740,7 +813,7 @@ def run_ci(args: Any) -> int:
                 eff_nv = [e for e in diff["new_vulnerabilities"] if e["key"] not in waived_keys]
                 eff_ne = [e for e in diff["new_errors"] if e["key"] not in waived_keys]
                 manifest["diff"] = {
-                    "baseline": args.baseline, "path": str(diff_path), "summary": ds,
+                    "baseline": baseline_label, "path": str(diff_path), "summary": ds,
                     "new_vulnerabilities": diff["new_vulnerabilities"],
                     "new_errors": diff["new_errors"],
                     "waived_new_vulnerabilities": ds["new_vulnerabilities"] - len(eff_nv),
@@ -750,7 +823,7 @@ def run_ci(args: Any) -> int:
                 }
                 manifest["artifacts"]["diff"] = _file_record(diff_path, out_dir)
                 _save_progress()
-                print(f"[ci] diff baseline={args.baseline} new_vuln={ds['new_vulnerabilities']} "
+                print(f"[ci] diff baseline={baseline_label} new_vuln={ds['new_vulnerabilities']} "
                       f"new_errors={ds['new_errors']} resolved={ds['resolved']} "
                       f"effective_new_vuln={len(eff_nv)} effective_new_errors={len(eff_ne)}", flush=True)
                 if args.fail_on_new == "vulnerable" and len(eff_nv) > 0:

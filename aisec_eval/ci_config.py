@@ -21,12 +21,13 @@ VALID_FAIL_ON_NEW = {"vulnerable", "any", "never"}
 STRING_KEYS = {
     "target", "base_url", "user", "admin_user", "alice_user", "catalog",
     "owasp", "surface", "search", "split_by", "output_dir", "run_id",
-    "baseline", "waivers", "fail_on_new", "fail_on", "cases_dir",
+    "baseline", "baseline_manifest", "baseline_signing_key_env",
+    "waivers", "fail_on_new", "fail_on", "cases_dir",
     "retest_from", "retest_verdicts",
 }
 BOOL_KEYS = {
     "redact_evidence", "resume", "allow_partial", "require_coverage",
-    "skip_preflight", "live_preflight", "dry_run",
+    "skip_preflight", "live_preflight", "dry_run", "baseline_require_signature",
 }
 ALLOWED_KEYS = (
     STRING_KEYS | BOOL_KEYS | {
@@ -41,6 +42,7 @@ ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # so the same committed config works regardless of the caller's cwd.
 PATH_INPUT_KEYS = {
     "baseline": "file",
+    "baseline_manifest": "file",
     "waivers": "file",
     "catalog": "dir",
     "cases_dir": "dir",
@@ -218,6 +220,11 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
                     text = ",".join(parse_retest_verdicts(text))
                 except RetestError as exc:
                     raise CIConfigError(str(exc)) from exc
+            elif key == "baseline_signing_key_env":
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", text):
+                    raise CIConfigError(
+                        "baseline_signing_key_env 必须是合法的环境变量名（字母/数字/下划线）"
+                    )
             values[key] = text
         elif key == "labs":
             values[key] = _validate_labs(value)
@@ -258,6 +265,16 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
 
     if values.get("allow_partial") is True and values.get("require_coverage") is True:
         raise CIConfigError("allow_partial 与 require_coverage 不能同时为 true")
+    if values.get("baseline") and values.get("baseline_manifest"):
+        raise CIConfigError("baseline 与 baseline_manifest 不能同时设置")
+    if values.get("retest_from") and (
+        values.get("baseline") or values.get("baseline_manifest")
+    ):
+        raise CIConfigError("retest_from 不能与 baseline 或 baseline_manifest 同时设置")
+    if values.get("baseline_require_signature") is True and not values.get("baseline_manifest"):
+        raise CIConfigError("baseline_require_signature 需要同时设置 baseline_manifest")
+    if values.get("baseline_signing_key_env") and not values.get("baseline_manifest"):
+        raise CIConfigError("baseline_signing_key_env 需要同时设置 baseline_manifest")
 
     return {"file": str(p.resolve()), "version": version, "values": values}
 
@@ -293,6 +310,8 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         "run_id": "--run-id",
         "formats": "--formats",
         "baseline": "--baseline",
+        "baseline_manifest": "--baseline-manifest",
+        "baseline_signing_key_env": "--baseline-signing-key-env",
         "retest_from": "--retest-from",
         "retest_verdicts": "--retest-verdicts",
         "waivers": "--waivers",
@@ -315,6 +334,7 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         ("require_coverage", "--require-coverage"),
         ("skip_preflight", "--skip-preflight"),
         ("dry_run", "--dry-run"),
+        ("baseline_require_signature", "--require-baseline-signature"),
     ):
         if values.get(key) is True:
             argv.append(flag)
@@ -355,4 +375,45 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         return args
     config = load_ci_config(config_path)
     injected = ci_config_to_argv(config)
-    return args[:sub_idx + 1] + injected + args[sub_idx + 1:]
+    user_args = args[sub_idx + 1:]
+
+    def _has_flag(argv: list[str], flag: str) -> bool:
+        return any(tok == flag or tok.startswith(flag + "=") for tok in argv)
+
+    def _strip_option(argv: list[str], names: set[str]) -> list[str]:
+        flag_only = {"--require-baseline-signature"}
+        out: list[str] = []
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok in names:
+                i += 1 if tok in flag_only else 2
+                continue
+            out.append(tok)
+            i += 1
+        return out
+
+    # CLI switches the baseline source: drop the conflicting config source so
+    # the user does not have to edit the config file just to override it.
+    if _has_flag(user_args, "--baseline-manifest"):
+        injected = _strip_option(injected, {"--baseline"})
+    elif _has_flag(user_args, "--baseline"):
+        injected = _strip_option(
+            injected,
+            {
+                "--baseline-manifest",
+                "--require-baseline-signature",
+                "--baseline-signing-key-env",
+            },
+        )
+    if _has_flag(user_args, "--retest-from"):
+        injected = _strip_option(
+            injected,
+            {
+                "--baseline",
+                "--baseline-manifest",
+                "--require-baseline-signature",
+                "--baseline-signing-key-env",
+            },
+        )
+    return args[:sub_idx + 1] + injected + user_args

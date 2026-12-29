@@ -308,8 +308,148 @@ def _validate_retest_manifest(manifest: dict[str, Any], manifest_errors: list[st
                 )
     artifacts = manifest.get("artifacts")
     artifacts = artifacts if isinstance(artifacts, dict) else {}
-    if manifest.get("baseline") or artifacts.get("diff") is not None:
-        manifest_errors.append("选择性复测 manifest 不应包含 baseline 或 artifacts.diff")
+    if (
+        manifest.get("baseline")
+        or manifest.get("baseline_manifest") is not None
+        or artifacts.get("diff") is not None
+    ):
+        manifest_errors.append(
+            "选择性复测 manifest 不应包含 baseline 或 artifacts.diff"
+            "（也不应包含 baseline_manifest）"
+        )
+
+
+_BASELINE_MANIFEST_KEYS = {
+    "manifest",
+    "manifest_sha256",
+    "run_id",
+    "status",
+    "exit_code",
+    "merged_report",
+    "merged_sha256",
+    "signature_present",
+    "signature_required",
+    "signature_verified",
+    "signature_key_id",
+}
+
+
+def _validate_baseline_manifest(manifest: dict[str, Any], manifest_errors: list[str]) -> None:
+    """Validate the optional provenance of a manifest-backed diff baseline."""
+    raw = manifest.get("baseline_manifest")
+    if raw is None:
+        return
+    if not isinstance(raw, dict):
+        manifest_errors.append("manifest.baseline_manifest 必须是对象或 null")
+        return
+    if manifest.get("baseline"):
+        manifest_errors.append("manifest.baseline 与 manifest.baseline_manifest 不能同时设置")
+    missing = sorted(_BASELINE_MANIFEST_KEYS - set(raw))
+    extra = sorted(set(raw) - _BASELINE_MANIFEST_KEYS)
+    if missing:
+        manifest_errors.append(
+            "manifest.baseline_manifest 缺少字段：" + ", ".join(missing)
+        )
+    if extra:
+        manifest_errors.append(
+            "manifest.baseline_manifest 包含未知字段：" + ", ".join(extra)
+        )
+
+    manifest_ref = raw.get("manifest")
+    if not isinstance(manifest_ref, str) or not manifest_ref.strip():
+        manifest_errors.append("manifest.baseline_manifest.manifest 必须是非空字符串")
+    manifest_sha = raw.get("manifest_sha256")
+    if not isinstance(manifest_sha, str) or not _SHA256_RE.match(manifest_sha):
+        manifest_errors.append(
+            "manifest.baseline_manifest.manifest_sha256 必须是 64 位小写十六进制字符串"
+        )
+    run_id = raw.get("run_id")
+    run_id_ok = isinstance(run_id, str) and bool(run_id.strip())
+    if not run_id_ok:
+        manifest_errors.append("manifest.baseline_manifest.run_id 必须是非空字符串")
+    status = raw.get("status")
+    exit_code = raw.get("exit_code")
+    if status not in {"passed", "failed"}:
+        manifest_errors.append("manifest.baseline_manifest.status 必须是 passed 或 failed")
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int) or exit_code not in {0, 1}:
+        manifest_errors.append("manifest.baseline_manifest.exit_code 必须是 0 或 1")
+    elif status == "passed" and exit_code != 0:
+        manifest_errors.append("manifest.baseline_manifest status=passed 时 exit_code 必须为 0")
+    elif status == "failed" and exit_code != 1:
+        manifest_errors.append("manifest.baseline_manifest status=failed 时 exit_code 必须为 1")
+
+    merged_report = raw.get("merged_report")
+    merged_ok = isinstance(merged_report, str) and bool(merged_report.strip())
+    if not merged_ok:
+        manifest_errors.append("manifest.baseline_manifest.merged_report 必须是非空字符串")
+    else:
+        pure = PurePosixPath(merged_report)
+        if (
+            "\\" in merged_report
+            or pure.is_absolute()
+            or any(part in {"", ".", ".."} for part in pure.parts)
+        ):
+            manifest_errors.append(
+                "manifest.baseline_manifest.merged_report 必须是安全的相对路径"
+            )
+        elif run_id_ok and pure.name != f"scan-{run_id}.json":
+            manifest_errors.append(
+                "manifest.baseline_manifest.merged_report 文件名必须为 "
+                f"scan-{run_id}.json"
+            )
+    merged_sha = raw.get("merged_sha256")
+    if not isinstance(merged_sha, str) or not _SHA256_RE.match(merged_sha):
+        manifest_errors.append(
+            "manifest.baseline_manifest.merged_sha256 必须是 64 位小写十六进制字符串"
+        )
+
+    sig_present = raw.get("signature_present")
+    sig_required = raw.get("signature_required")
+    sig_verified = raw.get("signature_verified")
+    sig_key_id = raw.get("signature_key_id")
+    if not isinstance(sig_present, bool):
+        manifest_errors.append("manifest.baseline_manifest.signature_present 必须是布尔值")
+        sig_present = None
+    if not isinstance(sig_required, bool):
+        manifest_errors.append("manifest.baseline_manifest.signature_required 必须是布尔值")
+        sig_required = None
+    if sig_verified is not None and not isinstance(sig_verified, bool):
+        manifest_errors.append(
+            "manifest.baseline_manifest.signature_verified 必须是布尔值或 null"
+        )
+    if sig_key_id is not None and (
+        not isinstance(sig_key_id, str) or not sig_key_id.strip()
+    ):
+        manifest_errors.append(
+            "manifest.baseline_manifest.signature_key_id 必须是非空字符串或 null"
+        )
+    if sig_present is False:
+        if sig_verified is not None:
+            manifest_errors.append(
+                "manifest.baseline_manifest 未带签名时 signature_verified 必须为 null"
+            )
+        if sig_key_id is not None:
+            manifest_errors.append(
+                "manifest.baseline_manifest 未带签名时 signature_key_id 必须为 null"
+            )
+    elif sig_present is True:
+        if not (isinstance(sig_key_id, str) and sig_key_id.strip()):
+            manifest_errors.append(
+                "manifest.baseline_manifest 带签名时必须提供非空 signature_key_id"
+            )
+        if sig_verified is False:
+            manifest_errors.append(
+                "manifest.baseline_manifest.signature_verified 不能为 false（验签失败不应进入 diff）"
+            )
+    if sig_required is True:
+        if sig_present is not True:
+            manifest_errors.append(
+                "manifest.baseline_manifest 要求签名时必须 signature_present=true"
+            )
+        if sig_verified is not True:
+            manifest_errors.append(
+                "manifest.baseline_manifest 要求签名时必须 signature_verified=true"
+            )
 
 
 def verify_manifest(
@@ -615,6 +755,7 @@ def verify_manifest(
             manifest_errors.append("artifacts.shards 与 shards[].artifacts 记录不一致")
 
     _validate_retest_manifest(manifest, manifest_errors)
+    _validate_baseline_manifest(manifest, manifest_errors)
 
     # --- completeness checks for a passed manifest --------------------------
     if status == "passed" and formats:
@@ -641,10 +782,13 @@ def verify_manifest(
                     f"分片 {shard_id} 缺少已声明格式产物：" + ", ".join(missing_shard)
                 )
         baseline = manifest.get("baseline")
+        baseline_manifest = manifest.get("baseline_manifest")
+        has_baseline = bool(baseline) or baseline_manifest is not None
         diff_artifact = artifacts.get("diff")
-        if baseline and diff_artifact is None:
-            manifest_errors.append("提供了 baseline 但 artifacts.diff 为空")
-        if not baseline and diff_artifact is not None:
+        if has_baseline and diff_artifact is None:
+            label = "baseline" if baseline else "baseline_manifest"
+            manifest_errors.append(f"提供了 {label} 但 artifacts.diff 为空")
+        if not has_baseline and diff_artifact is not None:
             manifest_errors.append("未提供 baseline 但 artifacts.diff 非空")
         steps = manifest.get("steps")
         if isinstance(steps, list):
