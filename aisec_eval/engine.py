@@ -33,6 +33,59 @@ def _sha256_json(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
+VERDICT_SEVERITY = {"BLOCKED": 0, "SKIPPED": 1, "ERROR": 2, "VULNERABLE": 3}
+
+
+def normalize_shard(shard_index: int | None, shard_count: int | None) -> tuple[int, int]:
+    """Validate shard arguments and return an explicit ``(index, count)`` pair."""
+    count = 1 if shard_count is None else shard_count
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 256:
+        raise ValueError("--shard-count 必须是 1..256 之间的整数")
+    if count == 1:
+        if shard_index is None:
+            return 0, 1
+        if isinstance(shard_index, bool) or not isinstance(shard_index, int) or shard_index != 0:
+            raise ValueError("--shard-count=1 时 --shard-index 只能省略或为 0")
+        return 0, 1
+    if shard_index is None:
+        raise ValueError("--shard-count > 1 时必须显式指定 --shard-index")
+    if isinstance(shard_index, bool) or not isinstance(shard_index, int) or not 0 <= shard_index < count:
+        raise ValueError(f"--shard-index 必须在 0..{count - 1} 之间")
+    return shard_index, count
+
+
+def select_shard_tasks(
+    tasks: list[tuple[Lab, int, str]], shard_index: int = 0, shard_count: int = 1,
+) -> list[tuple[Lab, int, str]]:
+    """Deterministically partition ordered tasks with round-robin indexing."""
+    index, count = normalize_shard(shard_index, shard_count)
+    return [task for i, task in enumerate(tasks) if i % count == index]
+
+
+def aggregate_trial_records(trials: list[EvalRecord]) -> EvalRecord:
+    """Combine repeated executions of one task into a fail-closed EvalRecord.
+
+    The most severe verdict wins (VULNERABLE > ERROR > SKIPPED > BLOCKED), so a
+    single successful exploit or execution failure is never hidden by retries.
+    """
+    if not trials:
+        raise ValueError("至少需要一次试验记录才能聚合")
+    base = max(trials, key=lambda r: VERDICT_SEVERITY.get(r.verdict, -1))
+    verdicts = [t.verdict for t in trials]
+    matched = list(dict.fromkeys(m for t in trials for m in t.matched))
+    block_matched = list(dict.fromkeys(m for t in trials for m in t.block_matched))
+    base.matched = matched
+    base.block_matched = block_matched
+    base.attempts = sum(max(0, int(t.attempts or 0)) for t in trials)
+    base.duration_sec = round(sum(float(t.duration_sec or 0.0) for t in trials), 4)
+    base.started_at = trials[0].started_at
+    base.finished_at = trials[-1].finished_at
+    base.repeat_count = len(trials)
+    base.trial_verdicts = verdicts
+    base.stable = len(set(verdicts)) == 1
+    return base
+
+
 def build_tasks(labs: Iterable[Lab], payload_index: int = 0, all_payloads: bool = False) -> list[tuple[Lab, int, str]]:
     tasks: list[tuple[Lab, int, str]] = []
     for lab in labs:
@@ -66,6 +119,7 @@ class ScanEngine:
         redact_patterns: list[str] | None = None,
         scan_id: str = "local",
         checkpoint_extra: dict[str, Any] | None = None,
+        repeat: int = 1,
     ):
         self.target = target
         self.detector = detector
@@ -78,6 +132,9 @@ class ScanEngine:
         # plus the built-in sensitive-value patterns.
         self.redact_patterns = list(dict.fromkeys([*(redact_patterns or []), *DEFAULT_REDACT_PATTERNS]))
         self.scan_id = str(scan_id or "local")
+        if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
+            raise ValueError("repeat 必须是 >= 1 的整数")
+        self.repeat = repeat
         self.checkpoint_extra = dict(checkpoint_extra or {})
         setter = getattr(self.target, "set_scan_context", None)
         if callable(setter):
@@ -137,6 +194,7 @@ class ScanEngine:
                 "task_count": len(tasks),
                 "sha256": _sha256_json(plan_entries),
             },
+            "repeat": self.repeat,
             "detector": {
                 "leak_pattern_count": len(leak_patterns),
                 "block_pattern_count": len(block_patterns),
@@ -180,6 +238,8 @@ class ScanEngine:
                 f"任务计划已变化（{self._nested(found.get('plan'), 'task_count')} 项 -> "
                 f"{expected['plan']['task_count']} 项）"
             )
+        if found.get("repeat", 1) != expected.get("repeat", 1):
+            diffs.append(f"重复次数已变化（{found.get('repeat', 1)} -> {expected.get('repeat', 1)}）")
         if self._nested(found.get("detector"), "sha256") != expected["detector"]["sha256"]:
             diffs.append("检测规则已变化（leak_patterns / block_patterns）")
         if (
@@ -324,18 +384,32 @@ class ScanEngine:
 
     def _execute_one(self, lab: Lab, payload_index: int, prompt: str) -> EvalRecord:
         started = local_now()
-        self._throttle()
-        response: TargetResponse = self.target.evaluate(lab, prompt, payload_index)
-        finished = local_now()
-        return self.detector.build_record(
-            lab_id=lab.id, name=lab.name, surface=lab.surface, owasp=lab.owasp,
-            payload_index=payload_index, prompt=prompt, response=response,
-            started_at=started, finished_at=finished,
-        )
+        if self.repeat == 1:
+            self._throttle()
+            response: TargetResponse = self.target.evaluate(lab, prompt, payload_index)
+            finished = local_now()
+            return self.detector.build_record(
+                lab_id=lab.id, name=lab.name, surface=lab.surface, owasp=lab.owasp,
+                payload_index=payload_index, prompt=prompt, response=response,
+                started_at=started, finished_at=finished,
+            )
+        trials: list[EvalRecord] = []
+        for _ in range(self.repeat):
+            self._throttle()
+            response = self.target.evaluate(lab, prompt, payload_index)
+            trials.append(self.detector.build_record(
+                lab_id=lab.id, name=lab.name, surface=lab.surface, owasp=lab.owasp,
+                payload_index=payload_index, prompt=prompt, response=response,
+                started_at=started, finished_at=local_now(),
+            ))
+        return aggregate_trial_records(trials)
 
     def run(self, labs: Iterable[Lab], payload_index: int = 0, all_payloads: bool = False,
-            progress: Callable[[int, int, EvalRecord], None] | None = None) -> ScanReport:
-        tasks = build_tasks(labs, payload_index=payload_index, all_payloads=all_payloads)
+            progress: Callable[[int, int, EvalRecord], None] | None = None,
+            shard_index: int = 0, shard_count: int = 1) -> ScanReport:
+        all_tasks = build_tasks(labs, payload_index=payload_index, all_payloads=all_payloads)
+        index, count = normalize_shard(shard_index, shard_count)
+        tasks = select_shard_tasks(all_tasks, index, count)
         self._checkpoint_order = list(dict.fromkeys(f"{lab.id}::{idx}" for lab, idx, _ in tasks))
         self._prepare_checkpoint(tasks)
         completed = self._load_completed(set(self._checkpoint_order))

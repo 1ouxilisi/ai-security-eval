@@ -1,0 +1,44 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test and build dependencies
+        run: python -m pip install build pytest
+      - name: Run unit tests
+        run: python -m pytest -q
+      - name: Build wheel and sdist
+        run: python -m build
+      - name: Write checksums
+        run: sha256sum dist/*.whl dist/*.tar.gz > dist/SHA256SUMS.txt
+      - name: Verify installing wheel and running benchmark
+        run: |
+          python -m venv /tmp/aisec-release-venv
+          . /tmp/aisec-release-venv/bin/activate
+          pip install dist/*.whl
+          cd /tmp
+          aisec-eval --version
+          aisec-eval benchmark --output-dir /tmp/aisec-release-bench --run-id release
+          aisec-eval regression --offline --run-id release
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
+            --verify-tag \
+            --generate-notes \
+            --title "ai-security-eval ${GITHUB_REF_NAME#v}"

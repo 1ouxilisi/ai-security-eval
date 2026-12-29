@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.31.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.32.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -189,6 +189,9 @@ jobs:
           aisec-eval suite --help | grep -q -- "--require-baseline-signature"
           aisec-eval suite --help | grep -q -- "--no-require-baseline-signature"
           aisec-eval suite --help | grep -q -- "--baseline-signing-key-env"
+          aisec-eval scan --help | grep -q -- "--repeat"
+          aisec-eval scan --help | grep -q -- "--shard-index"
+          aisec-eval scan --help | grep -q -- "--shard-count"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -203,6 +206,7 @@ jobs:
           print("wheel resources OK")
           PY
           aisec-eval regression --offline --run-id wheel-smoke
+          aisec-eval benchmark --output-dir /tmp/aisec-wheel-bench --run-id wheel-smoke
       - uses: actions/upload-artifact@v4
         with:
           name: ai-security-eval-wheel
@@ -227,6 +231,7 @@ jobs:
           print("container catalog OK")
           PY
           docker run --rm ai-security-eval:ci regression --offline --run-id container-smoke
+          docker run --rm ai-security-eval:ci benchmark --output-dir /work/reports/bench --run-id container-smoke
       - name: Run container CI through run_ci.sh against in-container mock target with waiver
         run: |
           cat > container-waiver.yml <<'YML'

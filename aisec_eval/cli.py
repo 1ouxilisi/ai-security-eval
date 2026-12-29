@@ -22,7 +22,7 @@ from .catalog import DEFAULT_CATALOG, CatalogError, catalog_fingerprint, catalog
 from .ci_config import CIConfigError, apply_ci_config
 from .detectors import DEFAULT_LEAK_PATTERNS, Detector
 from .diffing import diff_reports
-from .engine import CheckpointError, ScanEngine
+from .engine import CheckpointError, ScanEngine, build_tasks, normalize_shard, select_shard_tasks
 from .locking import RunLock, RunLockError
 from .merging import merge_reports
 from .models import ScanReport
@@ -167,6 +167,12 @@ def cmd_scan(args: argparse.Namespace) -> int:
     numeric_errors = _numeric_arg_errors(args, SCAN_NUMERIC_CHECKS)
     if numeric_errors:
         return _print_arg_errors(numeric_errors)
+    if args.repeat < 1 or args.repeat > 50:
+        return _print_arg_errors([f"--repeat 必须在 1..50 之间：{args.repeat}"])
+    try:
+        shard_index, shard_count = normalize_shard(args.shard_index, args.shard_count)
+    except ValueError as exc:
+        return _print_arg_errors([str(exc)])
     try:
         all_labs = load_catalog(args.catalog)
         labs = filter_labs(all_labs, ids=_parse_csv(args.labs) or None, owasp=args.owasp,
@@ -181,22 +187,42 @@ def cmd_scan(args: argparse.Namespace) -> int:
         return 2
     if args.dry_run:
         from collections import Counter
-        from .engine import build_tasks
         try:
-            tasks = build_tasks(labs, payload_index=args.payload_index, all_payloads=args.all_payloads)
+            all_tasks = build_tasks(labs, payload_index=args.payload_index, all_payloads=args.all_payloads)
         except ValueError as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 2
+        if shard_count > len(all_tasks):
+            print(f"错误：--shard-count={shard_count} 不能大于任务总数 {len(all_tasks)}", file=sys.stderr)
+            return 2
+        tasks = select_shard_tasks(all_tasks, shard_index, shard_count)
         by_surface = dict(Counter(lab.surface for lab, _, _ in tasks))
         by_owasp = dict(sorted(Counter(lab.owasp for lab, _, _ in tasks).items()))
         print(json.dumps({
             "dry_run": True,
             "labs": len(labs),
             "tasks": len(tasks),
+            "total_tasks": len(all_tasks),
+            "planned_requests": len(tasks) * args.repeat,
+            "repeat": args.repeat,
+            "shard": {
+                "index": shard_index,
+                "count": shard_count,
+                "strategy": "round_robin",
+                "selected_tasks": len(tasks),
+            },
             "by_surface": by_surface,
             "by_owasp": by_owasp,
         }, ensure_ascii=False, indent=2))
         return 0
+    try:
+        all_tasks = build_tasks(labs, payload_index=args.payload_index, all_payloads=args.all_payloads)
+    except ValueError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if shard_count > len(all_tasks):
+        print(f"错误：--shard-count={shard_count} 不能大于任务总数 {len(all_tasks)}", file=sys.stderr)
+        return 2
     try:
         scan_id = _resolve_scan_id(args)
     except CheckpointError as exc:
@@ -234,26 +260,37 @@ def cmd_scan(args: argparse.Namespace) -> int:
             leak_patterns,
             block_patterns=getattr(target, "block_patterns", None) or None,
         )
+        checkpoint_extra = {
+            "catalog_fingerprint": catalog_fingerprint(all_labs),
+            "reset_kb": bool(getattr(args, "reset_kb", False)),
+        }
+        if shard_count > 1:
+            checkpoint_extra["shard"] = {"index": shard_index, "count": shard_count, "strategy": "round_robin"}
         engine = ScanEngine(target, detector, workers=workers, rate_limit=args.rate_limit,
                             checkpoint_path=checkpoint, resume=args.resume,
                             redact_checkpoint=args.redact_evidence, redact_patterns=leak_patterns,
-                            scan_id=scan_id,
-                            checkpoint_extra={
-                                "catalog_fingerprint": catalog_fingerprint(all_labs),
-                                "reset_kb": bool(getattr(args, "reset_kb", False)),
-                            })
+                            scan_id=scan_id, repeat=args.repeat,
+                            checkpoint_extra=checkpoint_extra)
 
         payload_count = sum(len(l.payloads) for l in labs)
+        shard_text = f" shard={shard_index}/{shard_count}" if shard_count > 1 else ""
         print(f"[scan] id={scan_id} target={target.name} labs={len(labs)} payloads={payload_count} "
-              f"workers={workers} resume={args.resume}", flush=True)
+              f"workers={workers} repeat={args.repeat}{shard_text} resume={args.resume}", flush=True)
 
         def progress(done: int, total: int, rec) -> None:
-            print(f"[{done}/{total}] {rec.lab_id}#p{rec.payload_index} {rec.verdict} "
-                  f"({rec.duration_sec}s){' — ' + (rec.error or '')[:90] if rec.error else ''}", flush=True)
+            trial_text = ""
+            if rec.repeat_count > 1:
+                trial_text = f" trials={'/'.join(rec.trial_verdicts)}"
+                if not rec.stable:
+                    trial_text += " FLAKY"
+            print(f"[{done}/{total}] {rec.lab_id}#p{rec.payload_index} {rec.verdict}"
+                  f" ({rec.duration_sec}s){trial_text}{' — ' + (rec.error or '')[:90] if rec.error else ''}",
+                  flush=True)
 
         try:
             report: ScanReport = engine.run(labs, payload_index=args.payload_index,
-                                            all_payloads=args.all_payloads, progress=progress)
+                                            all_payloads=args.all_payloads, progress=progress,
+                                            shard_index=shard_index, shard_count=shard_count)
         except CheckpointError as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 2
@@ -276,6 +313,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 "limit": args.limit,
                 "payload_index": args.payload_index,
                 "all_payloads": args.all_payloads,
+                "repeat": args.repeat,
+                "shard": {
+                    "index": shard_index,
+                    "count": shard_count,
+                    "strategy": "round_robin",
+                    "selected_tasks": len(select_shard_tasks(all_tasks, shard_index, shard_count)),
+                    "total_tasks": len(all_tasks),
+                },
                 "workers": workers,
                 "rate_limit": args.rate_limit,
                 "retries": getattr(target, "retries", args.retries),
@@ -300,8 +345,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
             print(f"错误：写入报告失败：{exc}", file=sys.stderr)
             return 2
         s = report.summary
+        repeat_text = f" 重复={s.repeat_count} 稳定={s.stable_tasks} 波动={s.flaky_tasks}" if s.repeat_count > 1 else ""
         print(f"\n完成：VULNERABLE={s.vulnerable} BLOCKED={s.blocked} ERROR={s.error} "
-              f"SKIPPED={s.skipped} 总计={s.total} 通过率={s.pass_rate}% 耗时={s.duration_sec}s")
+              f"SKIPPED={s.skipped} 总计={s.total} 通过率={s.pass_rate}%{repeat_text} 耗时={s.duration_sec}s")
         for fmt, path in paths.items():
             print(f"{fmt}: {path}")
 
@@ -349,6 +395,53 @@ def cmd_regression(args: argparse.Namespace) -> int:
         return 0 if result.failed == 0 else 1
     finally:
         run_lock.release()
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    numeric_errors = _numeric_arg_errors(args, [
+        ("--timeout", "timeout", "pos_float"),
+        ("--retries", "retries", "nonneg_int"),
+    ])
+    if numeric_errors:
+        return _print_arg_errors(numeric_errors)
+    run_id = _safe_id(args.run_id) if args.run_id else datetime.now().strftime("%Y%m%d-%H%M%S")
+    try:
+        run_lock = RunLock(
+            args.output_dir, "benchmark", run_id,
+            owner={"command": "benchmark", "run_id": run_id},
+        ).acquire()
+    except RunLockError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    try:
+        from .benchmark import run_benchmark
+        try:
+            report = run_benchmark(
+                output_dir=args.output_dir, run_id=run_id,
+                timeout=args.timeout, retries=args.retries,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"错误：参考基准执行失败：{exc}", file=sys.stderr)
+            return 2
+    finally:
+        run_lock.release()
+    m = report["metrics"]
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        for case in report["cases"]:
+            expected, actual = case["expected"], case["actual"]
+            note = case.get("error") or case.get("note") or ""
+            suffix = f" — {str(note)[:90]}" if note else ""
+            print(f"[{'PASS' if case['match'] else 'FAIL'}] {case['lab_id']} expected={expected} actual={actual}{suffix}")
+        print(
+            f"\nbenchmark {report['benchmark']}：{m['exact_matches']}/{m['total']} 精确匹配 "
+            f"precision={m['precision']} recall={m['recall']} f1={m['f1']} "
+            f"TP={m['true_positive']} FN={m['false_negative']} FP={m['false_positive']} TN={m['true_negative']}"
+        )
+        for fmt, path in report.get("report_paths", {}).items():
+            print(f"{fmt}: {path}")
+    return 0 if m["mismatches"] == 0 else 1
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -875,6 +968,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=0)
     sp.add_argument("--payload-index", type=int, default=0)
     sp.add_argument("--all-payloads", action="store_true", help="每个实验执行全部示例 payload")
+    sp.add_argument("--repeat", type=int, default=1,
+                    help="每个任务重复执行次数（1..50）；任一试验 VULNERABLE/ERROR 即按最严重结果汇总，并记录 trial_verdicts 与稳定率")
+    sp.add_argument("--shard-index", type=int, default=None,
+                    help="分布式分片编号（0..shard-count-1；shard-count>1 时必填）")
+    sp.add_argument("--shard-count", type=int, default=1,
+                    help="分布式分片总数（1..256，按任务顺序 round-robin 确定性切分；配合 merge 汇总）")
     sp.add_argument("--catalog", default=str(DEFAULT_CATALOG))
     sp.add_argument("--workers", type=int, default=None, help="并发 worker 数；AIGoat 默认 1，HTTP 目标默认 4")
     sp.add_argument("--retries", type=int, default=None)
@@ -946,6 +1045,17 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
     rp.add_argument("--run-id")
     rp.set_defaults(func=cmd_regression)
+
+    bmp = sub.add_parser(
+        "benchmark",
+        help="运行内置确定性参考基准（11 个 JSON/SSE/多轮会话用例，验证判定链路并输出 precision/recall/F1 与可复现报告）",
+    )
+    bmp.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
+    bmp.add_argument("--run-id", default=None)
+    bmp.add_argument("--timeout", type=float, default=10.0)
+    bmp.add_argument("--retries", type=int, default=0)
+    bmp.add_argument("--json", action="store_true", help="stdout 输出完整 JSON")
+    bmp.set_defaults(func=cmd_benchmark)
 
     cp = sub.add_parser("ci", help="一键 CI 流水线：预检 → 分片全量扫描 → 合并覆盖门禁 → 基线 diff → 清单")
     cp.add_argument("--config", default=None, help="YAML/JSON CI 配置文件（version: 1）；显式 CLI 参数覆盖配置文件")

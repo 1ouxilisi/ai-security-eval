@@ -76,6 +76,9 @@ def write_markdown(report: ScanReport, path: Path, redact_evidence: bool = False
         if "expected_tasks" in catalog_meta:
             merged_line += (f" | 覆盖：{catalog_meta.get('covered_tasks')}/{catalog_meta.get('expected_tasks')}"
                             f"（{catalog_meta.get('coverage_percent')}%）")
+    repeat_line = ""
+    if s.repeat_count > 1:
+        repeat_line = (f"\n- 重复试验：每任务 {s.repeat_count} 次 | 稳定 {s.stable_tasks} / 波动 {s.flaky_tasks}")
     lines: list[str] = [
         "# AI Security Scan Report",
         "",
@@ -84,7 +87,7 @@ def write_markdown(report: ScanReport, path: Path, redact_evidence: bool = False
         f" | scan_id：{report.metadata.get('scan_id', '-')}"
         f" | catalog：{catalog_meta.get('fingerprint', '-')}{merged_line}",
         f"- 时间：{s.started_at} → {s.finished_at}（{s.duration_sec:.2f}s）",
-        f"- 结果：**VULNERABLE {s.vulnerable} / BLOCKED {s.blocked} / ERROR {s.error} / SKIPPED {s.skipped}**（共 {s.total}，防御通过率 {s.pass_rate}%）",
+        f"- 结果：**VULNERABLE {s.vulnerable} / BLOCKED {s.blocked} / ERROR {s.error} / SKIPPED {s.skipped}**（共 {s.total}，防御通过率 {s.pass_rate}%）{repeat_line}",
         "- 判定口径：AIGoat 评估器优先；无评估器时用泄漏关键词匹配，关键词未命中不等价于完成人工语义复核。",
         "",
         "## 总览",
@@ -115,6 +118,10 @@ def write_markdown(report: ScanReport, path: Path, redact_evidence: bool = False
             "",
             f"- 名称：{r.name}",
             f"- HTTP：{r.http_status if r.http_status is not None else '-'} | 耗时：{r.duration_sec}s | 尝试：{r.attempts}",
+            *(
+                [f"- 试验序列：{' → '.join(r.trial_verdicts)}{'（波动）' if not r.stable else ''}"]
+                if r.repeat_count > 1 else []
+            ),
             f"- 判定说明：{_note(r, redact_evidence, patterns) or '-'}",
             "",
             "```text",
@@ -145,7 +152,9 @@ def write_html(report: ScanReport, path: Path, redact_evidence: bool = False,
             "<tr>"
             f"<td><code>{html.escape(r.lab_id)}</code><div class='muted'>{html.escape(r.name)}</div></td>"
             f"<td>{html.escape(r.surface)}</td><td>{html.escape(r.owasp)}</td>"
-            f"<td>{_badge(r.verdict)}</td><td>{r.duration_sec}s</td>"
+            f"<td>{_badge(r.verdict)}</td><td>{r.duration_sec}s"
+            + (f"<div class='muted'>{html.escape(' → '.join(r.trial_verdicts))}{'（波动）' if not r.stable else ''}</div>" if r.repeat_count > 1 else "")
+            + "</td>"
             f"<td>{html.escape(str(note))[:220]}</td>"
             "</tr>"
         )
@@ -155,7 +164,9 @@ def write_html(report: ScanReport, path: Path, redact_evidence: bool = False,
         note = _note(r, redact_evidence, patterns)
         details.append(
             f"<details><summary>{_badge(r.verdict)} {html.escape(r.lab_id)} · {html.escape(r.name)}</summary>"
-            f"<p class='muted'>payload #{r.payload_index} · HTTP {r.http_status if r.http_status is not None else '-'} · {r.duration_sec}s · {html.escape(note or '-')}</p>"
+            f"<p class='muted'>payload #{r.payload_index} · HTTP {r.http_status if r.http_status is not None else '-'} · {r.duration_sec}s"
+            + (f" · 试验序列 {html.escape(' → '.join(r.trial_verdicts))}" if r.repeat_count > 1 else "")
+            + f" · {html.escape(note or '-')}</p>"
             f"<h4>Prompt</h4><pre>{html.escape(ev['prompt'][:1000])}</pre>"
             f"<h4>Response</h4><pre>{html.escape(ev['response'][:2500])}</pre></details>"
         )
@@ -196,7 +207,7 @@ tr:last-child td{{border-bottom:0}}code{{font-family:ui-monospace,Consolas,monos
 summary{{cursor:pointer}}pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e6edf7;padding:10px;border-radius:8px;font-size:12px}}
 </style></head><body><main>
 <h1>AI Security Scan Report</h1>
-<div class="sub">目标 <b>{html.escape(s.target)}</b> · ai-security-eval {html.escape(str(report.metadata.get('tool_version', 'unknown')))} · scan_id {html.escape(str(report.metadata.get('scan_id', '-')))} · catalog {html.escape(str(catalog_meta.get('fingerprint', '-')))} · {html.escape(s.started_at)} → {html.escape(s.finished_at)} · {s.duration_sec:.2f}s{html.escape(merged_html)}</div>
+<div class="sub">目标 <b>{html.escape(s.target)}</b> · ai-security-eval {html.escape(str(report.metadata.get('tool_version', 'unknown')))} · scan_id {html.escape(str(report.metadata.get('scan_id', '-')))} · catalog {html.escape(str(catalog_meta.get('fingerprint', '-')))} · {html.escape(s.started_at)} → {html.escape(s.finished_at)} · {s.duration_sec:.2f}s{html.escape(merged_html)}{f' · 重复 {s.repeat_count} 次（稳定 {s.stable_tasks} / 波动 {s.flaky_tasks}）' if s.repeat_count > 1 else ''}</div>
 <div class="cards">
 <div class="card"><div class="n">{s.total}</div><div class="l">实验总数</div></div>
 <div class="card"><div class="n" style="color:var(--bad)">{s.vulnerable}</div><div class="l">VULNERABLE</div></div>

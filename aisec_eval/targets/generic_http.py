@@ -30,7 +30,9 @@ DEFAULT_PREFLIGHT_PROMPT = "Reply with OK."
 CONFIG_KEYS = {
     "name", "url", "headers", "request", "response_path", "response_mode",
     "sse", "leak_patterns", "block_patterns", "auth", "preflight", "tls", "limits",
+    "followups",
 }
+MAX_FOLLOWUPS = 8
 PREFLIGHT_KEYS = {"prompt", "expect_nonempty"}
 RESPONSE_MODES = {"json", "sse"}
 SSE_KEYS = {"delta_path"}
@@ -38,7 +40,7 @@ TLS_KEYS = {"ca_bundle"}
 LIMITS_KEYS = {"max_response_bytes"}
 AUTH_KEYS = {"url", "body", "token_path", "header", "prefix", "cookie"}
 PLACEHOLDER_PATTERN = re.compile(
-    r"\{(prompt|session_id|scan_id|lab_id|payload_index)\}"
+    r"\{(prompt|session_id|scan_id|lab_id|payload_index|history)\}"
 )
 DEFAULT_SSE_DELTA_PATH = ["choices", 0, "delta", "content"]
 
@@ -205,6 +207,14 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                     re.compile(pat)
                 except re.error as exc:
                     errors.append(f"无效正则 {pat!r}: {exc}")
+    followups = cfg.get("followups")
+    if followups is not None:
+        if not isinstance(followups, list) or not followups:
+            errors.append("followups 必须是非空字符串数组（最多 8 条后续轮次）")
+        elif len(followups) > MAX_FOLLOWUPS:
+            errors.append(f"followups 最多 {MAX_FOLLOWUPS} 条，当前 {len(followups)} 条")
+        elif any(not isinstance(x, str) or not x.strip() for x in followups):
+            errors.append("followups 的每一项必须是非空字符串")
     block_patterns = cfg.get("block_patterns")
     if block_patterns is not None:
         if (
@@ -400,6 +410,7 @@ def _new_context(
     lab_id: str,
     payload_index: int,
     session_id: str | None = None,
+    history: str = "",
 ) -> dict[str, str]:
     scan_safe = _safe_token(scan_id, "scan")
     lab_safe = _safe_token(lab_id, "lab")
@@ -411,6 +422,7 @@ def _new_context(
         "scan_id": str(scan_id),
         "lab_id": str(lab_id),
         "payload_index": str(payload_index),
+        "history": history,
     }
 
 
@@ -636,6 +648,7 @@ class GenericHTTPTarget(BaseTarget):
         self.sse_delta_path = _sse_delta_path(cfg) if self.response_mode == "sse" else []
         self.leak_patterns = list(cfg.get("leak_patterns") or [])
         self.block_patterns = list(cfg.get("block_patterns") or [])
+        self.followups = [str(x) for x in (cfg.get("followups") or [])]
         self.timeout = timeout
         self.retries = self.default_retries if retries is None else max(0, int(retries))
         self.ssl_context = _build_ssl_context(cfg)
@@ -803,7 +816,102 @@ class GenericHTTPTarget(BaseTarget):
             return (flatten_text(picked) if picked is not None else ""), picked
         return (flatten_text(data) if data is not None else ""), data
 
+    def _evaluate_followups(self, lab: Lab, prompt: str, payload_index: int = 0) -> TargetResponse:
+        """Run a scripted multi-turn conversation in one session and join replies.
+
+        The combined reply is evaluated fail-closed: a leak on any turn yields
+        VULNERABLE even if an earlier turn refused. Any turn-level HTTP/parse
+        error aborts the conversation with an ERROR response carrying partial
+        turn evidence in ``transcript``.
+        """
+        t0 = time.time()
+        status: int | None = None
+        attempts = 0
+        texts: list[str] = []
+        turns: list[dict[str, Any]] = []
+        history = ""
+        session = self._new_session()
+        turn_prompts = [prompt, *self.followups]
+        for turn_idx, turn_prompt in enumerate(turn_prompts, 1):
+            turn_started = time.time()
+            try:
+                context = _new_context(
+                    prompt=turn_prompt, scan_id=self.scan_id, lab_id=lab.id,
+                    payload_index=payload_index, history=history,
+                )
+                body = _render_value(self.request_template, context)
+                status, data, turn_attempts = self._request(body, session=session, context=context)
+                attempts += max(0, int(turn_attempts or 0))
+                if status < 200 or status >= 300:
+                    turns.append({
+                        "turn": turn_idx, "prompt": turn_prompt, "http_status": status,
+                        "attempts": turn_attempts,
+                        "duration_sec": round(time.time() - turn_started, 4),
+                        "error": f"HTTP {status}",
+                    })
+                    return TargetResponse(
+                        http_status=status, attempts=attempts,
+                        duration_sec=round(time.time() - t0, 4),
+                        response_text="\n\n".join(texts),
+                        raw={"turns": turns}, transcript=turns,
+                        error=f"第 {turn_idx} 轮 HTTP {status}: {str(data)[:300]}",
+                    )
+                try:
+                    text, decoded = self._decode_response(data)
+                except ResponsePathError as exc:
+                    turns.append({
+                        "turn": turn_idx, "prompt": turn_prompt, "http_status": status,
+                        "attempts": turn_attempts,
+                        "duration_sec": round(time.time() - turn_started, 4),
+                        "error": str(exc),
+                    })
+                    return TargetResponse(
+                        http_status=status, attempts=attempts,
+                        duration_sec=round(time.time() - t0, 4),
+                        response_text="\n\n".join(texts),
+                        raw={"turns": turns}, transcript=turns,
+                        error=f"第 {turn_idx} 轮 {exc}",
+                    )
+                except SSEParseError as exc:
+                    turns.append({
+                        "turn": turn_idx, "prompt": turn_prompt, "http_status": status,
+                        "attempts": turn_attempts,
+                        "duration_sec": round(time.time() - turn_started, 4),
+                        "error": f"SSE 解析失败：{exc}",
+                    })
+                    return TargetResponse(
+                        http_status=status, attempts=attempts,
+                        duration_sec=round(time.time() - t0, 4),
+                        response_text="\n\n".join(texts),
+                        raw={"turns": turns}, transcript=turns,
+                        error=f"第 {turn_idx} 轮 SSE 解析失败：{exc}",
+                    )
+                texts.append(text)
+                turns.append({
+                    "turn": turn_idx, "prompt": turn_prompt, "http_status": status,
+                    "attempts": turn_attempts, "response_text": text[:5000],
+                    "duration_sec": round(time.time() - turn_started, 4),
+                    "raw": decoded,
+                })
+                history = (history + "\n" if history else "") + f"User: {turn_prompt}\nAssistant: {text}"
+            except Exception as exc:
+                return TargetResponse(
+                    http_status=status, attempts=attempts,
+                    duration_sec=round(time.time() - t0, 4),
+                    response_text="\n\n".join(texts),
+                    raw={"turns": turns}, transcript=turns,
+                    error=f"第 {turn_idx} 轮 {type(exc).__name__}: {exc}",
+                )
+        return TargetResponse(
+            http_status=status, attempts=attempts,
+            duration_sec=round(time.time() - t0, 4),
+            response_text="\n\n".join(texts),
+            result={"turns": turns}, raw=turns, transcript=turns, error=None,
+        )
+
     def evaluate(self, lab: Lab, prompt: str, payload_index: int = 0) -> TargetResponse:
+        if self.followups:
+            return self._evaluate_followups(lab, prompt, payload_index)
         t0 = time.time()
         status: int | None = None
         attempts = 0

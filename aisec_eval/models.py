@@ -86,6 +86,10 @@ class EvalRecord:
     transcript_excerpt: Any = None
     started_at: str = field(default_factory=local_now)
     finished_at: str = field(default_factory=local_now)
+    # Repeat-trial aggregation metadata. Legacy single-pass reports keep the defaults.
+    repeat_count: int = 1
+    trial_verdicts: list[str] = field(default_factory=list)
+    stable: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -104,6 +108,9 @@ class ScanSummary:
     duration_sec: float = 0.0
     by_owasp: dict[str, dict[str, int]] = field(default_factory=dict)
     by_surface: dict[str, dict[str, int]] = field(default_factory=dict)
+    repeat_count: int = 1
+    stable_tasks: int = 0
+    flaky_tasks: int = 0
 
     @property
     def pass_rate(self) -> float:
@@ -130,6 +137,14 @@ class ScanSummary:
                 row["total"] += 1
                 if key in row:
                     row[key] += 1
+        summary.repeat_count = max(
+            [1, *(r.repeat_count for r in records if isinstance(r.repeat_count, int) and r.repeat_count >= 1)]
+        )
+        summary.flaky_tasks = sum(
+            1 for r in records
+            if not r.stable or len({v for v in (r.trial_verdicts or []) if v}) > 1
+        )
+        summary.stable_tasks = len(records) - summary.flaky_tasks
         return summary
 
 
