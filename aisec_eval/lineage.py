@@ -259,6 +259,216 @@ def load_lineage_root_snapshot(
     return True, source_index, errors
 
 
+def verify_lineage_snapshot(
+    root: Path | str,
+    *,
+    signing_key: bytes | str | None = None,
+    require_signature: bool = False,
+) -> dict[str, Any]:
+    """Verify an exported lineage snapshot directory standalone.
+
+    The snapshot index and all declared files are validated exactly like a
+    ``--lineage-root`` snapshot root, then every indexed source manifest is
+    re-verified from disk (artifacts, manifest schema/status, optional HMAC
+    signature).  The report is self-contained and does not require an outer
+    manifest; it is intended for auditing or preflighting an extracted
+    snapshot directory before using it as ``--lineage-root``.
+    """
+    root_path = Path(root)
+    index_path = root_path / LINEAGE_ROOT_SNAPSHOT_INDEX
+    report: dict[str, Any] = {
+        "ok": False,
+        "root": str(root_path.resolve()),
+        "index_file": str(index_path.resolve()),
+        "index_sha256": None,
+        "schema_version": None,
+        "source_count": 0,
+        "file_count": 0,
+        "checked": 0,
+        "verified": 0,
+        "errors": [],
+        "warnings": [],
+        "sources": [],
+    }
+    errors: list[str] = report["errors"]
+    warnings: list[str] = report["warnings"]
+    if not root_path.is_dir():
+        errors.append(f"来源链快照目录不存在或不是目录：{root_path}")
+        return report
+
+    present, source_index, snapshot_errors = load_lineage_root_snapshot(root_path)
+    errors.extend(snapshot_errors)
+    if not present:
+        errors.append("来源链快照目录缺少 lineage-snapshot.json")
+        return report
+
+    raw_index: bytes | None = None
+    if not index_path.is_symlink() and index_path.is_file():
+        try:
+            raw_index = index_path.read_bytes()
+        except OSError:
+            raw_index = None
+        if raw_index is not None:
+            report["index_sha256"] = hashlib.sha256(raw_index).hexdigest()
+
+    parsed_sources: list[Any] = []
+    if raw_index is not None:
+        try:
+            parsed_index = json.loads(raw_index.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed_index = None
+        if isinstance(parsed_index, dict):
+            schema_version = parsed_index.get("schema_version")
+            if isinstance(schema_version, str):
+                report["schema_version"] = schema_version
+            raw_sources = parsed_index.get("sources")
+            if isinstance(raw_sources, list):
+                parsed_sources = raw_sources
+                report["source_count"] = len(raw_sources)
+                report["file_count"] = sum(
+                    len(source.get("files", []))
+                    for source in raw_sources
+                    if isinstance(source, dict)
+                    and isinstance(source.get("files", []), list)
+                )
+
+    mapping = source_index if isinstance(source_index, dict) else {}
+    source_reports: list[dict[str, Any]] = report["sources"]
+
+    def _scalar(value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            return None
+        return value
+
+    for idx, source in enumerate(parsed_sources):
+        entry: dict[str, Any] = {
+            "index": idx,
+            "id": None,
+            "role": None,
+            "depth": None,
+            "stored_manifest": None,
+            "manifest_path": None,
+            "manifest_sha256": None,
+            "file_count": 0,
+            "resolved_manifest": None,
+            "actual_manifest_sha256": None,
+            "manifest_type": None,
+            "run_id": None,
+            "status": None,
+            "checked": 0,
+            "passed": 0,
+            "failed": 0,
+            "signature": None,
+            "ok": False,
+            "errors": [],
+            "manifest_errors": [],
+            "artifact_errors": [],
+        }
+        source_reports.append(entry)
+        if not isinstance(source, dict):
+            entry["errors"].append(f"lineage-snapshot.json sources[{idx}] 不是对象")
+            continue
+        entry["id"] = _scalar(source.get("id"))
+        entry["role"] = _scalar(source.get("role"))
+        entry["depth"] = _scalar(source.get("depth"))
+        entry["stored_manifest"] = _scalar(source.get("stored_manifest"))
+        entry["manifest_path"] = _scalar(source.get("manifest_path"))
+        manifest_sha = source.get("manifest_sha256")
+        if isinstance(manifest_sha, str):
+            entry["manifest_sha256"] = manifest_sha
+        files = source.get("files")
+        if isinstance(files, list):
+            entry["file_count"] = len(files)
+
+        resolved = mapping.get(manifest_sha) if isinstance(manifest_sha, str) else None
+        if resolved is None:
+            entry["errors"].append("来源清单未通过快照索引/文件校验")
+            continue
+        resolved_path = Path(resolved)
+        entry["resolved_manifest"] = str(resolved_path)
+        try:
+            manifest_raw = resolved_path.read_bytes()
+        except OSError as exc:
+            entry["errors"].append(f"来源清单无法读取：{exc}")
+            continue
+        actual_sha = hashlib.sha256(manifest_raw).hexdigest()
+        entry["actual_manifest_sha256"] = actual_sha
+        if actual_sha != manifest_sha:
+            entry["errors"].append(
+                "来源清单 SHA-256 与快照索引不一致"
+                f"（期望 {manifest_sha}，实际 {actual_sha}）"
+            )
+            continue
+
+        from .verification import verify_manifest
+
+        try:
+            nested = verify_manifest(
+                resolved_path,
+                signing_key=signing_key,
+                require_signature=require_signature,
+            )
+        except OSError as exc:
+            entry["errors"].append(f"来源清单无法校验：{exc}")
+            continue
+        entry["manifest_type"] = nested.get("manifest_type")
+        entry["run_id"] = nested.get("run_id")
+        entry["status"] = nested.get("status")
+        entry["checked"] = int(nested.get("checked", 0) or 0)
+        entry["passed"] = int(nested.get("passed", 0) or 0)
+        entry["failed"] = int(nested.get("failed", 0) or 0)
+        sig = nested.get("signature")
+        if isinstance(sig, dict):
+            entry["signature"] = {
+                "present": bool(sig.get("present")),
+                "required": bool(sig.get("required")),
+                "verified": sig.get("verified"),
+                "algorithm": sig.get("algorithm"),
+                "key_id": sig.get("key_id"),
+            }
+        for warning in nested.get("warnings", []):
+            message = f"来源 {entry['id'] if entry['id'] is not None else idx}：{warning}"
+            if message not in warnings:
+                warnings.append(message)
+        if nested.get("manifest_type") != "ci":
+            entry["errors"].append(
+                f"来源清单必须是 CI manifest（实际：{nested.get('manifest_type')!r}）"
+            )
+        manifest_errors = [str(item) for item in nested.get("manifest_errors", [])]
+        artifact_errors: list[str] = []
+        for item in nested.get("artifact_errors", []):
+            if isinstance(item, dict):
+                msg = item.get("message") or item.get("kind") or "产物校验失败"
+                loc = item.get("location")
+                artifact_errors.append(f"{loc}: {msg}" if loc else str(msg))
+            else:  # pragma: no cover - defensive
+                artifact_errors.append(str(item))
+        entry["manifest_errors"] = manifest_errors
+        entry["artifact_errors"] = artifact_errors
+        if manifest_errors:
+            entry["errors"].append(
+                "来源清单校验失败：" + _summarize_messages(manifest_errors)
+            )
+        if artifact_errors:
+            entry["errors"].append(
+                "来源清单产物校验失败：" + _summarize_messages(artifact_errors)
+            )
+        entry["ok"] = bool(
+            nested.get("ok") is True
+            and nested.get("manifest_type") == "ci"
+            and not entry["errors"]
+        )
+
+    report["checked"] = len(source_reports)
+    report["verified"] = sum(1 for entry in source_reports if entry.get("ok") is True)
+    report["ok"] = bool(
+        not errors
+        and len(source_reports) == len(parsed_sources)
+        and report["verified"] == len(parsed_sources)
+    )
+    return report
+
+
 def new_lineage_context(
     root: Path | None,
     max_depth: int,

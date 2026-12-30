@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.45.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.46.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -229,6 +229,8 @@ jobs:
           aisec-eval verify-bundle --help | grep -q -- "--require-lineage-signature"
           aisec-eval verify-bundle --help | grep -q -- "--lineage-max-depth"
           aisec-eval verify-bundle --help | grep -q -- "--extract-lineage"
+          aisec-eval verify-lineage-snapshot --help | grep -q -- "--signing-key-env"
+          aisec-eval verify-lineage-snapshot --help | grep -q -- "--require-lineage-signature"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1483,6 +1485,38 @@ jobs:
           assert all("lineage/sources/" in s["resolved_manifest"].replace("\\", "/") for s in rl["sources"]), rl["sources"]
           assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-lineage-exported-reverify.json").read_text(encoding="utf-8")
           print("container lineage snapshot extraction reuse gate OK")
+          PY
+          aisec-eval verify-lineage-snapshot /tmp/container-lineage-exported \
+            --require-lineage-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-lineage-snapshot-audit.json
+          set +e
+          AISEC_CONTAINER_WRONG_KEY='container-smoke-wrong-key' aisec-eval verify-lineage-snapshot \
+            /tmp/container-lineage-exported --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_WRONG_KEY --json \
+            > /tmp/container-lineage-snapshot-wrong.json 2> /tmp/container-lineage-snapshot-wrong.err
+          echo $? > /tmp/container-lineage-snapshot-wrong.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          av = json.loads(pathlib.Path("/tmp/container-lineage-snapshot-audit.json").read_text(encoding="utf-8"))
+          assert av["ok"] is True, av
+          assert av["schema_version"] == "aisec-lineage-snapshot/1", av
+          assert av["source_count"] >= 2 and av["checked"] == av["verified"] == av["source_count"], av
+          assert av["file_count"] == sum(s["file_count"] for s in av["sources"]) and av["file_count"] >= 4, av["file_count"]
+          assert av["errors"] == [] and av["warnings"] == [], av
+          assert all(s["ok"] is True and s["manifest_type"] == "ci" for s in av["sources"]), av["sources"]
+          assert all(s["signature"]["present"] and s["signature"]["required"] and s["signature"]["verified"] is True for s in av["sources"]), av["sources"]
+          exported = str(pathlib.Path("/tmp/container-lineage-exported"))
+          assert all(exported in s["resolved_manifest"] for s in av["sources"]), av["sources"]
+          assert all("lineage/sources/" in s["resolved_manifest"].replace("\\", "/") for s in av["sources"]), av["sources"]
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-lineage-snapshot-audit.json").read_text(encoding="utf-8")
+          assert "container-smoke-wrong-key" not in pathlib.Path("/tmp/container-lineage-snapshot-audit.json").read_text(encoding="utf-8")
+          assert pathlib.Path("/tmp/container-lineage-snapshot-wrong.rc").read_text().strip() == "1"
+          wv = json.loads(pathlib.Path("/tmp/container-lineage-snapshot-wrong.json").read_text(encoding="utf-8"))
+          assert wv["ok"] is False and wv["verified"] == 0 and wv["errors"] == [], wv
+          assert all(s["ok"] is False and s["signature"]["verified"] is False for s in wv["sources"]), wv["sources"]
+          assert "container-smoke-wrong-key" not in pathlib.Path("/tmp/container-lineage-snapshot-wrong.err").read_text(encoding="utf-8")
+          print("container lineage snapshot standalone verify gate OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2894,6 +2928,39 @@ jobs:
           assert all("lineage/sources/" in s["resolved_manifest"].replace("\\", "/") for s in rl["sources"]), rl["sources"]
           assert "demo-signing-secret" not in pathlib.Path("ci-lineage-exported-reverify.json").read_text(encoding="utf-8")
           print("lineage snapshot extraction/reuse gate (3-level chain) OK")
+          PY
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-lineage-snapshot \
+            ci-artifacts/ci-lineage-exported --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-snapshot-audit.json
+          set +e
+          AISEC_DEMO_WRONG_KEY='demo-wrong-key' aisec-eval verify-lineage-snapshot \
+            ci-artifacts/ci-lineage-exported --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_WRONG_KEY --json \
+            > ci-lineage-snapshot-wrong.json 2> ci-lineage-snapshot-wrong.err
+          echo $? > ci-lineage-snapshot-wrong.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          av = json.loads(pathlib.Path("ci-lineage-snapshot-audit.json").read_text(encoding="utf-8"))
+          xv = json.loads(pathlib.Path("ci-lineage-exported-verify.json").read_text(encoding="utf-8"))
+          ex = xv["lineage_extracted"]
+          assert av["ok"] is True and av["schema_version"] == "aisec-lineage-snapshot/1", av
+          assert av["source_count"] == ex["source_count"] and av["file_count"] == ex["file_count"], (av, ex)
+          assert av["checked"] == av["verified"] == av["source_count"] and av["source_count"] >= 2, av
+          assert av["errors"] == [] and av["warnings"] == [], av
+          assert all(s["ok"] is True and s["manifest_type"] == "ci" for s in av["sources"]), av["sources"]
+          assert all(s["signature"]["present"] and s["signature"]["required"] and s["signature"]["verified"] is True for s in av["sources"]), av["sources"]
+          exported_dir = str(pathlib.Path("ci-artifacts/ci-lineage-exported").resolve())
+          assert all(exported_dir in s["resolved_manifest"] for s in av["sources"]), av["sources"]
+          assert all("lineage/sources/" in s["resolved_manifest"].replace("\\", "/") for s in av["sources"]), av["sources"]
+          audit_text = pathlib.Path("ci-lineage-snapshot-audit.json").read_text(encoding="utf-8")
+          assert "demo-signing-secret" not in audit_text and "demo-wrong-key" not in audit_text
+          assert pathlib.Path("ci-lineage-snapshot-wrong.rc").read_text().strip() == "1"
+          wv = json.loads(pathlib.Path("ci-lineage-snapshot-wrong.json").read_text(encoding="utf-8"))
+          assert wv["ok"] is False and wv["verified"] == 0 and wv["errors"] == [], wv
+          assert all(s["ok"] is False and s["signature"]["verified"] is False for s in wv["sources"]), wv["sources"]
+          assert "demo-wrong-key" not in pathlib.Path("ci-lineage-snapshot-wrong.err").read_text(encoding="utf-8")
+          print("lineage snapshot standalone verify gate (3-level chain) OK")
           PY
           python - <<'PY'
           from pathlib import Path

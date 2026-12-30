@@ -22,7 +22,11 @@ from .catalog import DEFAULT_CATALOG, CatalogError, catalog_fingerprint, catalog
 from .ci_config import CIConfigError, apply_ci_config
 from .detectors import DEFAULT_LEAK_PATTERNS, Detector
 from .diffing import diff_reports
-from .lineage import DEFAULT_LINEAGE_MAX_DEPTH, LINEAGE_MAX_DEPTH_LIMIT
+from .lineage import (
+    DEFAULT_LINEAGE_MAX_DEPTH,
+    LINEAGE_MAX_DEPTH_LIMIT,
+    verify_lineage_snapshot,
+)
 from .engine import CheckpointError, ScanEngine, build_tasks, normalize_shard, select_shard_tasks
 from .locking import RunLock, RunLockError
 from .merging import merge_reports
@@ -886,7 +890,7 @@ def _load_signing_key(args: argparse.Namespace) -> tuple[bytes | None, int | Non
             )
             return None, 2
         signing_key = raw_key.encode("utf-8")
-    if args.require_signature and signing_key is None:
+    if getattr(args, "require_signature", False) and signing_key is None:
         print(
             "错误：--require-signature 需要同时通过 --signing-key-env 指定签名密钥环境变量",
             file=sys.stderr,
@@ -1015,6 +1019,49 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
     if isinstance(lineage, dict):
         for err in lineage.get("errors", []):
             print(f"- [lineage] {err}", file=sys.stderr)
+    return 1
+
+
+def cmd_verify_lineage_snapshot(args: argparse.Namespace) -> int:
+    snapshot_dir = Path(args.directory)
+    if not snapshot_dir.exists() or not snapshot_dir.is_dir():
+        print(f"错误：来源链快照目录不存在或不是目录：{snapshot_dir}", file=sys.stderr)
+        return 2
+    signing_key, error_code = _load_signing_key(args)
+    if error_code is not None:
+        return error_code
+    error_code = _require_lineage_signing_key(args, signing_key)
+    if error_code is not None:
+        return error_code
+    report = verify_lineage_snapshot(
+        snapshot_dir,
+        signing_key=signing_key,
+        require_signature=bool(args.require_lineage_signature),
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
+    if report["ok"]:
+        print(
+            f"来源链快照校验通过：来源={report['verified']}/{report['checked']} "
+            f"文件={report['file_count']} 目录={report['root']}"
+        )
+        for warning in report.get("warnings", []):
+            print(f"警告：{warning}", file=sys.stderr)
+        return 0
+    source_error_count = sum(len(source.get("errors", [])) for source in report.get("sources", []))
+    print(
+        f"来源链快照校验失败：来源={report['verified']}/{report['checked']} "
+        f"文件={report['file_count']} 错误 {len(report['errors']) + source_error_count} 项 "
+        f"目录={report['root']}",
+        file=sys.stderr,
+    )
+    for err in report.get("errors", []):
+        print(f"- [snapshot] {err}", file=sys.stderr)
+    for source in report.get("sources", []):
+        label = source.get("id") if source.get("id") is not None else source.get("index", "?")
+        for err in source.get("errors", []):
+            print(f"- [source {label}] {err}", file=sys.stderr)
     return 1
 
 
@@ -1539,6 +1586,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     mp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
     mp.set_defaults(func=cmd_verify_manifest)
+
+    vlsp = sub.add_parser(
+        "verify-lineage-snapshot",
+        help="独立校验导出的来源链快照目录（索引/文件哈希/来源清单与产物/可选 HMAC 签名）",
+    )
+    vlsp.add_argument("directory", help="包含 lineage-snapshot.json 的来源链快照目录")
+    vlsp.add_argument("--signing-key-env", default=None, metavar="VAR",
+                      help="从该环境变量读取 HMAC 签名密钥并验证快照内来源清单签名")
+    vlsp.add_argument("--require-lineage-signature", action="store_true",
+                      help="要求快照内每个来源清单都带有效 HMAC 签名（需同时指定 --signing-key-env）")
+    vlsp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
+    vlsp.set_defaults(func=cmd_verify_lineage_snapshot)
 
     bp = sub.add_parser(
         "bundle", aliases=["pack"],
