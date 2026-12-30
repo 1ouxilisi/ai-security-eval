@@ -32,7 +32,11 @@ from typing import Any
 
 from .atomic import atomic_write_stream
 from .lineage import DEFAULT_LINEAGE_MAX_DEPTH, LINEAGE_MAX_DEPTH_LIMIT
-from .verification import verify_manifest
+from .verification import (
+    normalize_expected_manifest_key_id,
+    normalize_expected_manifest_sha256,
+    verify_manifest,
+)
 
 BUNDLE_MANIFEST_NAME = "manifest.json"
 BUNDLE_LINEAGE_INDEX_NAME = "lineage-snapshot.json"
@@ -836,6 +840,8 @@ def verify_bundle(
     allow_running: bool = False,
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
+    expected_manifest_sha256: str | None = None,
+    expected_manifest_key_id: str | None = None,
     check_lineage: bool = False,
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
@@ -846,8 +852,16 @@ def verify_bundle(
 ) -> dict[str, Any]:
     """Safely verify a ZIP bundle and its embedded manifest/artifacts.
 
+    ``expected_manifest_sha256`` and ``expected_manifest_key_id`` pin the
+    embedded root manifest to values obtained out of band and are forwarded to
+    :func:`aisec_eval.verification.verify_manifest`; pinning the key id implies
+    a required, verifiable manifest signature under ``signing_key`` and only
+    applies to the embedded top-level manifest, not recursively referenced
+    lineage manifests.  When enabled, the pin detail is exposed both in the
+    nested manifest report and as top-level ``manifest_pinning``.
     Raises ``OSError`` when the bundle file cannot be read and ``ValueError``
-    for an invalid ``expected_sha256`` or lineage options.  Corrupt archives,
+    for an invalid ``expected_sha256``, invalid manifest pin format or lineage
+    options.  Corrupt archives,
     unsafe entries, hash mismatches, manifest errors, signature failures and
     lineage failures are reported in the returned structured report
     (``ok == False``).  When the archive carries a valid embedded lineage
@@ -885,6 +899,16 @@ def verify_bundle(
             raise BundleError(f"extract_lineage 目标已存在：{extract_lineage_path}")
     normalized_expected = (
         normalize_expected_sha256(expected_sha256) if expected_sha256 is not None else None
+    )
+    normalized_pinned_manifest_sha256 = (
+        normalize_expected_manifest_sha256(expected_manifest_sha256)
+        if expected_manifest_sha256 is not None
+        else None
+    )
+    normalized_pinned_manifest_key_id = (
+        normalize_expected_manifest_key_id(expected_manifest_key_id)
+        if expected_manifest_key_id is not None
+        else None
     )
 
     bundle_path = Path(bundle_path)
@@ -1017,6 +1041,8 @@ def verify_bundle(
                 allow_running=allow_running,
                 signing_key=signing_key,
                 require_signature=require_signature,
+                expected_manifest_sha256=normalized_pinned_manifest_sha256,
+                expected_manifest_key_id=normalized_pinned_manifest_key_id,
                 check_lineage=bool(check_lineage),
                 lineage_root=lineage_root,
                 require_lineage_signature=bool(require_lineage_signature),
@@ -1093,6 +1119,9 @@ def verify_bundle(
             report["passed"] = manifest_report["passed"]
             report["failed"] = manifest_report["failed"]
             report["signature"] = manifest_report["signature"]
+            manifest_pinning = manifest_report.get("manifest_pinning")
+            if isinstance(manifest_pinning, dict):
+                report["manifest_pinning"] = manifest_pinning
             report["warnings"] = list(manifest_report.get("warnings", []))
             lineage = manifest_report.get("lineage")
             if isinstance(lineage, dict):

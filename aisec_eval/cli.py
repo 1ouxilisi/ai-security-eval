@@ -1319,6 +1319,24 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"错误：--expected-sha256 无效：{exc}", file=sys.stderr)
             return 2
+    pinned_manifest_sha256 = None
+    if args.expected_manifest_sha256 is not None:
+        try:
+            pinned_manifest_sha256 = normalize_expected_manifest_sha256(
+                args.expected_manifest_sha256
+            )
+        except ManifestPinError as exc:
+            print(f"错误：--expected-manifest-sha256 无效：{exc}", file=sys.stderr)
+            return 2
+    pinned_manifest_key_id = None
+    if args.expected_manifest_key_id is not None:
+        try:
+            pinned_manifest_key_id = normalize_expected_manifest_key_id(
+                args.expected_manifest_key_id
+            )
+        except ManifestPinError as exc:
+            print(f"错误：--expected-manifest-key-id 无效：{exc}", file=sys.stderr)
+            return 2
     lineage_options, error_code = _parse_lineage_options(args)
     if error_code is not None:
         return error_code
@@ -1346,6 +1364,12 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
     error_code = _require_lineage_signing_key(args, signing_key)
     if error_code is not None:
         return error_code
+    if pinned_manifest_key_id is not None and signing_key is None:
+        print(
+            "错误：--expected-manifest-key-id 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+            file=sys.stderr,
+        )
+        return 2
     try:
         report = verify_bundle(
             bundle_path,
@@ -1354,6 +1378,8 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
             allow_running=bool(args.allow_running),
             signing_key=signing_key,
             require_signature=bool(args.require_signature),
+            expected_manifest_sha256=pinned_manifest_sha256,
+            expected_manifest_key_id=pinned_manifest_key_id,
             max_uncompressed_bytes=args.max_bundle_bytes,
             extract_lineage=extract_lineage_path,
             **lineage_options,
@@ -1382,6 +1408,18 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
             lineage_text = (
                 f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
             )
+        pin_text = ""
+        manifest_pinning = report.get("manifest_pinning")
+        if isinstance(manifest_pinning, dict):
+            pin_parts: list[str] = []
+            if manifest_pinning.get("expected_manifest_sha256") is not None:
+                pin_parts.append("sha256")
+            if manifest_pinning.get("expected_key_id") is not None:
+                pin_parts.append(
+                    f"key_id={manifest_pinning.get('actual_key_id')}"
+                )
+            if pin_parts:
+                pin_text = " 清单固定=" + ",".join(pin_parts)
         snapshot = report.get("lineage_snapshot")
         snapshot_text = ""
         if isinstance(snapshot, dict) and snapshot.get("present") is True:
@@ -1398,17 +1436,26 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         print(
             f"bundle 校验通过：run_id={report['run_id']} status={report['status']} "
             f"条目={report['entry_count']} 产物={report['passed']}/{report['checked']}"
-            f"{sig_text}{lineage_text}{snapshot_text}{extracted_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
+            f"{sig_text}{lineage_text}{pin_text}{snapshot_text}{extracted_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
         )
         return 0
     manifest_report = report.get("manifest") or {}
     lineage = report.get("lineage")
     if not isinstance(lineage, dict):
         lineage = manifest_report.get("lineage")
+    manifest_pinning = report.get("manifest_pinning")
+    if not isinstance(manifest_pinning, dict):
+        manifest_pinning = manifest_report.get("manifest_pinning")
+    pin_errors = (
+        list(manifest_pinning.get("errors", []))
+        if isinstance(manifest_pinning, dict)
+        else []
+    )
     total_errors = (
         len(report.get("bundle_errors", []))
         + len(manifest_report.get("manifest_errors", []))
         + len(manifest_report.get("artifact_errors", []))
+        + len(pin_errors)
         + (len(lineage.get("errors", [])) if isinstance(lineage, dict) else 0)
         + len(report.get("lineage_extract_errors", []))
     )
@@ -1423,6 +1470,8 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         print(f"- [manifest] {err}", file=sys.stderr)
     for err in manifest_report.get("artifact_errors", []):
         print(f"- [{err['kind']}] {err['location']}: {err['message']}", file=sys.stderr)
+    for err in pin_errors:
+        print(f"- [manifest-pin] {err}", file=sys.stderr)
     if isinstance(lineage, dict):
         for err in lineage.get("errors", []):
             print(f"- [lineage] {err}", file=sys.stderr)
@@ -1792,11 +1841,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     vbp = sub.add_parser(
         "verify-bundle",
-        help="安全校验 ZIP bundle（可选校验期望 SHA-256、manifest 状态与 HMAC 签名）",
+        help="安全校验 ZIP bundle（可选校验期望 SHA-256、内嵌 manifest 固定、状态与 HMAC 签名）",
     )
     vbp.add_argument("bundle", help="bundle zip 路径")
     vbp.add_argument("--expected-sha256", default=None, metavar="HEX",
                     help="期望的 bundle 文件 SHA-256（64 位十六进制，可带 sha256: 前缀）")
+    vbp.add_argument("--expected-manifest-sha256", default=None, metavar="HEX",
+                    help="期望的内嵌根 manifest 文件字节 SHA-256（64 位十六进制，可带 sha256: 前缀）")
+    vbp.add_argument("--expected-manifest-key-id", default=None, metavar="KEYID",
+                    help="期望的内嵌根 manifest 签名 key_id（16 位十六进制）；隐含要求有效签名，需同时指定 --signing-key-env")
     vbp.add_argument("--require-status", choices=["passed", "failed", "interrupted", "running"],
                      default=None, help="要求内嵌 manifest 状态等于指定值，否则校验失败")
     vbp.add_argument("--allow-running", action="store_true",
