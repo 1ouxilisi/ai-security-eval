@@ -2,6 +2,19 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.41.0 — 2026-12-30
+
+### verify-manifest 来源链递归验真（--check-lineage）
+- 新增 `aisec_eval/lineage.py`：实现来源链上下文、确定性路径解析、循环/深度保护、`check_manifest_lineage` 与 `lineage_report`。递归跟随 CI manifest 内嵌的 `baseline_manifest` 与 `retest_manifest` 溯源所引用的外部 CI 来源清单，以及 suite 各嵌套目标 manifest 的来源链：逐层校验来源清单存在性、原始字节 SHA-256 与 provenance `manifest_sha256` 一致、循环引用与最大深度（默认 16，`LINEAGE_MAX_DEPTH_LIMIT=32`）；调用 `verify_manifest` 递归验真来源 manifest/全部产物/可选 HMAC 签名；交叉核对 `manifest_type`/`run_id`/`status`/`exit_code`、`artifacts.merged` 中与 `merged_report`+`merged_sha256` 唯一匹配的记录、`signature_present`/`signature_key_id`/`signature_verified`；开启 `require_lineage_signature` 时拒绝无签名来源，未提供密钥但来源带签名只产生 warning，错误密钥 fail-closed。来源条目记录 `location/role/depth/stored_manifest/resolved_manifest/expected_manifest_sha256/actual_manifest_sha256/manifest_type/run_id/status/ok/errors`，`sources` 按根到叶顺序排列。
+- `aisec_eval/verification.py`：`verify_manifest` 新增关键字参数 `check_lineage=False`、`lineage_root=None`、`require_lineage_signature=False`、`lineage_max_depth=DEFAULT_LINEAGE_MAX_DEPTH` 与内部递归参数 `_lineage_ctx`/`_lineage_depth`/`_lineage_location_prefix`；根调用在报告附加 `lineage` 对象（`enabled/root/max_depth/checked/verified/errors/sources`），来源链错误使 `ok=false` 并将 lineage warnings 合并到根 warnings；来源递归验证不改变根/嵌套报告的 `checked/passed/failed` 产物计数；CI 分支在产物检查后调用 `check_manifest_lineage`，套件分支将 lineage 参数透传给 `verify_suite_payload`。
+- `aisec_eval/suite.py`：`verify_suite_payload` 支持并透传上述 lineage 参数到每个嵌套目标 `verify_manifest`，目标 location 前缀为 `targets[<id>].manifest`，目标 CI 来源条目按 `targets[<id>].manifest.<provenance_field>` 标识。
+- `aisec_eval/cli.py`：`verify-manifest` 新增 `--check-lineage`、`--lineage-root DIR`、`--require-lineage-signature`、`--lineage-max-depth N`。`--lineage-root`/`--require-lineage-signature`/`--lineage-max-depth` 必须配合 `--check-lineage`；`--lineage-root` 必须是已存在目录；`--require-lineage-signature` 必须同时提供 `--signing-key-env`；`--lineage-max-depth` 允许 1..32；非法组合退出 2。文本成功输出追加 `来源链=verified/checked`，失败 stderr 追加 `- [lineage] ...`，`--json` 原样输出包含 `lineage` 的报告。
+
+### 兼容性与验证
+- 默认不开启 `--check-lineage` 时，所有既有 JSON 输出、文本输出、退出码与验证行为完全不变，报告不含 `lineage` 字段；来源链校验不影响根/嵌套目标原有产物计数；内置目录仍为 46 实验 / 129 payload。
+- 新增 `tests/test_release_041.py`（7 个测试函数）：两层 signed baseline 链 + unsigned root（`require_lineage_signature=True` 仅要求来源签名；未开启无 `lineage` 字段；产物计数一致）；三层 signed retest 链经 CLI JSON/文本验证（`checked=3/verified=3`、深度 1/2/3、无密钥 warning、错误密钥 fail-closed）；篡改来源 manifest/来源产物/provenance `run_id`/来源缺失（CLI 退出 1 且 `lineage.errors` 非空）；来源目录与根目录搬迁后的 `--lineage-root` 精确与父目录 basename 回退及全部非法参数组合退出 2；unsigned 来源默认允许、`require_lineage_signature=True` 拒绝、错误/匹配密钥、无密钥带签名来源 warning；深度上限与循环引用保护；suite CLI + 本地 HTTP mock 真实运行产生的嵌套目标来源链（`targets[...]` location、篡改外部基线 manifest 后普通 verify 仍 ok 而 `check_lineage=True` fail）。全量 `pytest tests` → **408 passed in 267.75s (0:04:28)**（日志见 `docs/live-scan-2026-12-27.md` 6.45）。
+- README/CHANGELOG/docs/reproduction 同步更新到 0.41.0；版本号更新于 `pyproject.toml`、`aisec_eval/__init__.py`、`Dockerfile` 与既有测试硬编码；`.github/workflows/ai-security-ci.yml` 增加 `verify-manifest --help` 新参数断言，并在 container 与 demo-e2e 流水线增加来源链验真门禁（`--check-lineage --require-lineage-signature --signing-key-env ...`、JSON `lineage.checked/verified` 断言、篡改来源或错误密钥失败校验）。
+
 ## 0.40.0 — 2026-12-30
 
 ### CI 复测源清单验真（ci --retest-from-manifest）

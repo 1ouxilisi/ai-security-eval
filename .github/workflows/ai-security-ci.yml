@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.40.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.41.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -210,6 +210,10 @@ jobs:
           aisec-eval ci --help | grep -q -- "--require-retest-signature"
           aisec-eval ci --help | grep -q -- "--no-require-retest-signature"
           aisec-eval ci --help | grep -q -- "--retest-signing-key-env"
+          aisec-eval verify-manifest --help | grep -q -- "--check-lineage"
+          aisec-eval verify-manifest --help | grep -q -- "--lineage-root"
+          aisec-eval verify-manifest --help | grep -q -- "--require-lineage-signature"
+          aisec-eval verify-manifest --help | grep -q -- "--lineage-max-depth"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1265,6 +1269,38 @@ jobs:
           assert not pathlib.Path("/tmp/reports/ci-container-retest-from-manifest-wrong-manifest.json").exists()
           assert not pathlib.Path("/tmp/reports/scan-container-retest-from-manifest-wrong.json").exists()
           print("container CI retest-from-manifest verification + chained retest OK")
+          PY
+          aisec-eval verify-manifest /tmp/reports/ci-container-retest-from-manifest-manifest.json \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-lineage-verify.json
+          aisec-eval verify-manifest /tmp/reports/ci-container-retest-from-manifest-manifest.json \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --lineage-root /tmp/reports --json \
+            > /tmp/container-lineage-root-verify.json
+          set +e
+          AISEC_CONTAINER_SIGN_KEY=wrong-key aisec-eval verify-manifest \
+            /tmp/reports/ci-container-retest-from-manifest-manifest.json \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-lineage-wrong.json 2> /tmp/container-lineage-wrong.log
+          echo $? > /tmp/container-lineage-wrong.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          v = json.loads(pathlib.Path("/tmp/container-lineage-verify.json").read_text(encoding="utf-8"))
+          l = v["lineage"]
+          assert v["ok"] is True and l["enabled"] is True and l["checked"] == 1 and l["verified"] == 1, l
+          assert l["errors"] == [] and len(l["sources"]) == 1, l
+          s = l["sources"][0]
+          assert s["role"] == "retest" and s["depth"] == 1 and s["ok"] is True, s
+          assert s["resolved_manifest"] == "/tmp/reports/ci-container-ci-retest-manifest.json", s
+          r = json.loads(pathlib.Path("/tmp/container-lineage-root-verify.json").read_text(encoding="utf-8"))
+          assert r["ok"] is True and r["lineage"]["root"] == "/tmp/reports" and r["lineage"]["verified"] == 1, r
+          assert pathlib.Path("/tmp/container-lineage-wrong.rc").read_text().strip() == "1"
+          w = json.loads(pathlib.Path("/tmp/container-lineage-wrong.json").read_text(encoding="utf-8"))
+          assert w["ok"] is False and w["lineage"]["errors"], w.get("lineage")
+          print("container verify-manifest lineage chain OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2445,6 +2481,40 @@ jobs:
           assert not pathlib.Path("ci-artifacts/ci-retest-from-manifest-wrong-manifest.json").exists()
           assert not pathlib.Path("ci-artifacts/scan-ci-retest-from-manifest-wrong.json").exists()
           print("CI retest-from-manifest verification + chained retest OK")
+          PY
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/ci-retest-from-manifest-manifest.json \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-verify.json
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/ci-retest-from-manifest-manifest.json \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --lineage-root ci-artifacts --json \
+            > ci-lineage-root-verify.json
+          set +e
+          AISEC_DEMO_SIGN_KEY='wrong-secret' aisec-eval verify-manifest \
+            ci-artifacts/ci-retest-from-manifest-manifest.json \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-wrong.json 2> ci-lineage-wrong.log
+          echo $? > ci-lineage-wrong.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          v = json.loads(pathlib.Path("ci-lineage-verify.json").read_text(encoding="utf-8"))
+          l = v["lineage"]
+          assert v["ok"] is True and l["enabled"] is True and l["checked"] == 2 and l["verified"] == 2, l
+          assert l["errors"] == [] and len(l["sources"]) == 2, l
+          assert [s["depth"] for s in l["sources"]] == [1, 2], l["sources"]
+          assert [s["role"] for s in l["sources"]] == ["retest", "baseline"], l["sources"]
+          assert all(s["ok"] is True for s in l["sources"]), l["sources"]
+          assert l["sources"][0]["resolved_manifest"] == str(pathlib.Path("ci-artifacts/ci-baseline-manifest-manifest.json").resolve()), l["sources"][0]
+          assert l["sources"][1]["resolved_manifest"] == str(pathlib.Path("ci-artifacts/ci-signed-manifest.json").resolve()), l["sources"][1]
+          r = json.loads(pathlib.Path("ci-lineage-root-verify.json").read_text(encoding="utf-8"))
+          assert r["ok"] is True and r["lineage"]["verified"] == 2 and r["lineage"]["root"].endswith("ci-artifacts"), r.get("lineage")
+          assert pathlib.Path("ci-lineage-wrong.rc").read_text().strip() == "1"
+          w = json.loads(pathlib.Path("ci-lineage-wrong.json").read_text(encoding="utf-8"))
+          assert w["ok"] is False and w["lineage"]["errors"], w.get("lineage")
+          print("verify-manifest lineage chain (2 levels, relocation, wrong key) OK")
           PY
           python - <<'PY'
           from pathlib import Path

@@ -143,7 +143,20 @@ def test_run_lock_released_when_holder_process_exits(tmp_path):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=5)
-    lock = RunLock(tmp_path, "scan", "child").acquire()
+    # Windows may return from process termination a few milliseconds before the
+    # kernel releases the terminated process's byte-range file lock. Poll
+    # briefly instead of racing the OS cleanup against an immediate acquire.
+    deadline = time.time() + 2.0
+    last_error = None
+    while True:
+        try:
+            lock = RunLock(tmp_path, "scan", "child").acquire()
+            break
+        except RunLockError as exc:
+            last_error = exc
+            if time.time() >= deadline:
+                raise
+            time.sleep(0.01)
     lock.release()
 
 

@@ -22,6 +22,7 @@ from .catalog import DEFAULT_CATALOG, CatalogError, catalog_fingerprint, catalog
 from .ci_config import CIConfigError, apply_ci_config
 from .detectors import DEFAULT_LEAK_PATTERNS, Detector
 from .diffing import diff_reports
+from .lineage import DEFAULT_LINEAGE_MAX_DEPTH, LINEAGE_MAX_DEPTH_LIMIT
 from .engine import CheckpointError, ScanEngine, build_tasks, normalize_shard, select_shard_tasks
 from .locking import RunLock, RunLockError
 from .merging import merge_reports
@@ -903,9 +904,39 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
     if artifact_root is not None and not artifact_root.is_dir():
         print(f"错误：--artifact-root 不是目录：{artifact_root}", file=sys.stderr)
         return 2
+    lineage_root = Path(args.lineage_root) if args.lineage_root else None
+    if lineage_root is not None and not args.check_lineage:
+        print("错误：--lineage-root 需要同时指定 --check-lineage", file=sys.stderr)
+        return 2
+    if args.require_lineage_signature and not args.check_lineage:
+        print("错误：--require-lineage-signature 需要同时指定 --check-lineage", file=sys.stderr)
+        return 2
+    if args.lineage_max_depth is not None and not args.check_lineage:
+        print("错误：--lineage-max-depth 需要同时指定 --check-lineage", file=sys.stderr)
+        return 2
+    if lineage_root is not None and not lineage_root.is_dir():
+        print(f"错误：--lineage-root 不是目录：{lineage_root}", file=sys.stderr)
+        return 2
+    lineage_max_depth = (
+        args.lineage_max_depth
+        if args.lineage_max_depth is not None
+        else DEFAULT_LINEAGE_MAX_DEPTH
+    )
+    if not (1 <= lineage_max_depth <= LINEAGE_MAX_DEPTH_LIMIT):
+        print(
+            f"错误：--lineage-max-depth 必须在 1..{LINEAGE_MAX_DEPTH_LIMIT} 之间",
+            file=sys.stderr,
+        )
+        return 2
     signing_key, error_code = _load_signing_key(args)
     if error_code is not None:
         return error_code
+    if args.require_lineage_signature and signing_key is None:
+        print(
+            "错误：--require-lineage-signature 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+            file=sys.stderr,
+        )
+        return 2
     try:
         report = verify_manifest(
             manifest_path,
@@ -914,6 +945,10 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
             allow_running=bool(args.allow_running),
             signing_key=signing_key,
             require_signature=bool(args.require_signature),
+            check_lineage=bool(args.check_lineage),
+            lineage_root=lineage_root,
+            require_lineage_signature=bool(args.require_lineage_signature),
+            lineage_max_depth=lineage_max_depth,
         )
     except OSError as exc:
         print(f"错误：无法读取 manifest：{manifest_path}: {exc}", file=sys.stderr)
@@ -928,9 +963,16 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
             sig_text = " 签名=verified"
         elif sig.get("present"):
             sig_text = " 签名=未验证"
+        lineage = report.get("lineage")
+        lineage_text = ""
+        if isinstance(lineage, dict):
+            lineage_text = (
+                f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
+            )
         print(
             f"校验通过：run_id={report['run_id']} status={report['status']} "
-            f"产物 {report['passed']}/{report['checked']}{sig_text} manifest={report['manifest']}"
+            f"产物 {report['passed']}/{report['checked']}{sig_text}{lineage_text} "
+            f"manifest={report['manifest']}"
         )
         for warning in report.get("warnings", []):
             print(f"警告：{warning}", file=sys.stderr)
@@ -945,6 +987,10 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
         print(f"- [manifest] {err}", file=sys.stderr)
     for err in report["artifact_errors"]:
         print(f"- [{err['kind']}] {err['location']}: {err['message']}", file=sys.stderr)
+    lineage = report.get("lineage")
+    if isinstance(lineage, dict):
+        for err in lineage.get("errors", []):
+            print(f"- [lineage] {err}", file=sys.stderr)
     return 1
 
 
@@ -1362,6 +1408,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="从该环境变量读取 HMAC 签名密钥并验证 manifest 签名")
     mp.add_argument("--require-signature", action="store_true",
                     help="要求 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
+    mp.add_argument("--check-lineage", action="store_true",
+                    help="递归校验 baseline_manifest/retest_manifest 引用的外部来源清单及其来源链")
+    mp.add_argument("--lineage-root", default=None, metavar="DIR",
+                    help="配合 --check-lineage：在指定目录下按相对路径/文件名查找重定位后的外部来源清单")
+    mp.add_argument("--require-lineage-signature", action="store_true",
+                    help="配合 --check-lineage：要求每个外部来源清单都带有有效 HMAC 签名")
+    mp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
+                    help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     mp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
     mp.set_defaults(func=cmd_verify_manifest)
 

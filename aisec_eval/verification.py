@@ -16,6 +16,13 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .lineage import (
+    DEFAULT_LINEAGE_MAX_DEPTH,
+    check_manifest_lineage,
+    lineage_report,
+    new_lineage_context,
+)
+
 MANIFEST_SCHEMA_VERSION = "1.0"
 MANIFEST_STATUSES = ("running", "passed", "failed", "interrupted")
 MANIFEST_FORMATS = ("json", "md", "html", "junit", "sarif")
@@ -506,17 +513,39 @@ def verify_manifest(
     allow_running: bool = False,
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
+    check_lineage: bool = False,
+    lineage_root: str | Path | None = None,
+    require_lineage_signature: bool = False,
+    lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    _lineage_ctx: dict[str, Any] | None = None,
+    _lineage_depth: int = 0,
+    _lineage_location_prefix: str = "",
 ) -> dict[str, Any]:
     """Verify a CI manifest and every artifact it references.
 
     Raises OSError when the manifest file cannot be read.  Malformed JSON,
     structural errors and integrity failures are reported with ``ok == False``
     so callers can print a machine-readable result.
+
+    With ``check_lineage=True`` the verifier also follows the external source
+    manifests referenced by ``baseline_manifest`` / ``retest_manifest`` (and
+    nested target manifests inside suite manifests), recursively validating
+    their hashes, artifacts, provenance fields and signatures.
     """
     manifest_path = Path(manifest_path)
     manifest_dir = manifest_path.resolve().parent
     root = Path(artifact_root).resolve() if artifact_root is not None else None
     raw = manifest_path.read_bytes()
+
+    lineage_ctx = _lineage_ctx
+    lineage_owner = False
+    if check_lineage and lineage_ctx is None:
+        ctx_root = Path(lineage_root).resolve() if lineage_root is not None else None
+        lineage_ctx = new_lineage_context(ctx_root, int(lineage_max_depth))
+        lineage_owner = True
+    lineage_local_err_start = len(lineage_ctx["errors"]) if lineage_ctx is not None else 0
+    lineage_depth = int(_lineage_depth)
+
     report: dict[str, Any] = {
         "ok": False,
         "manifest": str(manifest_path.resolve()),
@@ -545,13 +574,27 @@ def verify_manifest(
     manifest_errors: list[str] = report["manifest_errors"]
     artifact_errors: list[dict[str, Any]] = report["artifact_errors"]
 
+    def finish_ok(base_ok: bool) -> bool:
+        if lineage_ctx is None:
+            return bool(base_ok)
+        if lineage_owner:
+            report["lineage"] = lineage_report(lineage_ctx)
+            for warning in lineage_ctx["warnings"]:
+                if warning not in report["warnings"]:
+                    report["warnings"].append(warning)
+            return bool(base_ok and not lineage_ctx["errors"])
+        local_errors = lineage_ctx["errors"][lineage_local_err_start:]
+        return bool(base_ok and not local_errors)
+
     try:
         manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         manifest_errors.append(f"manifest JSON 无法解析：{exc}")
+        report["ok"] = finish_ok(False)
         return report
     if not isinstance(manifest, dict):
         manifest_errors.append("manifest 顶层必须是 JSON 对象")
+        report["ok"] = finish_ok(False)
         return report
 
     manifest_type = manifest.get("manifest_type", "ci")
@@ -747,8 +790,19 @@ def verify_manifest(
             _check_record,
             signing_key=signing_key,
             require_signature=require_signature,
+            check_lineage=bool(check_lineage),
+            lineage_root=(
+                lineage_ctx.get("root") if lineage_ctx is not None else lineage_root
+            ),
+            require_lineage_signature=bool(require_lineage_signature),
+            lineage_max_depth=int(lineage_max_depth),
+            _lineage_ctx=lineage_ctx,
+            _lineage_depth=lineage_depth,
+            _lineage_location_prefix=_lineage_location_prefix,
         )
-        report["ok"] = not manifest_errors and not artifact_errors and report["failed"] == 0
+        report["ok"] = finish_ok(
+            not manifest_errors and not artifact_errors and report["failed"] == 0
+        )
         return report
 
     # --- formats ------------------------------------------------------------
@@ -866,5 +920,24 @@ def verify_manifest(
     if isinstance(artifacts.get("diff"), dict):
         _check_record(artifacts["diff"], "artifacts.diff")
 
-    report["ok"] = not manifest_errors and not artifact_errors and report["failed"] == 0
+    if lineage_ctx is not None and manifest_type == "ci":
+        stack_key = (str(manifest_path.resolve()), report["manifest_sha256"])
+        lineage_ctx["stack"].append(stack_key)
+        try:
+            check_manifest_lineage(
+                manifest,
+                manifest_path,
+                manifest_dir,
+                signing_key=signing_key,
+                require_lineage_signature=bool(require_lineage_signature),
+                ctx=lineage_ctx,
+                depth=lineage_depth,
+                location_prefix=_lineage_location_prefix,
+            )
+        finally:
+            lineage_ctx["stack"].pop()
+
+    report["ok"] = finish_ok(
+        not manifest_errors and not artifact_errors and report["failed"] == 0
+    )
     return report

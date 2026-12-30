@@ -1,4 +1,4 @@
-# 外部复现指南（0.40.0）
+# 外部复现指南（0.41.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.40.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.40.0
+pip install ai_security_eval-0.41.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.41.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-040 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-040\Scripts\python.exe dist\ai_security_eval-0.40.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-041 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-041\Scripts\python.exe dist\ai_security_eval-0.41.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-040\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-041\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.40.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.41.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真与 0.40 的 CI 复测源清单验真
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真与 0.41 的 verify-manifest 来源链递归验真
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -252,19 +252,39 @@ skip_preflight: true
 
 判定口径：`--retest-from-manifest` 复用 `verify_manifest` 完整验真源 CI manifest/全部产物/可选 HMAC 签名，只接受 `manifest_type=ci` 且已完成的 `passed/0` 或 `failed/1`（包括选择性复测 partial manifest；拒绝 `failed/2`、`running`、`interrupted`、非 CI 文件、被篡改的 manifest/产物、错误密钥、未签名但开启 `--require-retest-signature`、缺失/为空密钥环境变量）；之后复核 `artifacts.merged` 唯一 `scan-<run_id>.json` 的 SHA-256 与 `merged.summary` 计数，校验 `baseline_identity` 兼容并选取 `VULNERABLE`/`ERROR` 任务（`--retest-verdicts` 可收窄为 `vulnerable` 或 `error`）。已验真合并报告原始字节会写入运行期临时快照传给 `scan --retest-from` 并在结束后清理，不进入输出目录；复测报告的 `baseline_sha256` 与当前 manifest 的 `retest_manifest.merged_sha256` 相等。`--retest-from-manifest` 与 `--retest-from`、`--labs/--owasp/--surface/--search/--baseline/--baseline-manifest` 互斥；`--retest-signing-key-env` 省略时复用 `--manifest-signing-key-env`，只提供复测源密钥时当前 manifest 不签名。当前 manifest 顶层写 `retest_from_manifest`、`retest_manifest`（与 `baseline_manifest` 相同的 11 字段溯源）与 `retest`，不写 `retest_from`/`baseline`/`baseline_manifest`/`artifacts.diff`；`--dry-run` 输出相同溯源且零请求；`verify-manifest` 校验 `retest_from_manifest`/`retest_manifest`/`retest` 成对与 `retest_manifest` 完整 schema/签名组合；suite 目标引用含这些字段的 CI 配置可实际运行并递归验真。
 
+### 来源链递归验真（0.41.0）
+
+接上面的 `ci-base-manifest.json` → `ci-retest-manifest.json` 链路（当前 manifest 记录 `retest_manifest` 指向已签名的外部 `ci-base-manifest.json`）：
+
+```bash
+# 4) 来源链递归验真：复核 ci-retest → ci-base 的外部来源清单/全部产物/HMAC 签名与 provenance
+export AISEC_LINEAGE_KEY="$AISEC_MANIFEST_KEY"
+aisec-eval verify-manifest reports/ci-retest-manifest.json \
+  --check-lineage --require-lineage-signature --signing-key-env AISEC_LINEAGE_KEY
+# 5) 来源目录迁移后用 --lineage-root 精确重定位（先 <root>/<stored> 再 <root>/<basename>）
+aisec-eval verify-manifest reports/ci-retest-manifest.json \
+  --check-lineage --require-lineage-signature --signing-key-env AISEC_LINEAGE_KEY \
+  --lineage-root /path/to/reports
+# 6) JSON 输出包含 lineage.checked/verified/sources 与每条来源的深度/路径/哈希/ok/errors
+aisec-eval verify-manifest reports/ci-retest-manifest.json \
+  --check-lineage --require-lineage-signature --signing-key-env AISEC_LINEAGE_KEY --json
+```
+
+期望结果：第 4 步文本输出含 `来源链=1/1`（或实际链路层数），退出 0；第 6 步 JSON 中 `lineage.enabled=true`、`lineage.checked==lineage.verified>=1`、`lineage.errors=[]`、`sources` 按根到叶排列且 `role=retest`/`depth=1`/`ok=true`。默认不带 `--check-lineage` 时不读取外部来源文件、输出无 `lineage` 字段；开启后任一层来源 manifest 或产物被篡改、来源缺失、provenance 字段不一致、循环引用、超过 `--lineage-max-depth`（默认 16，允许 1..32）或来源签名与密钥不匹配都会使校验失败退出 1；来源无签名且未开启 `--require-lineage-signature` 时允许通过，带签名但未提供 `--signing-key-env` 只产生 warning。`--lineage-root`/`--require-lineage-signature`/`--lineage-max-depth` 未配合 `--check-lineage`、`--require-lineage-signature` 缺少 `--signing-key-env`、`--lineage-root` 非目录或深度非法均退出 2。suite 嵌套目标 manifest 的来源链在传入 `--check-lineage` 时同样递归校验（对象自动开启），无需额外参数。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.40.0 .
-docker run --rm ai-security-eval:0.40.0 --version
-docker run --rm ai-security-eval:0.40.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.40.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.41.0 .
+docker run --rm ai-security-eval:0.41.0 --version
+docker run --rm ai-security-eval:0.41.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.41.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.40.0-py3-none-any.whl ai_security_eval-0.40.0.tar.gz
+sha256sum ai_security_eval-0.41.0-py3-none-any.whl ai_security_eval-0.41.0.tar.gz
 ```
 
-本版本（0.40.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.44 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.41.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.45 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

@@ -2780,6 +2780,13 @@ def verify_suite_payload(
     *,
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
+    check_lineage: bool = False,
+    lineage_root: str | Path | None = None,
+    require_lineage_signature: bool = False,
+    lineage_max_depth: int = 16,
+    _lineage_ctx: dict[str, Any] | None = None,
+    _lineage_depth: int = 0,
+    _lineage_location_prefix: str = "",
 ) -> None:
     """Validate suite-specific structure, nested manifests and aggregate math."""
     manifest_errors: list[str] = report["manifest_errors"]
@@ -3138,12 +3145,22 @@ def verify_suite_payload(
                     pass
                 else:
                     expected_status = status if status in ("passed", "failed", "interrupted") else None
+                    nested_prefix = (
+                        f"{_lineage_location_prefix}." if _lineage_location_prefix else ""
+                    ) + f"targets[{tid_label}].manifest"
                     try:
                         nested = verify_manifest(
                             resolved,
                             signing_key=signing_key,
                             require_signature=require_signature,
                             require_status=expected_status,
+                            check_lineage=bool(check_lineage),
+                            lineage_root=lineage_root,
+                            require_lineage_signature=bool(require_lineage_signature),
+                            lineage_max_depth=int(lineage_max_depth),
+                            _lineage_ctx=_lineage_ctx,
+                            _lineage_depth=_lineage_depth,
+                            _lineage_location_prefix=nested_prefix,
                         )
                     except OSError as exc:
                         merr(f"{loc} 目标 manifest 无法读取：{exc}")
