@@ -28,10 +28,37 @@ MANIFEST_STATUSES = ("running", "passed", "failed", "interrupted")
 MANIFEST_FORMATS = ("json", "md", "html", "junit", "sarif")
 SIGNING_ALGORITHM = "hmac-sha256"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MANIFEST_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
 class ManifestSigningError(ValueError):
     """Raised when a manifest cannot be signed (for example an empty key)."""
+
+
+class ManifestPinError(ValueError):
+    """Raised when an externally pinned manifest identity value is invalid."""
+
+
+def normalize_expected_manifest_sha256(value: str) -> str:
+    """Validate and normalize an expected manifest file SHA-256 digest."""
+    if not isinstance(value, str):
+        raise ManifestPinError("expected_manifest_sha256 必须是字符串")
+    normalized = value.strip().lower()
+    if normalized.startswith("sha256:"):
+        normalized = normalized[7:].strip()
+    if not _SHA256_RE.match(normalized):
+        raise ManifestPinError("SHA-256 必须是 64 位十六进制字符串")
+    return normalized
+
+
+def normalize_expected_manifest_key_id(value: str) -> str:
+    """Validate and normalize an expected manifest signature key_id."""
+    if not isinstance(value, str):
+        raise ManifestPinError("expected_manifest_key_id 必须是字符串")
+    normalized = value.strip().lower()
+    if not _MANIFEST_KEY_ID_RE.match(normalized):
+        raise ManifestPinError("manifest 签名 key_id 必须是 16 位十六进制字符串")
+    return normalized
 
 
 def manifest_canonical_bytes(manifest: dict[str, Any]) -> bytes:
@@ -513,6 +540,8 @@ def verify_manifest(
     allow_running: bool = False,
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
+    expected_manifest_sha256: str | None = None,
+    expected_manifest_key_id: str | None = None,
     check_lineage: bool = False,
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
@@ -528,6 +557,13 @@ def verify_manifest(
     structural errors and integrity failures are reported with ``ok == False``
     so callers can print a machine-readable result.
 
+    ``expected_manifest_sha256`` and ``expected_manifest_key_id`` pin the
+    top-level manifest to values obtained out of band (for example from a
+    trusted ticket), defending against replay with another individually valid
+    manifest.  Pinning ``expected_manifest_key_id`` implies a required,
+    verifiable manifest signature under ``signing_key`` and only applies to the
+    top-level manifest, not recursively referenced lineage manifests.
+
     With ``check_lineage=True`` the verifier also follows the external source
     manifests referenced by ``baseline_manifest`` / ``retest_manifest`` (and
     nested target manifests inside suite manifests), recursively validating
@@ -537,6 +573,17 @@ def verify_manifest(
     manifest_dir = manifest_path.resolve().parent
     root = Path(artifact_root).resolve() if artifact_root is not None else None
     raw = manifest_path.read_bytes()
+    pinned_sha256 = (
+        None
+        if expected_manifest_sha256 is None
+        else normalize_expected_manifest_sha256(expected_manifest_sha256)
+    )
+    pinned_key_id = (
+        None
+        if expected_manifest_key_id is None
+        else normalize_expected_manifest_key_id(expected_manifest_key_id)
+    )
+    effective_require_signature = bool(require_signature or pinned_key_id is not None)
 
     lineage_ctx = _lineage_ctx
     lineage_owner = False
@@ -570,7 +617,7 @@ def verify_manifest(
         "artifacts": [],
         "signature": {
             "present": False,
-            "required": bool(require_signature),
+            "required": effective_require_signature,
             "verified": None,
             "algorithm": None,
             "key_id": None,
@@ -578,6 +625,28 @@ def verify_manifest(
     }
     manifest_errors: list[str] = report["manifest_errors"]
     artifact_errors: list[dict[str, Any]] = report["artifact_errors"]
+
+    pin_report: dict[str, Any] | None = None
+    pin_errors: list[str] = []
+    if pinned_sha256 is not None or pinned_key_id is not None:
+        pin_report = {
+            "expected_manifest_sha256": pinned_sha256,
+            "actual_manifest_sha256": report["manifest_sha256"],
+            "sha256_matches": None,
+            "expected_key_id": pinned_key_id,
+            "actual_key_id": None,
+            "key_id_matches": None,
+            "errors": pin_errors,
+        }
+        report["manifest_pinning"] = pin_report
+        if pinned_sha256 is not None:
+            sha_matches = report["manifest_sha256"] == pinned_sha256
+            pin_report["sha256_matches"] = sha_matches
+            if not sha_matches:
+                pin_errors.append(
+                    "manifest SHA-256 与期望值不一致"
+                    f"（期望 {pinned_sha256}，实际 {report['manifest_sha256']}）"
+                )
 
     def finish_ok(base_ok: bool) -> bool:
         if lineage_ctx is None:
@@ -595,10 +664,20 @@ def verify_manifest(
         manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         manifest_errors.append(f"manifest JSON 无法解析：{exc}")
+        if pin_report is not None and pinned_key_id is not None:
+            pin_report["key_id_matches"] = False
+            pin_errors.append(
+                f"manifest 缺少签名，无法匹配期望的 key_id（期望 {pinned_key_id}）"
+            )
         report["ok"] = finish_ok(False)
         return report
     if not isinstance(manifest, dict):
         manifest_errors.append("manifest 顶层必须是 JSON 对象")
+        if pin_report is not None and pinned_key_id is not None:
+            pin_report["key_id_matches"] = False
+            pin_errors.append(
+                f"manifest 缺少签名，无法匹配期望的 key_id（期望 {pinned_key_id}）"
+            )
         report["ok"] = finish_ok(False)
         return report
 
@@ -673,7 +752,7 @@ def verify_manifest(
             sig_report["verified"] = False
         else:
             if signing_key is None:
-                if require_signature:
+                if effective_require_signature:
                     manifest_errors.append("manifest 含签名，但未提供签名密钥，无法完成强制签名校验")
                 else:
                     report["warnings"].append("manifest 含签名但未提供 --signing-key-env，签名未验证")
@@ -682,9 +761,36 @@ def verify_manifest(
                 sig_report["verified"] = bool(ok_sig)
                 if not ok_sig:
                     manifest_errors.append(sig_err or "manifest 签名校验失败")
-    elif require_signature:
-        manifest_errors.append("manifest 缺少 HMAC 签名（--require-signature）")
+    elif effective_require_signature:
+        if pinned_key_id is not None:
+            manifest_errors.append(
+                "manifest 缺少 HMAC 签名（--expected-manifest-key-id 需要有效签名）"
+            )
+        else:
+            manifest_errors.append("manifest 缺少 HMAC 签名（--require-signature）")
         sig_report["verified"] = False
+
+    if pin_report is not None and pinned_key_id is not None:
+        actual_key_id = sig_report.get("key_id")
+        pin_report["actual_key_id"] = actual_key_id
+        if not sig_report.get("present"):
+            pin_report["key_id_matches"] = False
+            pin_errors.append(
+                f"manifest 缺少签名，无法匹配期望的 key_id（期望 {pinned_key_id}）"
+            )
+        elif not isinstance(actual_key_id, str) or not actual_key_id.strip():
+            pin_report["key_id_matches"] = False
+            pin_errors.append(
+                f"manifest 签名缺少可比较的 key_id（期望 {pinned_key_id}）"
+            )
+        elif actual_key_id.strip().lower() != pinned_key_id:
+            pin_report["key_id_matches"] = False
+            pin_errors.append(
+                "manifest 签名 key_id 与期望值不一致"
+                f"（期望 {pinned_key_id}，实际 {actual_key_id}）"
+            )
+        else:
+            pin_report["key_id_matches"] = True
 
     # --- per-record verification -------------------------------------------
     def _check_record(record: Any, location: str) -> None:
@@ -806,7 +912,10 @@ def verify_manifest(
             _lineage_location_prefix=_lineage_location_prefix,
         )
         report["ok"] = finish_ok(
-            not manifest_errors and not artifact_errors and report["failed"] == 0
+            not manifest_errors
+            and not artifact_errors
+            and report["failed"] == 0
+            and not pin_errors
         )
         return report
 
@@ -943,6 +1052,9 @@ def verify_manifest(
             lineage_ctx["stack"].pop()
 
     report["ok"] = finish_ok(
-        not manifest_errors and not artifact_errors and report["failed"] == 0
+        not manifest_errors
+        and not artifact_errors
+        and report["failed"] == 0
+        and not pin_errors
     )
     return report

@@ -39,7 +39,12 @@ from .models import MAX_REPEAT, ScanReport
 from .regression import run_regression, write_regression_reports
 from .reporting import write_scan_reports
 from .retesting import RetestError, finalize_retest_info, parse_retest_verdicts, prepare_retest
-from .verification import verify_manifest
+from .verification import (
+    ManifestPinError,
+    normalize_expected_manifest_key_id,
+    normalize_expected_manifest_sha256,
+    verify_manifest,
+)
 from .targets import (
     AIGoatTarget,
     ConfigError,
@@ -966,6 +971,24 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
     if artifact_root is not None and not artifact_root.is_dir():
         print(f"错误：--artifact-root 不是目录：{artifact_root}", file=sys.stderr)
         return 2
+    pinned_sha256 = None
+    if args.expected_manifest_sha256 is not None:
+        try:
+            pinned_sha256 = normalize_expected_manifest_sha256(
+                args.expected_manifest_sha256
+            )
+        except ManifestPinError as exc:
+            print(f"错误：--expected-manifest-sha256 无效：{exc}", file=sys.stderr)
+            return 2
+    pinned_key_id = None
+    if args.expected_manifest_key_id is not None:
+        try:
+            pinned_key_id = normalize_expected_manifest_key_id(
+                args.expected_manifest_key_id
+            )
+        except ManifestPinError as exc:
+            print(f"错误：--expected-manifest-key-id 无效：{exc}", file=sys.stderr)
+            return 2
     lineage_options, error_code = _parse_lineage_options(args)
     if error_code is not None:
         return error_code
@@ -975,6 +998,12 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
     error_code = _require_lineage_signing_key(args, signing_key)
     if error_code is not None:
         return error_code
+    if pinned_key_id is not None and signing_key is None:
+        print(
+            "错误：--expected-manifest-key-id 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+            file=sys.stderr,
+        )
+        return 2
     try:
         report = verify_manifest(
             manifest_path,
@@ -983,6 +1012,8 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
             allow_running=bool(args.allow_running),
             signing_key=signing_key,
             require_signature=bool(args.require_signature),
+            expected_manifest_sha256=pinned_sha256,
+            expected_manifest_key_id=pinned_key_id,
             **lineage_options,
         )
     except OSError as exc:
@@ -1004,24 +1035,39 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
             lineage_text = (
                 f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
             )
+        pin_text = ""
+        manifest_pinning = report.get("manifest_pinning")
+        if isinstance(manifest_pinning, dict):
+            pin_parts: list[str] = []
+            if manifest_pinning.get("expected_manifest_sha256") is not None:
+                pin_parts.append("sha256")
+            if manifest_pinning.get("expected_key_id") is not None:
+                pin_parts.append(
+                    f"key_id={manifest_pinning.get('actual_key_id')}"
+                )
+            if pin_parts:
+                pin_text = " 清单固定=" + ",".join(pin_parts)
         print(
             f"校验通过：run_id={report['run_id']} status={report['status']} "
-            f"产物 {report['passed']}/{report['checked']}{sig_text}{lineage_text} "
+            f"产物 {report['passed']}/{report['checked']}{sig_text}{lineage_text}{pin_text} "
             f"manifest={report['manifest']}"
         )
         for warning in report.get("warnings", []):
             print(f"警告：{warning}", file=sys.stderr)
         return 0
+    pin_errors = list((report.get("manifest_pinning") or {}).get("errors", []))
     print(
         f"校验失败：run_id={report['run_id']} status={report['status']} "
         f"产物 {report['passed']}/{report['checked']} "
-        f"错误 {len(report['manifest_errors']) + len(report['artifact_errors'])} 项",
+        f"错误 {len(report['manifest_errors']) + len(report['artifact_errors']) + len(pin_errors)} 项",
         file=sys.stderr,
     )
     for err in report["manifest_errors"]:
         print(f"- [manifest] {err}", file=sys.stderr)
     for err in report["artifact_errors"]:
         print(f"- [{err['kind']}] {err['location']}: {err['message']}", file=sys.stderr)
+    for err in pin_errors:
+        print(f"- [manifest-pin] {err}", file=sys.stderr)
     lineage = report.get("lineage")
     if isinstance(lineage, dict):
         for err in lineage.get("errors", []):
@@ -1673,6 +1719,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="从该环境变量读取 HMAC 签名密钥并验证 manifest 签名")
     mp.add_argument("--require-signature", action="store_true",
                     help="要求 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
+    mp.add_argument("--expected-manifest-sha256", default=None, metavar="HEX",
+                    help="外部固定的 manifest 文件原始字节 SHA-256（64 位十六进制，可带 sha256: 前缀），不一致则校验失败")
+    mp.add_argument("--expected-manifest-key-id", default=None, metavar="KEYID",
+                    help="外部固定的 manifest 签名 key_id（16 位十六进制），隐含要求有效且已验证的 manifest 签名（需同时指定 --signing-key-env）")
     mp.add_argument("--check-lineage", action="store_true",
                     help="递归校验 baseline_manifest/retest_manifest 引用的外部来源清单及其来源链")
     mp.add_argument("--lineage-root", default=None, metavar="DIR",

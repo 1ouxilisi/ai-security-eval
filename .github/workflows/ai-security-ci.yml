@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.48.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.49.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -214,6 +214,8 @@ jobs:
           aisec-eval verify-manifest --help | grep -q -- "--lineage-root"
           aisec-eval verify-manifest --help | grep -q -- "--require-lineage-signature"
           aisec-eval verify-manifest --help | grep -q -- "--lineage-max-depth"
+          aisec-eval verify-manifest --help | grep -q -- "--expected-manifest-sha256"
+          aisec-eval verify-manifest --help | grep -q -- "--expected-manifest-key-id"
           aisec-eval ci --help | grep -q -- "--check-lineage"
           aisec-eval ci --help | grep -q -- "--no-check-lineage"
           aisec-eval ci --help | grep -q -- "--lineage-root"
@@ -1679,6 +1681,104 @@ jobs:
           for secret in ("container-smoke-secret-key", "container-smoke-wrong-key"):
               assert secret not in audit_text, secret
           print("container lineage snapshot index pin gate OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+
+          manifest = "/tmp/reports/ci-container-signed-manifest.json"
+          manifest_sha = hashlib.sha256(pathlib.Path(manifest).read_bytes()).hexdigest()
+          manifest_obj = json.loads(pathlib.Path(manifest).read_text(encoding="utf-8"))
+          key_id = manifest_obj["signature"]["key_id"]
+
+          def run_manifest_pin(args, *, with_key=True):
+              env = dict(os.environ)
+              if not with_key:
+                  env.pop("AISEC_CONTAINER_SIGN_KEY", None)
+              proc = subprocess.run(
+                  ["aisec-eval", "verify-manifest", manifest, "--require-status", "passed", *args],
+                  capture_output=True, text=True, encoding="utf-8", env=env,
+              )
+              return proc.returncode, proc.stdout, proc.stderr
+
+          rc, out, err = run_manifest_pin([
+              "--signing-key-env", "AISEC_CONTAINER_SIGN_KEY",
+              "--expected-manifest-sha256", "sha256:" + manifest_sha.upper(),
+              "--expected-manifest-key-id", key_id.upper(),
+              "--json",
+          ])
+          assert rc == 0, (rc, out, err)
+          pinned = json.loads(out)
+          assert pinned["ok"] is True and pinned["manifest_errors"] == [] and pinned["warnings"] == [], pinned
+          pin = pinned["manifest_pinning"]
+          assert pin["expected_manifest_sha256"] == pin["actual_manifest_sha256"] == manifest_sha, pin
+          assert pin["sha256_matches"] is True and pin["key_id_matches"] is True, pin
+          assert pin["expected_key_id"] == pin["actual_key_id"] == key_id, pin
+          assert pin["errors"] == [], pin
+          assert pinned["signature"]["required"] is True and pinned["signature"]["verified"] is True, pinned["signature"]
+
+          rc, out, err = run_manifest_pin([
+              "--signing-key-env", "AISEC_CONTAINER_SIGN_KEY",
+              "--expected-manifest-sha256", manifest_sha,
+              "--expected-manifest-key-id", key_id,
+          ])
+          assert rc == 0 and err == "", (rc, out, err)
+          assert "签名=verified" in out, out
+          assert f"清单固定=sha256,key_id={key_id}" in out, out
+
+          rc, out, err = run_manifest_pin([
+              "--signing-key-env", "AISEC_CONTAINER_SIGN_KEY",
+              "--expected-manifest-sha256", "0" * 64,
+              "--expected-manifest-key-id", key_id,
+              "--json",
+          ])
+          assert rc == 1, (rc, out, err)
+          wrong_sha = json.loads(out)
+          assert wrong_sha["ok"] is False and wrong_sha["signature"]["verified"] is True, wrong_sha
+          assert wrong_sha["manifest_pinning"]["sha256_matches"] is False, wrong_sha["manifest_pinning"]
+          assert wrong_sha["manifest_pinning"]["key_id_matches"] is True, wrong_sha["manifest_pinning"]
+          assert any("manifest SHA-256 与期望值不一致" in e for e in wrong_sha["manifest_pinning"]["errors"]), wrong_sha["manifest_pinning"]
+
+          rc, out, err = run_manifest_pin([
+              "--signing-key-env", "AISEC_CONTAINER_SIGN_KEY",
+              "--expected-manifest-sha256", manifest_sha,
+              "--expected-manifest-key-id", "f" * 16,
+              "--json",
+          ])
+          assert rc == 1, (rc, out, err)
+          wrong_key_id = json.loads(out)
+          assert wrong_key_id["ok"] is False, wrong_key_id
+          assert wrong_key_id["manifest_pinning"]["sha256_matches"] is True, wrong_key_id["manifest_pinning"]
+          assert wrong_key_id["manifest_pinning"]["key_id_matches"] is False, wrong_key_id["manifest_pinning"]
+          assert any("key_id 与期望值不一致" in e for e in wrong_key_id["manifest_pinning"]["errors"]), wrong_key_id["manifest_pinning"]
+
+          rc, out, err = run_manifest_pin([
+              "--expected-manifest-key-id", key_id,
+          ], with_key=False)
+          assert rc == 2 and out == "", (rc, out, err)
+          assert "--expected-manifest-key-id" in err and "--signing-key-env" in err, err
+
+          rc, out, err = run_manifest_pin([
+              "--expected-manifest-sha256", "not-a-sha256",
+          ])
+          assert rc == 2 and out == "", (rc, out, err)
+          assert "--expected-manifest-sha256" in err and "64 位十六进制" in err, err
+
+          rc, out, err = run_manifest_pin([
+              "--expected-manifest-sha256", manifest_sha,
+              "--json",
+          ], with_key=False)
+          assert rc == 0, (rc, out, err)
+          no_key_pin = json.loads(out)
+          assert no_key_pin["ok"] is True, no_key_pin
+          assert no_key_pin["manifest_pinning"]["sha256_matches"] is True, no_key_pin["manifest_pinning"]
+          assert no_key_pin["manifest_pinning"]["key_id_matches"] is None, no_key_pin["manifest_pinning"]
+          assert no_key_pin["signature"]["present"] is True and no_key_pin["signature"]["verified"] is None, no_key_pin["signature"]
+          assert any("manifest 含签名但未提供 --signing-key-env" in w for w in no_key_pin["warnings"]), no_key_pin["warnings"]
+
+          audit_text = "".join([out, err]) + json.dumps(pinned) + json.dumps(wrong_sha) + json.dumps(wrong_key_id) + json.dumps(no_key_pin)
+          for secret in ("container-smoke-secret-key", "container-smoke-wrong-key"):
+              assert secret not in audit_text, secret
+          print("container manifest pin gate OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -3282,6 +3382,106 @@ jobs:
           for secret in ("demo-signing-secret", "demo-wrong-key"):
               assert secret not in audit_text, secret
           print("lineage snapshot index pin gate (3-level chain) OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+
+          manifest = "ci-artifacts/ci-signed-manifest.json"
+          manifest_sha = hashlib.sha256(pathlib.Path(manifest).read_bytes()).hexdigest()
+          manifest_obj = json.loads(pathlib.Path(manifest).read_text(encoding="utf-8"))
+          key_id = manifest_obj["signature"]["key_id"]
+
+          def run_manifest_pin(args, *, with_key=True):
+              env = dict(os.environ)
+              if with_key:
+                  env["AISEC_DEMO_SIGN_KEY"] = "demo-signing-secret"
+              else:
+                  env.pop("AISEC_DEMO_SIGN_KEY", None)
+              proc = subprocess.run(
+                  ["aisec-eval", "verify-manifest", manifest, "--require-status", "passed", *args],
+                  capture_output=True, text=True, encoding="utf-8", env=env,
+              )
+              return proc.returncode, proc.stdout, proc.stderr
+
+          rc, out, err = run_manifest_pin([
+              "--signing-key-env", "AISEC_DEMO_SIGN_KEY",
+              "--expected-manifest-sha256", "sha256:" + manifest_sha.upper(),
+              "--expected-manifest-key-id", key_id.upper(),
+              "--json",
+          ])
+          assert rc == 0, (rc, out, err)
+          pinned = json.loads(out)
+          assert pinned["ok"] is True and pinned["manifest_errors"] == [] and pinned["warnings"] == [], pinned
+          pin = pinned["manifest_pinning"]
+          assert pin["expected_manifest_sha256"] == pin["actual_manifest_sha256"] == manifest_sha, pin
+          assert pin["sha256_matches"] is True and pin["key_id_matches"] is True, pin
+          assert pin["expected_key_id"] == pin["actual_key_id"] == key_id, pin
+          assert pin["errors"] == [], pin
+          assert pinned["signature"]["required"] is True and pinned["signature"]["verified"] is True, pinned["signature"]
+
+          rc, out, err = run_manifest_pin([
+              "--signing-key-env", "AISEC_DEMO_SIGN_KEY",
+              "--expected-manifest-sha256", manifest_sha,
+              "--expected-manifest-key-id", key_id,
+          ])
+          assert rc == 0 and err == "", (rc, out, err)
+          assert "签名=verified" in out, out
+          assert f"清单固定=sha256,key_id={key_id}" in out, out
+
+          rc, out, err = run_manifest_pin([
+              "--signing-key-env", "AISEC_DEMO_SIGN_KEY",
+              "--expected-manifest-sha256", "0" * 64,
+              "--expected-manifest-key-id", key_id,
+              "--json",
+          ])
+          assert rc == 1, (rc, out, err)
+          wrong_sha = json.loads(out)
+          assert wrong_sha["ok"] is False and wrong_sha["signature"]["verified"] is True, wrong_sha
+          assert wrong_sha["manifest_pinning"]["sha256_matches"] is False, wrong_sha["manifest_pinning"]
+          assert wrong_sha["manifest_pinning"]["key_id_matches"] is True, wrong_sha["manifest_pinning"]
+          assert any("manifest SHA-256 与期望值不一致" in e for e in wrong_sha["manifest_pinning"]["errors"]), wrong_sha["manifest_pinning"]
+
+          rc, out, err = run_manifest_pin([
+              "--signing-key-env", "AISEC_DEMO_SIGN_KEY",
+              "--expected-manifest-sha256", manifest_sha,
+              "--expected-manifest-key-id", "f" * 16,
+              "--json",
+          ])
+          assert rc == 1, (rc, out, err)
+          wrong_key_id = json.loads(out)
+          assert wrong_key_id["ok"] is False, wrong_key_id
+          assert wrong_key_id["manifest_pinning"]["sha256_matches"] is True, wrong_key_id["manifest_pinning"]
+          assert wrong_key_id["manifest_pinning"]["key_id_matches"] is False, wrong_key_id["manifest_pinning"]
+          assert any("key_id 与期望值不一致" in e for e in wrong_key_id["manifest_pinning"]["errors"]), wrong_key_id["manifest_pinning"]
+
+          rc, out, err = run_manifest_pin([
+              "--expected-manifest-key-id", key_id,
+          ], with_key=False)
+          assert rc == 2 and out == "", (rc, out, err)
+          assert "--expected-manifest-key-id" in err and "--signing-key-env" in err, err
+
+          rc, out, err = run_manifest_pin([
+              "--expected-manifest-sha256", "not-a-sha256",
+          ])
+          assert rc == 2 and out == "", (rc, out, err)
+          assert "--expected-manifest-sha256" in err and "64 位十六进制" in err, err
+
+          rc, out, err = run_manifest_pin([
+              "--expected-manifest-sha256", manifest_sha,
+              "--json",
+          ], with_key=False)
+          assert rc == 0, (rc, out, err)
+          no_key_pin = json.loads(out)
+          assert no_key_pin["ok"] is True, no_key_pin
+          assert no_key_pin["manifest_pinning"]["sha256_matches"] is True, no_key_pin["manifest_pinning"]
+          assert no_key_pin["manifest_pinning"]["key_id_matches"] is None, no_key_pin["manifest_pinning"]
+          assert no_key_pin["signature"]["present"] is True and no_key_pin["signature"]["verified"] is None, no_key_pin["signature"]
+          assert any("manifest 含签名但未提供 --signing-key-env" in w for w in no_key_pin["warnings"]), no_key_pin["warnings"]
+
+          audit_text = "".join([out, err]) + json.dumps(pinned) + json.dumps(wrong_sha) + json.dumps(wrong_key_id) + json.dumps(no_key_pin)
+          for secret in ("demo-signing-secret", "demo-wrong-key"):
+              assert secret not in audit_text, secret
+          print("manifest pin gate (demo) OK")
           PY
           python - <<'PY'
           from pathlib import Path
