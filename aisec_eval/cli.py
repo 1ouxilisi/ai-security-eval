@@ -1132,6 +1132,24 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
     lineage_options, error_code = _parse_lineage_options(args)
     if error_code is not None:
         return error_code
+    extract_lineage_path = None
+    if args.extract_lineage is not None:
+        if not args.extract_lineage.strip():
+            print("错误：--extract-lineage 目录不能为空", file=sys.stderr)
+            return 2
+        if not args.check_lineage:
+            print("错误：--extract-lineage 需要同时指定 --check-lineage", file=sys.stderr)
+            return 2
+        if args.lineage_root is not None:
+            print("错误：--extract-lineage 不能与 --lineage-root 同时指定", file=sys.stderr)
+            return 2
+        extract_lineage_path = Path(args.extract_lineage)
+        if extract_lineage_path.exists() or extract_lineage_path.is_symlink():
+            print(
+                f"错误：--extract-lineage 目标已存在：{extract_lineage_path}",
+                file=sys.stderr,
+            )
+            return 2
     signing_key, error_code = _load_signing_key(args)
     if error_code is not None:
         return error_code
@@ -1147,8 +1165,12 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
             signing_key=signing_key,
             require_signature=bool(args.require_signature),
             max_uncompressed_bytes=args.max_bundle_bytes,
+            extract_lineage=extract_lineage_path,
             **lineage_options,
         )
+    except BundleError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
     except OSError as exc:
         print(f"错误：无法读取 bundle：{bundle_path}: {exc}", file=sys.stderr)
         return 2
@@ -1176,10 +1198,17 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
             snapshot_text = (
                 " 来源链快照=已使用" if snapshot.get("used") is True else " 来源链快照=未使用"
             )
+        extracted = report.get("lineage_extracted")
+        extracted_text = ""
+        if isinstance(extracted, dict):
+            extracted_text = (
+                f" 已导出内嵌来源链={extracted.get('source_count', 0)}"
+                f" 目录={extracted.get('directory')}"
+            )
         print(
             f"bundle 校验通过：run_id={report['run_id']} status={report['status']} "
             f"条目={report['entry_count']} 产物={report['passed']}/{report['checked']}"
-            f"{sig_text}{lineage_text}{snapshot_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
+            f"{sig_text}{lineage_text}{snapshot_text}{extracted_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
         )
         return 0
     manifest_report = report.get("manifest") or {}
@@ -1191,6 +1220,7 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         + len(manifest_report.get("manifest_errors", []))
         + len(manifest_report.get("artifact_errors", []))
         + (len(lineage.get("errors", [])) if isinstance(lineage, dict) else 0)
+        + len(report.get("lineage_extract_errors", []))
     )
     print(
         f"bundle 校验失败：run_id={report.get('run_id')} status={report.get('status')} "
@@ -1206,6 +1236,8 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
     if isinstance(lineage, dict):
         for err in lineage.get("errors", []):
             print(f"- [lineage] {err}", file=sys.stderr)
+    for err in report.get("lineage_extract_errors", []):
+        print(f"- [lineage-extract] {err}", file=sys.stderr)
     return 1
 
 
@@ -1559,6 +1591,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="配合 --check-lineage：要求每个外部来源清单都带有有效 HMAC 签名（复用 --signing-key-env）")
     vbp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
                      help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
+    vbp.add_argument("--extract-lineage", default=None, metavar="DIR",
+                     help="配合 --check-lineage：验证通过后把内嵌来源链快照导出到新目录 DIR（需同时使用内嵌快照且不能指定 --lineage-root；该目录可直接作为 --lineage-root 快照根复用）")
     vbp.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES,
                      help=f"解压后内容大小上限字节数（默认 {DEFAULT_MAX_BUNDLE_BYTES}）")
     vbp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")

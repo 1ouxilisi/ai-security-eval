@@ -1,4 +1,4 @@
-# 外部复现指南（0.44.0）
+# 外部复现指南（0.45.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.44.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.44.0
+pip install ai_security_eval-0.45.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.45.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-044 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-044\Scripts\python.exe dist\ai_security_eval-0.44.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-045 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-045\Scripts\python.exe dist\ai_security_eval-0.45.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-044\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-045\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.44.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.45.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -357,19 +357,45 @@ aisec-eval verify-bundle reports/ci-retest-embedded-bundle.zip \
 
 期望结果：第 12 步 JSON `ok=true`、`lineage_snapshot={embedded:true, schema_version:"aisec-lineage-snapshot/1", source_count:N, file_count:M}`，归档新增确定性索引 `lineage-snapshot.json` 与 `lineage/sources/NNNN/manifest.json`（以及每个来源的全部相对路径产物），文本成功输出追加 `内嵌来源链=M`；第 13 步在原始来源目录不可读时仍返回 `ok=true`、`lineage_snapshot.used=true`、`lineage_snapshot.present=true`，`lineage.sources` 的 `resolved_manifest` 为 `...zip!lineage/sources/NNNN/manifest.json` 虚拟路径且 `verified==checked`，报告顶层与内嵌 `manifest` 的 `lineage` 一致；第 14 步显式 `--lineage-root` 覆盖快照（`used=false`，来源改从外部目录解析）。未传 `--check-lineage` 时仍对存在的内嵌快照做结构/条目/SHA-256 校验但 `used=false`；篡改内嵌来源产物/manifest、伪造索引角色或 SHA-256、归档多出未声明 `lineage/` 条目、根产物名占用 `lineage-snapshot.json` 或 `lineage/` 前缀均 fail-closed（`ok=false`，CLI 退出 1）；`--embed-lineage` 未配合 `--check-lineage` 退出 2；不传 `--embed-lineage` 时 bundle 字节、报告字段与退出码与 0.43 完全一致。快照属于本地文件完整性/共享 HMAC 信任模型，离线使用快照时不会回落到仍可能存在的原始外部路径。
 
+### 导出内嵌来源链快照并作为快照根复用（0.45.0）
+
+接第 12 步生成的内嵌来源链 bundle，验证后把内嵌 `lineage-snapshot.json` 与 `lineage/sources/NNNN/...` 导出成独立目录，删除原外部来源目录后仍可用于 `verify-manifest` / `ci` / `bundle` / `verify-bundle` 的 `--lineage-root`：
+
+```bash
+# 15) 验真内嵌来源链 bundle 并把快照导出到不存在的目录（失败/已存在不留半成品）
+aisec-eval verify-bundle reports/ci-retest-embedded-bundle.zip \
+  --require-status passed --check-lineage --require-lineage-signature \
+  --signing-key-env AISEC_LINEAGE_KEY \
+  --extract-lineage reports/ci-retest-lineage-exported --json
+
+# 16) 删除/移走原外部来源目录后，用导出目录作为快照根离线验真根 manifest 的来源链
+aisec-eval verify-manifest reports/ci-retest-manifest.json \
+  --require-status passed --check-lineage \
+  --lineage-root reports/ci-retest-lineage-exported --json
+
+# 17) 导出快照根也可重新打包并内嵌来源链
+aisec-eval bundle reports/ci-retest-manifest.json \
+  --output reports/ci-retest-rebundled.zip \
+  --check-lineage --lineage-root reports/ci-retest-lineage-exported \
+  --embed-lineage --require-lineage-signature \
+  --signing-key-env AISEC_LINEAGE_KEY --json
+```
+
+期望结果：第 15 步 JSON `ok=true`、`lineage_snapshot.used=true`、`lineage_extracted={directory:"<abs>", source_count:N, file_count:M, index_file:"<abs>/lineage-snapshot.json"}`，文本成功输出追加 `已导出内嵌来源链=N 目录=<abs>`，导出目录与归档内 `lineage-snapshot.json`/`lineage/sources/...` 字节一致且无额外文件；第 16 步 `ok=true`、`lineage.root_snapshot=true`、`checked==verified`，全部 `resolved_manifest` 指向导出目录内 `lineage/sources/NNNN/manifest.json`，缺失来源时明确报 `来源链快照目录缺少来源清单（manifest_sha256=...）` 且不回退普通目录探测；第 17 步 `bundle` 从导出快照根验真并重新内嵌成功。篡改导出目录的来源产物/manifest、伪造/损坏 `lineage-snapshot.json`、`lineage/` 下多出未声明文件、缺少声明文件或符号链接均 fail-closed（`ok=false` 退出 1）；`--extract-lineage` 未配合 `--check-lineage`、与 `--lineage-root` 同用、目录为空或目标已存在退出 2；归档无可用内嵌快照时即使 bundle 验真通过也不导出，报告 `lineage_extract_errors` 且 stderr 追加 `- [lineage-extract] ...`、退出 1；不传 `--extract-lineage` 时 `verify-bundle` 输出与退出码与 0.44 完全一致。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.44.0 .
-docker run --rm ai-security-eval:0.44.0 --version
-docker run --rm ai-security-eval:0.44.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.44.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.45.0 .
+docker run --rm ai-security-eval:0.45.0 --version
+docker run --rm ai-security-eval:0.45.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.45.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.44.0-py3-none-any.whl ai_security_eval-0.43.0.tar.gz
+sha256sum ai_security_eval-0.45.0-py3-none-any.whl ai_security_eval-0.45.0.tar.gz
 ```
 
-本版本（0.44.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.48 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.45.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.49 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

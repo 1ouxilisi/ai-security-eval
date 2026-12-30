@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.44.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.45.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -228,6 +228,7 @@ jobs:
           aisec-eval verify-bundle --help | grep -q -- "--lineage-root"
           aisec-eval verify-bundle --help | grep -q -- "--require-lineage-signature"
           aisec-eval verify-bundle --help | grep -q -- "--lineage-max-depth"
+          aisec-eval verify-bundle --help | grep -q -- "--extract-lineage"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1445,6 +1446,43 @@ jobs:
           assert any("!lineage/sources/0001/manifest.json" in s["resolved_manifest"] for s in ev["lineage"]["sources"]), ev["lineage"]["sources"]
           assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-embedded-lineage-bundle-verify.json").read_text(encoding="utf-8")
           print("container embedded lineage snapshot offline verify gate OK")
+          PY
+          aisec-eval verify-bundle /tmp/reports/container-embedded-lineage-bundle.zip \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --extract-lineage /tmp/container-lineage-exported --json \
+            > /tmp/container-lineage-exported-verify.json
+          mv /tmp/reports/ci-container-baseline-next-manifest.json /tmp/reports/ci-container-baseline-next-manifest.json.offline-045
+          mv /tmp/reports/ci-container-base-manifest.json /tmp/reports/ci-container-base-manifest.json.offline-045
+          set +e
+          aisec-eval verify-manifest /tmp/reports/ci-container-ci-lineage-manifest.json \
+            --require-status passed --check-lineage --lineage-root /tmp/container-lineage-exported \
+            --require-lineage-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-lineage-exported-reverify.json
+          echo $? > /tmp/container-lineage-exported-reverify.rc
+          set -e
+          mv /tmp/reports/ci-container-baseline-next-manifest.json.offline-045 /tmp/reports/ci-container-baseline-next-manifest.json
+          mv /tmp/reports/ci-container-base-manifest.json.offline-045 /tmp/reports/ci-container-base-manifest.json
+          python - <<'PY'
+          import json, pathlib
+          xv = json.loads(pathlib.Path("/tmp/container-lineage-exported-verify.json").read_text(encoding="utf-8"))
+          ex = xv["lineage_extracted"]
+          assert xv["ok"] is True and xv["lineage_snapshot"]["used"] is True, xv["lineage_snapshot"]
+          assert ex["source_count"] == 2 and ex["file_count"] == xv["lineage_snapshot"]["file_count"] and ex["file_count"] >= 4, ex
+          assert ex["directory"] == "/tmp/container-lineage-exported", ex
+          assert pathlib.Path("/tmp/container-lineage-exported/lineage-snapshot.json").is_file()
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-lineage-exported-verify.json").read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-lineage-exported/lineage-snapshot.json").read_text(encoding="utf-8")
+          assert pathlib.Path("/tmp/container-lineage-exported-reverify.rc").read_text().strip() == "0"
+          rv = json.loads(pathlib.Path("/tmp/container-lineage-exported-reverify.json").read_text(encoding="utf-8"))
+          rl = rv["lineage"]
+          assert rv["ok"] is True and rl.get("root_snapshot") is True, rl
+          assert rl["checked"] == 2 and rl["verified"] == 2, rl
+          assert [s["role"] for s in rl["sources"]] == ["retest", "baseline"], rl["sources"]
+          assert all(str(pathlib.Path("/tmp/container-lineage-exported")) in s["resolved_manifest"] for s in rl["sources"]), rl["sources"]
+          assert all("lineage/sources/" in s["resolved_manifest"].replace("\\", "/") for s in rl["sources"]), rl["sources"]
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-lineage-exported-reverify.json").read_text(encoding="utf-8")
+          print("container lineage snapshot extraction reuse gate OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2822,6 +2860,40 @@ jobs:
           assert ov["lineage"]["checked"] == 3 and ov["lineage"]["verified"] == 3, ov["lineage"]
           assert all("!lineage/sources/" not in s["resolved_manifest"] for s in ov["lineage"]["sources"]), ov["lineage"]["sources"]
           print("embedded lineage snapshot offline/override gate (3-level chain) OK")
+          PY
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-bundle \
+            ci-artifacts/ci-lineage-embedded-bundle.zip --require-status passed \
+            --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY \
+            --extract-lineage ci-artifacts/ci-lineage-exported --json \
+            > ci-lineage-exported-verify.json
+          mv ci-artifacts/ci-retest-from-manifest-manifest.json ci-artifacts/ci-retest-from-manifest-manifest.json.offline45
+          mv ci-artifacts/ci-baseline-manifest-manifest.json ci-artifacts/ci-baseline-manifest-manifest.json.offline45
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/ci-lineage-gated-retest-manifest.json --require-status passed \
+            --check-lineage --lineage-root ci-artifacts/ci-lineage-exported \
+            --require-lineage-signature --signing-key-env AISEC_DEMO_SIGN_KEY --json \
+            > ci-lineage-exported-reverify.json
+          mv ci-artifacts/ci-retest-from-manifest-manifest.json.offline45 ci-artifacts/ci-retest-from-manifest-manifest.json
+          mv ci-artifacts/ci-baseline-manifest-manifest.json.offline45 ci-artifacts/ci-baseline-manifest-manifest.json
+          python - <<'PY'
+          import json, pathlib
+          xv = json.loads(pathlib.Path("ci-lineage-exported-verify.json").read_text(encoding="utf-8"))
+          ex = xv["lineage_extracted"]
+          assert xv["ok"] is True and xv["lineage_snapshot"]["used"] is True, xv["lineage_snapshot"]
+          assert ex["source_count"] == 2 and ex["file_count"] >= 4, ex
+          assert pathlib.Path("ci-artifacts/ci-lineage-exported/lineage-snapshot.json").is_file()
+          assert "demo-signing-secret" not in pathlib.Path("ci-lineage-exported-verify.json").read_text(encoding="utf-8")
+          rv = json.loads(pathlib.Path("ci-lineage-exported-reverify.json").read_text(encoding="utf-8"))
+          rl = rv["lineage"]
+          assert rv["ok"] is True and rl.get("root_snapshot") is True, rl
+          assert rl["checked"] == 3 and rl["verified"] == 3, rl
+          assert [s["role"] for s in rl["sources"]] == ["retest", "retest", "baseline"], rl["sources"]
+          exported_dir = str(pathlib.Path("ci-artifacts/ci-lineage-exported").resolve())
+          assert all(exported_dir in s["resolved_manifest"] for s in rl["sources"]), rl["sources"]
+          assert all("lineage/sources/" in s["resolved_manifest"].replace("\\", "/") for s in rl["sources"]), rl["sources"]
+          assert "demo-signing-secret" not in pathlib.Path("ci-lineage-exported-reverify.json").read_text(encoding="utf-8")
+          print("lineage snapshot extraction/reuse gate (3-level chain) OK")
           PY
           python - <<'PY'
           from pathlib import Path

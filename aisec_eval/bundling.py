@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
 import stat
 import tempfile
 import zipfile
@@ -779,6 +781,53 @@ def _validate_embedded_lineage_snapshot(
     return info, errors, source_index, actual_snapshot_names | declared_paths
 
 
+def _extract_embedded_lineage_snapshot(
+    source_root: Path,
+    snapshot_names: set[str],
+    target: str | Path,
+    *,
+    source_count: int,
+) -> dict[str, Any]:
+    """Atomically materialize verified embedded snapshot entries into ``target``.
+
+    Files are copied into a temporary sibling directory first and renamed into
+    place only after every entry has been written and fsynced, so a failure or
+    an existing target never leaves a partially extracted snapshot behind.
+    """
+    target_path = Path(target).resolve()
+    parent = target_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    stage: Path | None = Path(
+        tempfile.mkdtemp(prefix=f".{target_path.name}.extract-", dir=str(parent))
+    )
+    try:
+        for rel_name in sorted(snapshot_names):
+            src = source_root / PurePosixPath(rel_name)
+            dst = stage / PurePosixPath(rel_name)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with src.open("rb") as rf, dst.open("wb") as wf:
+                while True:
+                    chunk = rf.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    wf.write(chunk)
+                wf.flush()
+                os.fsync(wf.fileno())
+        if target_path.exists() or target_path.is_symlink():
+            raise FileExistsError(f"目标已存在：{target_path}")
+        os.rename(stage, target_path)
+        stage = None
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
+    return {
+        "directory": str(target_path),
+        "source_count": source_count,
+        "file_count": len(snapshot_names) - 1,
+        "index_file": str(target_path / BUNDLE_LINEAGE_INDEX_NAME),
+    }
+
+
 def verify_bundle(
     bundle_path: str | Path,
     *,
@@ -791,6 +840,7 @@ def verify_bundle(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    extract_lineage: str | Path | None = None,
     max_uncompressed_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
     max_entries: int = DEFAULT_MAX_BUNDLE_ENTRIES,
 ) -> dict[str, Any]:
@@ -803,7 +853,11 @@ def verify_bundle(
     (``ok == False``).  When the archive carries a valid embedded lineage
     snapshot and ``check_lineage=True`` without an explicit ``lineage_root``,
     external source manifests are resolved from the embedded snapshot instead
-    of the filesystem; an explicit ``lineage_root`` overrides it.
+    of the filesystem; an explicit ``lineage_root`` overrides it.  With
+    ``extract_lineage=<dir>`` (requiring ``check_lineage=True`` and no
+    explicit ``lineage_root``) a fully verified embedded snapshot is exported
+    to a new directory that can be reused directly as an offline
+    ``--lineage-root`` snapshot root.
     """
     if (
         isinstance(max_uncompressed_bytes, bool)
@@ -819,6 +873,16 @@ def verify_bundle(
         require_lineage_signature=bool(require_lineage_signature),
         lineage_max_depth=lineage_max_depth,
     )
+    extract_lineage_path = (
+        Path(extract_lineage) if extract_lineage is not None else None
+    )
+    if extract_lineage_path is not None:
+        if not check_lineage:
+            raise BundleError("extract_lineage 需要同时启用 check_lineage")
+        if lineage_root is not None:
+            raise BundleError("extract_lineage 不能与 lineage_root 同时使用")
+        if extract_lineage_path.exists() or extract_lineage_path.is_symlink():
+            raise BundleError(f"extract_lineage 目标已存在：{extract_lineage_path}")
     normalized_expected = (
         normalize_expected_sha256(expected_sha256) if expected_sha256 is not None else None
     )
@@ -1034,4 +1098,25 @@ def verify_bundle(
             if isinstance(lineage, dict):
                 report["lineage"] = lineage
             report["ok"] = not report["bundle_errors"] and bool(manifest_report["ok"])
+            if extract_lineage_path is not None and report["ok"]:
+                if snapshot_info is None or snapshot_info.get("used") is not True:
+                    report["lineage_extract_errors"] = [
+                        "bundle 不含可用的内嵌来源链快照，无法导出"
+                    ]
+                    report["ok"] = False
+                else:
+                    try:
+                        report["lineage_extracted"] = (
+                            _extract_embedded_lineage_snapshot(
+                                root,
+                                snapshot_names,
+                                extract_lineage_path,
+                                source_count=int(snapshot_info.get("source_count", 0)),
+                            )
+                        )
+                    except (OSError, ValueError) as exc:
+                        report["lineage_extract_errors"] = [
+                            f"无法导出内嵌来源链快照：{exc}"
+                        ]
+                        report["ok"] = False
             return report

@@ -18,7 +18,245 @@ from typing import Any
 
 DEFAULT_LINEAGE_MAX_DEPTH = 16
 LINEAGE_MAX_DEPTH_LIMIT = 32
+LINEAGE_ROOT_SNAPSHOT_INDEX = "lineage-snapshot.json"
+LINEAGE_ROOT_SNAPSHOT_SCHEMA = "aisec-lineage-snapshot/1"
+LINEAGE_ROOT_SNAPSHOT_SOURCES_PREFIX = "lineage/sources/"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SNAPSHOT_INDEX_KEYS = {"schema_version", "sources"}
+_SNAPSHOT_SOURCE_KEYS = {
+    "id",
+    "role",
+    "depth",
+    "stored_manifest",
+    "manifest_path",
+    "manifest_sha256",
+    "files",
+}
+_SNAPSHOT_FILE_KEYS = {"path", "size", "sha256"}
+
+
+def _snapshot_relpath_error(name: Any) -> str | None:
+    if not isinstance(name, str) or not name:
+        return "路径为空或类型非法"
+    if "\x00" in name:
+        return f"路径包含 NUL 字符：{name!r}"
+    if "\\" in name or name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+        return f"路径非法：{name!r}"
+    pure = PurePosixPath(name)
+    if pure.is_absolute() or not pure.parts or any(
+        part in {"", ".", ".."} for part in pure.parts
+    ):
+        return f"路径越界或包含非法路径段：{name!r}"
+    return None
+
+
+def _snapshot_file_problem(root: Path, rel_path: str) -> str | None:
+    current = root
+    for part in PurePosixPath(rel_path).parts:
+        current = current / part
+        if current.is_symlink():
+            return f"来源链快照目录条目不能是符号链接：{rel_path}"
+    if not current.exists():
+        return f"来源链快照目录缺少文件：{rel_path}"
+    if not current.is_file():
+        return f"来源链快照目录条目不是普通文件：{rel_path}"
+    return None
+
+
+def load_lineage_root_snapshot(
+    root: Path | None,
+) -> tuple[bool, dict[str, Path] | None, list[str]]:
+    """Load an exported lineage snapshot directory usable as ``--lineage-root``.
+
+    Returns ``(present, source_index, errors)``.  When
+    ``<root>/lineage-snapshot.json`` exists the directory is treated as a
+    self-contained offline lineage snapshot root: every declared source
+    manifest and artifact is validated against the snapshot index (schema,
+    field whitelist, safe relative paths, sizes, SHA-256, symlinks and
+    undeclared files under ``lineage/``).  ``present`` is True even when the
+    snapshot is invalid so callers fail closed without falling back to legacy
+    basename probing.  A directory without the index file is a normal legacy
+    lineage root and returns ``(False, None, [])``.
+    """
+    if root is None:
+        return False, None, []
+    root_path = Path(root)
+    index_path = root_path / LINEAGE_ROOT_SNAPSHOT_INDEX
+    if not index_path.exists() and not index_path.is_symlink():
+        return False, None, []
+    errors: list[str] = []
+    if index_path.is_symlink() or not index_path.is_file():
+        return True, {}, ["lineage-snapshot.json 不是普通文件"]
+    try:
+        raw_index = index_path.read_bytes()
+    except OSError as exc:
+        return True, {}, [f"无法读取 lineage-snapshot.json：{exc}"]
+    try:
+        loaded = json.loads(raw_index.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return True, {}, [f"lineage-snapshot.json 无法解析：{exc}"]
+    if not isinstance(loaded, dict) or set(loaded) != _SNAPSHOT_INDEX_KEYS:
+        return True, {}, ["lineage-snapshot.json 顶层字段集合非法"]
+    schema_version = loaded.get("schema_version")
+    if schema_version != LINEAGE_ROOT_SNAPSHOT_SCHEMA:
+        return True, {}, [f"lineage-snapshot.json schema_version 非法：{schema_version!r}"]
+    sources = loaded.get("sources")
+    if not isinstance(sources, list):
+        return True, {}, ["lineage-snapshot.json sources 必须是数组"]
+
+    root_resolved = root_path.resolve()
+    declared_files: dict[str, dict[str, Any]] = {}
+    candidate_manifests: dict[str, str] = {}
+    seen_ids: set[str] = set()
+    seen_hashes: set[str] = set()
+    for idx, source in enumerate(sources):
+        label = f"lineage-snapshot.json sources[{idx}]"
+        if not isinstance(source, dict) or set(source) != _SNAPSHOT_SOURCE_KEYS:
+            errors.append(f"{label} 字段集合非法")
+            continue
+        source_errors: list[str] = []
+        source_id = source.get("id")
+        role = source.get("role")
+        depth = source.get("depth")
+        stored_manifest = source.get("stored_manifest")
+        manifest_path = source.get("manifest_path")
+        manifest_sha = source.get("manifest_sha256")
+        files = source.get("files")
+        if not isinstance(source_id, str) or not re.fullmatch(r"[0-9]+", source_id):
+            source_errors.append(f"{label} id 非法")
+            source_id = None
+        elif source_id in seen_ids:
+            source_errors.append(f"{label} id 重复：{source_id}")
+        else:
+            seen_ids.add(source_id)
+        if role not in ("baseline", "retest"):
+            source_errors.append(f"{label} role 非法：{role!r}")
+        if (
+            isinstance(depth, bool)
+            or not isinstance(depth, int)
+            or not (1 <= depth <= LINEAGE_MAX_DEPTH_LIMIT)
+        ):
+            source_errors.append(f"{label} depth 非法：{depth!r}")
+        if not isinstance(stored_manifest, str) or not stored_manifest.strip():
+            source_errors.append(f"{label} stored_manifest 非法")
+        if not isinstance(manifest_sha, str) or not _SHA256_RE.match(manifest_sha):
+            source_errors.append(f"{label} manifest_sha256 非法")
+            manifest_sha = None
+        manifest_declared_ok = False
+        prefix = (
+            f"{LINEAGE_ROOT_SNAPSHOT_SOURCES_PREFIX}{source_id}/"
+            if source_id is not None
+            else None
+        )
+        path_error = _snapshot_relpath_error(manifest_path)
+        if path_error is not None:
+            source_errors.append(f"{label} manifest_path {path_error}")
+            manifest_path = None
+        elif prefix is None or manifest_path != prefix + "manifest.json":
+            source_errors.append(f"{label} manifest_path 非法：{manifest_path!r}")
+            manifest_path = None
+        if not isinstance(files, list) or not files:
+            source_errors.append(f"{label} files 必须是非空数组")
+            files = []
+        for file_idx, item in enumerate(files):
+            file_label = f"{label}.files[{file_idx}]"
+            if not isinstance(item, dict) or set(item) != _SNAPSHOT_FILE_KEYS:
+                source_errors.append(f"{file_label} 字段集合非法")
+                continue
+            path = item.get("path")
+            size = item.get("size")
+            sha = item.get("sha256")
+            file_path_error = _snapshot_relpath_error(path)
+            if file_path_error is not None:
+                source_errors.append(f"{file_label} {file_path_error}")
+                continue
+            if prefix is None or not path.startswith(prefix):
+                source_errors.append(
+                    f"{file_label} 路径越出所属来源目录：{path!r}"
+                )
+                continue
+            if path in declared_files:
+                source_errors.append(f"来源链快照目录条目路径重复：{path}")
+                continue
+            if (
+                isinstance(size, bool)
+                or not isinstance(size, int)
+                or size < 0
+                or not isinstance(sha, str)
+                or not _SHA256_RE.match(sha)
+            ):
+                source_errors.append(f"{file_label} size 或 sha256 非法：{path}")
+                continue
+            declared_files[path] = {"size": size, "sha256": sha}
+            if path == manifest_path and sha == manifest_sha:
+                manifest_declared_ok = True
+        if not manifest_declared_ok:
+            source_errors.append(f"{label} 缺少与 manifest_sha256 一致的 manifest_path 条目")
+        if manifest_sha is None:
+            pass
+        elif manifest_sha in seen_hashes:
+            source_errors.append(
+                f"来源链快照目录包含重复的 manifest_sha256：{manifest_sha}"
+            )
+            candidate_manifests.pop(manifest_sha, None)
+        else:
+            seen_hashes.add(manifest_sha)
+            if manifest_declared_ok and manifest_path is not None:
+                candidate_manifests[manifest_sha] = manifest_path
+        if source_errors:
+            errors.extend(source_errors)
+
+    lineage_dir = root_resolved / "lineage"
+    actual_files: set[str] = set()
+    if lineage_dir.exists() or lineage_dir.is_symlink():
+        if lineage_dir.is_symlink() or not lineage_dir.is_dir():
+            errors.append("来源链快照目录 lineage 不是普通目录")
+        else:
+            for entry in sorted(lineage_dir.rglob("*")):
+                try:
+                    rel = entry.relative_to(root_resolved).as_posix()
+                except ValueError:  # pragma: no cover - defensive
+                    continue
+                if entry.is_symlink():
+                    errors.append(f"来源链快照目录条目不能是符号链接：{rel}")
+                elif entry.is_file():
+                    actual_files.add(rel)
+                elif not entry.is_dir():
+                    errors.append(f"来源链快照目录条目类型非法：{rel}")
+    extra = sorted(actual_files - set(declared_files))
+    if extra:
+        errors.append("来源链快照目录包含未声明的条目：" + ", ".join(extra))
+    verified_files: set[str] = set()
+    for rel in sorted(declared_files):
+        meta = declared_files[rel]
+        problem = _snapshot_file_problem(root_resolved, rel)
+        if problem is not None:
+            errors.append(problem)
+            continue
+        target = root_resolved / PurePosixPath(rel)
+        try:
+            raw = target.read_bytes()
+        except OSError as exc:
+            errors.append(f"来源链快照目录文件无法读取：{rel}: {exc}")
+            continue
+        if len(raw) != meta["size"]:
+            errors.append(
+                f"来源链快照目录条目大小与声明不一致：{rel}"
+                f"（声明 {meta['size']}，实际 {len(raw)}）"
+            )
+            continue
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != meta["sha256"]:
+            errors.append(f"来源链快照目录条目 SHA-256 与声明不一致：{rel}")
+            continue
+        verified_files.add(rel)
+    source_index: dict[str, Path] = {}
+    for manifest_sha, manifest_path in candidate_manifests.items():
+        if manifest_path in verified_files:
+            source_index[manifest_sha] = (
+                root_resolved / PurePosixPath(manifest_path)
+            ).resolve()
+    return True, source_index, errors
 
 
 def new_lineage_context(
@@ -31,9 +269,14 @@ def new_lineage_context(
 
     ``source_index`` maps a provenance ``manifest_sha256`` to a verified local
     manifest path.  Bundles with an embedded lineage snapshot use it to resolve
-    source manifests whose original external paths are unavailable.
+    source manifests whose original external paths are unavailable.  When an
+    explicit ``root`` directory carries ``lineage-snapshot.json`` (for example
+    a directory exported via ``verify-bundle --extract-lineage DIR``), the
+    directory is loaded as an offline snapshot root with the same indexed-only
+    resolution semantics; a plain directory without the index keeps legacy
+    relative/basename probing.
     """
-    return {
+    ctx: dict[str, Any] = {
         "root": root,
         "root_display": str(root) if root is not None else None,
         "max_depth": max_depth,
@@ -42,13 +285,24 @@ def new_lineage_context(
         "warnings": [],
         "stack": [],
         "source_index": dict(source_index) if source_index is not None else None,
+        "source_index_kind": "bundle" if source_index is not None else None,
+        "root_snapshot": False,
     }
+    if root is not None and source_index is None:
+        present, root_index, snapshot_errors = load_lineage_root_snapshot(root)
+        if present:
+            ctx["root_snapshot"] = True
+            ctx["source_index"] = dict(root_index) if root_index is not None else {}
+            ctx["source_index_kind"] = "root_snapshot"
+            for err in snapshot_errors:
+                ctx["errors"].append(f"来源链快照目录校验失败：{err}")
+    return ctx
 
 
 def lineage_report(ctx: dict[str, Any]) -> dict[str, Any]:
     """Return the JSON-serializable lineage section for the root report."""
     sources = ctx["sources"]
-    return {
+    report = {
         "enabled": True,
         "root": ctx["root_display"],
         "max_depth": ctx["max_depth"],
@@ -57,6 +311,9 @@ def lineage_report(ctx: dict[str, Any]) -> dict[str, Any]:
         "errors": list(ctx["errors"]),
         "sources": sources,
     }
+    if ctx.get("root_snapshot") is True:
+        report["root_snapshot"] = True
+    return report
 
 
 def _add_warning(ctx: dict[str, Any], message: str) -> None:
@@ -245,12 +502,17 @@ def _check_source(
     if source_index is not None:
         indexed = source_index.get(expected_sha)
         if indexed is None:
+            snapshot_label = (
+                "内嵌来源链快照"
+                if ctx.get("source_index_kind") == "bundle"
+                else "来源链快照目录"
+            )
             _record_entry(
                 ctx,
                 entry,
                 location=location,
                 entry_errors=[
-                    "内嵌来源链快照缺少来源清单"
+                    f"{snapshot_label}缺少来源清单"
                     f"（manifest_sha256={expected_sha}）"
                 ],
             )
