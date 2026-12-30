@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.42.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.43.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -219,6 +219,14 @@ jobs:
           aisec-eval ci --help | grep -q -- "--lineage-root"
           aisec-eval ci --help | grep -q -- "--require-lineage-signature"
           aisec-eval ci --help | grep -q -- "--lineage-max-depth"
+          aisec-eval bundle --help | grep -q -- "--check-lineage"
+          aisec-eval bundle --help | grep -q -- "--lineage-root"
+          aisec-eval bundle --help | grep -q -- "--require-lineage-signature"
+          aisec-eval bundle --help | grep -q -- "--lineage-max-depth"
+          aisec-eval verify-bundle --help | grep -q -- "--check-lineage"
+          aisec-eval verify-bundle --help | grep -q -- "--lineage-root"
+          aisec-eval verify-bundle --help | grep -q -- "--require-lineage-signature"
+          aisec-eval verify-bundle --help | grep -q -- "--lineage-max-depth"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1353,6 +1361,53 @@ jobs:
           assert "来源链校验失败" in missing_log and "来源清单不存在" in missing_log, missing_log
           assert not pathlib.Path("/tmp/reports/ci-container-ci-lineage-missing-manifest.json").exists()
           print("container CI source-lineage gate (retest chain, relocation failure) OK")
+          PY
+          aisec-eval bundle /tmp/reports/ci-container-ci-lineage-manifest.json \
+            --output /tmp/reports/container-lineage-bundle.zip \
+            --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-lineage-bundle.json
+          aisec-eval verify-bundle /tmp/reports/container-lineage-bundle.zip \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-lineage-bundle-verify.json
+          mkdir -p /tmp/container-empty-bundle-lineage
+          set +e
+          aisec-eval bundle /tmp/reports/ci-container-ci-lineage-manifest.json \
+            --output /tmp/reports/container-lineage-bundle-missing.zip \
+            --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --lineage-root /tmp/container-empty-bundle-lineage --json \
+            > /tmp/container-lineage-bundle-missing.json
+          echo $? > /tmp/container-lineage-bundle-missing.rc
+          aisec-eval verify-bundle /tmp/reports/container-lineage-bundle.zip \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --lineage-root /tmp/container-empty-bundle-lineage --json \
+            > /tmp/container-lineage-bundle-verify-missing.json
+          echo $? > /tmp/container-lineage-bundle-verify-missing.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          b = json.loads(pathlib.Path("/tmp/container-lineage-bundle.json").read_text(encoding="utf-8"))
+          bl = b["lineage"]
+          assert b["ok"] is True and bl["enabled"] is True and bl["checked"] == 2 and bl["verified"] == 2, bl
+          assert bl["errors"] == [] and [s["role"] for s in bl["sources"]] == ["retest", "baseline"], bl
+          assert b["entry_count"] == len(b["entries"]) and b["entries"][0]["name"] == "manifest.json", b["entries"]
+          assert pathlib.Path("/tmp/reports/container-lineage-bundle.zip").is_file()
+          bv = json.loads(pathlib.Path("/tmp/container-lineage-bundle-verify.json").read_text(encoding="utf-8"))
+          bvl = bv["lineage"]
+          assert bv["ok"] is True and bvl["checked"] == 2 and bvl["verified"] == 2, bvl
+          assert bv["bundle_errors"] == [] and bv["manifest"]["ok"] is True, bv
+          assert pathlib.Path("/tmp/container-lineage-bundle-missing.rc").read_text().strip() == "1"
+          bm = json.loads(pathlib.Path("/tmp/container-lineage-bundle-missing.json").read_text(encoding="utf-8"))
+          assert bm["ok"] is False and bm["lineage"]["errors"], bm.get("lineage")
+          assert any("来源清单不存在" in err for err in bm["lineage"]["errors"]), bm["lineage"]["errors"]
+          assert not pathlib.Path("/tmp/reports/container-lineage-bundle-missing.zip").exists()
+          assert pathlib.Path("/tmp/container-lineage-bundle-verify-missing.rc").read_text().strip() == "1"
+          bvm = json.loads(pathlib.Path("/tmp/container-lineage-bundle-verify-missing.json").read_text(encoding="utf-8"))
+          assert bvm["ok"] is False and bvm["lineage"]["errors"], bvm.get("lineage")
+          print("container bundle/verify-bundle source-lineage gate OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2638,6 +2693,50 @@ jobs:
           assert "来源链校验失败" in depth_log and "深度超过上限 1" in depth_log, depth_log
           assert not pathlib.Path("ci-artifacts/ci-lineage-depth-fail-manifest.json").exists()
           print("CI source-lineage gate (retest 2-level chain, baseline 1-level chain, depth fail) OK")
+          PY
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval bundle \
+            ci-artifacts/ci-lineage-gated-retest-manifest.json \
+            --output ci-artifacts/ci-lineage-gated-bundle.zip \
+            --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-bundle.json
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-bundle \
+            ci-artifacts/ci-lineage-gated-bundle.zip --require-status passed \
+            --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-bundle-verify.json
+          set +e
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval bundle \
+            ci-artifacts/ci-lineage-gated-retest-manifest.json \
+            --output ci-artifacts/ci-lineage-bundle-depth.zip \
+            --check-lineage --require-lineage-signature --lineage-max-depth 1 \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-bundle-depth.json
+          echo $? > ci-lineage-bundle-depth.rc
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-bundle \
+            ci-artifacts/ci-lineage-gated-bundle.zip --require-status passed \
+            --check-lineage --require-lineage-signature --lineage-max-depth 1 \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-bundle-verify-depth.json
+          echo $? > ci-lineage-bundle-verify-depth.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          b = json.loads(pathlib.Path("ci-lineage-bundle.json").read_text(encoding="utf-8"))
+          bl = b["lineage"]
+          assert b["ok"] is True and bl["checked"] == 3 and bl["verified"] == 3, bl
+          assert [s["role"] for s in bl["sources"]] == ["retest", "retest", "baseline"], bl["sources"]
+          assert b["entry_count"] == len(b["entries"]) and b["entries"][0]["name"] == "manifest.json", b["entries"]
+          assert "demo-signing-secret" not in pathlib.Path("ci-lineage-bundle.json").read_text(encoding="utf-8")
+          bv = json.loads(pathlib.Path("ci-lineage-bundle-verify.json").read_text(encoding="utf-8"))
+          bvl = bv["lineage"]
+          assert bv["ok"] is True and bvl["checked"] == 3 and bvl["verified"] == 3, bvl
+          assert bv["bundle_errors"] == [] and bv["manifest"]["ok"] is True, bv
+          assert pathlib.Path("ci-lineage-bundle-depth.rc").read_text().strip() == "1"
+          bd = json.loads(pathlib.Path("ci-lineage-bundle-depth.json").read_text(encoding="utf-8"))
+          assert bd["ok"] is False and bd["lineage"]["errors"], bd.get("lineage")
+          assert any("来源链深度超过上限 1" in err for err in bd["lineage"]["errors"]), bd["lineage"]["errors"]
+          assert not pathlib.Path("ci-artifacts/ci-lineage-bundle-depth.zip").exists()
+          assert pathlib.Path("ci-lineage-bundle-verify-depth.rc").read_text().strip() == "1"
+          bvd = json.loads(pathlib.Path("ci-lineage-bundle-verify-depth.json").read_text(encoding="utf-8"))
+          assert bvd["ok"] is False and bvd["lineage"]["errors"], bvd.get("lineage")
+          print("bundle/verify-bundle source-lineage gate (3-level chain, depth fail) OK")
           PY
           python - <<'PY'
           from pathlib import Path

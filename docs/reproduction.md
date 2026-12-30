@@ -1,4 +1,4 @@
-# 外部复现指南（0.42.0）
+# 外部复现指南（0.43.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.42.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.42.0
+pip install ai_security_eval-0.43.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.43.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-042 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-042\Scripts\python.exe dist\ai_security_eval-0.42.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-043 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-043\Scripts\python.exe dist\ai_security_eval-0.43.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-042\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-043\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.42.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.43.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真与 0.42 的 CI 来源链预使用门禁
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真与 0.42 的 CI 来源链预使用门禁与 0.43 的 bundle/verify-bundle 来源链校验
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -272,7 +272,7 @@ aisec-eval verify-manifest reports/ci-retest-manifest.json \
 
 期望结果：第 4 步文本输出含 `来源链=1/1`（或实际链路层数），退出 0；第 6 步 JSON 中 `lineage.enabled=true`、`lineage.checked==lineage.verified>=1`、`lineage.errors=[]`、`sources` 按根到叶排列且 `role=retest`/`depth=1`/`ok=true`。默认不带 `--check-lineage` 时不读取外部来源文件、输出无 `lineage` 字段；开启后任一层来源 manifest 或产物被篡改、来源缺失、provenance 字段不一致、循环引用、超过 `--lineage-max-depth`（默认 16，允许 1..32）或来源签名与密钥不匹配都会使校验失败退出 1；来源无签名且未开启 `--require-lineage-signature` 时允许通过，带签名但未提供 `--signing-key-env` 只产生 warning。`--lineage-root`/`--require-lineage-signature`/`--lineage-max-depth` 未配合 `--check-lineage`、`--require-lineage-signature` 缺少 `--signing-key-env`、`--lineage-root` 非目录或深度非法均退出 2。suite 嵌套目标 manifest 的来源链在传入 `--check-lineage` 时同样递归校验（对象自动开启），无需额外参数。
 
-### CI 来源链预使用门禁（0.42.0）
+### CI 来源链预使用门禁（0.43.0）
 
 `ci --baseline-manifest` / `--retest-from-manifest` 可在使用历史来源前先递归验真其外部来源链（例如 `ci-retest-manifest.json` → 已签名 `ci-base-manifest.json` → 更早祖先）。默认关闭；开启后任一层缺失、篡改、签名不符、循环或超深度均在创建输出目录、写 manifest、加锁与发请求前退出 2：
 
@@ -309,19 +309,43 @@ skip_preflight: true
 
 期望结果：dry-run 纯 JSON 计划在启用时包含 `baseline_lineage` 或 `retest_lineage`（`enabled=true`、`checked==verified>=1`、`errors=[]`、`sources` 为完整来源条目）；实际运行日志在来源 manifest 行末追加 `lineage=verified/checked`，产出 manifest 与 provenance 不写入来源链配置/结果（事后审计仍用 `verify-manifest --check-lineage`）。`--lineage-root`/`--require-lineage-signature`/`--lineage-max-depth` 未配合 `--check-lineage`、`--check-lineage` 未配合 manifest 来源（例如用于裸 `--baseline`/`--retest-from`）、`--require-lineage-signature` 缺少对应 `--baseline-signing-key-env`/`--retest-signing-key-env`/`--manifest-signing-key-env`、`--lineage-root` 非目录或深度越界均退出 2；默认不传 `--check-lineage` 时既有 CI 行为、输出与 manifest schema 完全不变；`--no-check-lineage` 可覆盖 CI 配置并剥离注入的来源链参数。
 
+### bundle / verify-bundle 来源链校验（0.43.0）
+
+接上面的 `ci-retest-manifest.json` → `ci-base-manifest.json` 链路（bundle 归档不内嵌外部来源清单，验真时按原始路径/cwd 相对路径或 `--lineage-root` 访问来源目录）：
+
+```bash
+# 9) 打包前递归验真外部来源链并生成 bundle（bundle 字节与不开门禁时相同）
+aisec-eval bundle reports/ci-retest-manifest.json \
+  --output reports/ci-retest-bundle.zip \
+  --check-lineage --require-lineage-signature \
+  --signing-key-env AISEC_LINEAGE_KEY --json
+
+# 10) bundle 验真时递归验真内嵌 manifest 的外部来源链并输出 JSON lineage 报告
+aisec-eval verify-bundle reports/ci-retest-bundle.zip \
+  --require-status passed --check-lineage --require-lineage-signature \
+  --signing-key-env AISEC_LINEAGE_KEY --json
+
+# 11) 来源搬迁后重定位根目录并限制深度
+aisec-eval verify-bundle reports/ci-retest-bundle.zip \
+  --require-status passed --check-lineage \
+  --lineage-root /path/to/reports --lineage-max-depth 8 --json
+```
+
+期望结果：第 9 步 JSON `ok=true`、`lineage.enabled=true`、`lineage.checked==lineage.verified>=1`、`errors=[]`，报告顶层及 `manifest_report` 均含 `lineage`；第 10 步顶层与内嵌 `manifest` 均含相同 `lineage`，文本模式成功输出追加 `来源链=verified/checked`；默认不带 `--check-lineage` 时 bundle 字节、报告字段与退出码不变。任一层来源 manifest/产物被篡改、来源缺失、签名错误、循环或超过 `--lineage-max-depth` 时，`bundle` 返回 `ok=false` 且不创建或覆盖输出（退出 1），`verify-bundle` 退出 1；`--lineage-root`/`--require-lineage-signature`/`--lineage-max-depth` 未配合 `--check-lineage`、`--require-lineage-signature` 缺 `--signing-key-env`、`--lineage-root` 非目录或深度越界均退出 2。`--require-lineage-signature` 仅要求外部来源清单带有效 HMAC 签名，不改变根 manifest 的 `--require-signature` 策略；bundle 归档不内嵌外部来源清单，因此离线验真仍需来源目录可读或通过 `--lineage-root` 提供。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.42.0 .
-docker run --rm ai-security-eval:0.42.0 --version
-docker run --rm ai-security-eval:0.42.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.42.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.43.0 .
+docker run --rm ai-security-eval:0.43.0 --version
+docker run --rm ai-security-eval:0.43.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.43.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.42.0-py3-none-any.whl ai_security_eval-0.42.0.tar.gz
+sha256sum ai_security_eval-0.43.0-py3-none-any.whl ai_security_eval-0.43.0.tar.gz
 ```
 
-本版本（0.42.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.46 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.43.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.47 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .atomic import atomic_write_stream
+from .lineage import DEFAULT_LINEAGE_MAX_DEPTH, LINEAGE_MAX_DEPTH_LIMIT
 from .verification import verify_manifest
 
 BUNDLE_MANIFEST_NAME = "manifest.json"
@@ -98,7 +99,7 @@ def _zip_info(name: str) -> zipfile.ZipInfo:
 
 
 def _failed_creation_report(manifest_report: dict[str, Any], errors: list[str]) -> dict[str, Any]:
-    return {
+    report = {
         "ok": False,
         "bundle": None,
         "bundle_size": None,
@@ -114,6 +115,35 @@ def _failed_creation_report(manifest_report: dict[str, Any], errors: list[str]) 
         "signature": manifest_report.get("signature"),
         "manifest_report": manifest_report,
     }
+    lineage = manifest_report.get("lineage")
+    if isinstance(lineage, dict):
+        report["lineage"] = lineage
+    return report
+
+
+def _validate_lineage_options(
+    *,
+    check_lineage: bool,
+    lineage_root: str | Path | None,
+    require_lineage_signature: bool,
+    lineage_max_depth: int,
+) -> Path | None:
+    if lineage_root is not None and not check_lineage:
+        raise BundleError("lineage_root 需要同时启用 check_lineage")
+    if require_lineage_signature and not check_lineage:
+        raise BundleError("require_lineage_signature 需要同时启用 check_lineage")
+    if (
+        isinstance(lineage_max_depth, bool)
+        or not isinstance(lineage_max_depth, int)
+        or not (1 <= lineage_max_depth <= LINEAGE_MAX_DEPTH_LIMIT)
+    ):
+        raise BundleError(
+            f"lineage_max_depth 必须在 1..{LINEAGE_MAX_DEPTH_LIMIT} 之间"
+        )
+    root = Path(lineage_root) if lineage_root is not None else None
+    if root is not None and not root.is_dir():
+        raise BundleError(f"lineage_root 不是目录：{root}")
+    return root
 
 
 def _plan_bundle_entries(
@@ -170,15 +200,20 @@ def create_bundle(
     artifact_root: str | Path | None = None,
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
+    check_lineage: bool = False,
+    lineage_root: str | Path | None = None,
+    require_lineage_signature: bool = False,
+    lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
     max_uncompressed_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
     max_entries: int = DEFAULT_MAX_BUNDLE_ENTRIES,
 ) -> dict[str, Any]:
     """Verify *manifest_path* and package it with all artifacts into a ZIP.
 
     Raises ``OSError`` when the manifest cannot be read, and ``BundleError``
-    when the output conflicts with an input file or archive limits are
-    exceeded.  Manifest/artifact/signature verification failures are returned
-    as ``{"ok": False, ...}`` without writing or replacing the output file.
+    when the output conflicts with an input file, lineage options are invalid
+    or archive limits are exceeded.  Manifest/artifact/signature/lineage
+    verification failures are returned as ``{"ok": False, ...}`` without
+    writing or replacing the output file.
     """
     if (
         isinstance(max_uncompressed_bytes, bool)
@@ -188,6 +223,12 @@ def create_bundle(
         raise BundleError("max_uncompressed_bytes 必须是正整数")
     if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
         raise BundleError("max_entries 必须是正整数")
+    lineage_root = _validate_lineage_options(
+        check_lineage=bool(check_lineage),
+        lineage_root=lineage_root,
+        require_lineage_signature=bool(require_lineage_signature),
+        lineage_max_depth=lineage_max_depth,
+    )
 
     manifest_path = Path(manifest_path)
     output_path = Path(output_path)
@@ -196,6 +237,10 @@ def create_bundle(
         artifact_root=artifact_root,
         signing_key=signing_key,
         require_signature=require_signature,
+        check_lineage=bool(check_lineage),
+        lineage_root=lineage_root,
+        require_lineage_signature=bool(require_lineage_signature),
+        lineage_max_depth=int(lineage_max_depth),
     )
     if not manifest_report["ok"]:
         return _failed_creation_report(manifest_report, [])
@@ -266,7 +311,7 @@ def create_bundle(
         {"name": entry["name"], "size": entry["size"], "sha256": entry["sha256"]}
         for entry in entries
     ]
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "bundle": str(output_path.resolve()),
         "bundle_size": digest_state["bundle_size"],
@@ -282,6 +327,10 @@ def create_bundle(
         "signature": manifest_report["signature"],
         "manifest_report": manifest_report,
     }
+    lineage = manifest_report.get("lineage")
+    if isinstance(lineage, dict):
+        result["lineage"] = lineage
+    return result
 
 
 def _validate_zip_entries(
@@ -340,15 +389,20 @@ def verify_bundle(
     allow_running: bool = False,
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
+    check_lineage: bool = False,
+    lineage_root: str | Path | None = None,
+    require_lineage_signature: bool = False,
+    lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
     max_uncompressed_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
     max_entries: int = DEFAULT_MAX_BUNDLE_ENTRIES,
 ) -> dict[str, Any]:
     """Safely verify a ZIP bundle and its embedded manifest/artifacts.
 
     Raises ``OSError`` when the bundle file cannot be read and ``ValueError``
-    for an invalid ``expected_sha256``.  Corrupt archives, unsafe entries,
-    hash mismatches, manifest errors and signature failures are reported in
-    the returned structured report (``ok == False``).
+    for an invalid ``expected_sha256`` or lineage options.  Corrupt archives,
+    unsafe entries, hash mismatches, manifest errors, signature failures and
+    lineage failures are reported in the returned structured report
+    (``ok == False``).
     """
     if (
         isinstance(max_uncompressed_bytes, bool)
@@ -358,6 +412,12 @@ def verify_bundle(
         raise ValueError("max_uncompressed_bytes 必须是正整数")
     if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
         raise ValueError("max_entries 必须是正整数")
+    lineage_root = _validate_lineage_options(
+        check_lineage=bool(check_lineage),
+        lineage_root=lineage_root,
+        require_lineage_signature=bool(require_lineage_signature),
+        lineage_max_depth=lineage_max_depth,
+    )
     normalized_expected = (
         normalize_expected_sha256(expected_sha256) if expected_sha256 is not None else None
     )
@@ -473,6 +533,10 @@ def verify_bundle(
                 allow_running=allow_running,
                 signing_key=signing_key,
                 require_signature=require_signature,
+                check_lineage=bool(check_lineage),
+                lineage_root=lineage_root,
+                require_lineage_signature=bool(require_lineage_signature),
+                lineage_max_depth=int(lineage_max_depth),
             )
             archive_names = {info.filename for info in infos}
             manifest_file = (root / BUNDLE_MANIFEST_NAME).resolve()
@@ -526,5 +590,8 @@ def verify_bundle(
             report["failed"] = manifest_report["failed"]
             report["signature"] = manifest_report["signature"]
             report["warnings"] = list(manifest_report.get("warnings", []))
+            lineage = manifest_report.get("lineage")
+            if isinstance(lineage, dict):
+                report["lineage"] = lineage
             report["ok"] = not report["bundle_errors"] and bool(manifest_report["ok"])
             return report

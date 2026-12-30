@@ -2,6 +2,20 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.43.0 — 2026-12-30
+
+### bundle / verify-bundle 来源链校验（--check-lineage）
+- `aisec_eval/bundling.py`：`create_bundle` 与 `verify_bundle` 新增关键字参数 `check_lineage=False`、`lineage_root=None`、`require_lineage_signature=False`、`lineage_max_depth=DEFAULT_LINEAGE_MAX_DEPTH`，并在入口通过 `_validate_lineage_options` 校验参数组合（附加参数需启用 `check_lineage`、root 必须为已存在目录、depth 1..32）。`create_bundle` 将参数透传打包前的 `verify_manifest`，打包失败报告（`_failed_creation_report`）与成功报告的顶层在启用时附带 `lineage` 报告；`verify_bundle` 解包后将参数透传内嵌 `manifest.json` 的 `verify_manifest`，启用时顶层报告与内嵌 `manifest` 均附带 `lineage`。来源链失败使 `ok=false`；bundle 打包失败时不创建/覆盖输出；默认关闭时所有报告字段与 ZIP 字节不变。
+- `aisec_eval/cli.py`：抽出 `_parse_lineage_options` / `_require_lineage_signing_key` 复用 `verify-manifest` 既有参数校验与错误消息；`bundle` 与 `verify-bundle` 新增 `--check-lineage`、`--lineage-root DIR`、`--require-lineage-signature`、`--lineage-max-depth N`；`--require-lineage-signature` 需配合 `--check-lineage` 与 `--signing-key-env`；非法参数组合/非目录/深度越界/缺密钥 env 退出 2；文本成功输出追加 `来源链=verified/checked`，失败 stderr 追加 `- [lineage] ...`，JSON 原样输出含 `lineage` 的报告。来源链校验失败退出 1；不开启时文本/JSON/退出码与 0.42 一致。
+- 复用 0.41 来源链验真核心与 `lineage` 报告结构（`enabled/root/max_depth/checked/verified/errors/sources`），不修改 `lineage.py`、`verification.py`、manifest schema 或 bundle 归档布局；bundle 仍只含根 `manifest.json` 与其引用产物，不内嵌外部来源清单，离线验真通过原始路径/cwd 相对路径或 `--lineage-root` 访问外部来源目录。
+
+### 兼容性与验证
+- 默认关闭时（未启用 `check_lineage`）既有 bundle 字节、`bundle`/`verify-bundle` 文本与 JSON 字段、退出码与 CI 回归完全不变；启用时 bundle 归档字节与不启用时相同（仅校验增强，不写额外字段进 ZIP/manifest）；`--require-lineage-signature` 仅要求外部来源清单签名，不改变根 manifest 自身 `--require-signature` 策略。内置目录仍为 46 实验 / 129 payload。
+- 新增 `tests/test_release_043.py`（5 个测试函数）：默认关闭时无 `lineage` 字段且启用后 ZIP 字节一致；CLI JSON/文本成功输出（`bundle`/`verify-bundle` `来源链=1/1`）、无 provenance 清单 `checked=0` 通过；来源产物/来源 manifest 篡改时 `bundle --check-lineage` 不创建新输出且保留已有文件、CLI 退出 1 与 `- [lineage]` 错误；`verify-bundle --check-lineage` 来源搬迁后缺失失败、`--lineage-root` 重定位成功、强制来源签名缺密钥/unsigned/错误密钥拒绝、重定位后篡改失败；三层链构建与 `verify-bundle`/`bundle` 深度上限 1 拒绝；库级与 CLI 参数组合/目录/深度/缺密钥 env 全覆盖；`bundle --help`/`verify-bundle --help` 均包含四个新参数。全量 `pytest tests` → **431 passed in 298.77s (0:04:58)**（日志见 `docs/live-scan-2026-12-27.md` 6.47）。
+- README/CHANGELOG/docs/reproduction 同步更新到 0.43.0；版本号更新于 `pyproject.toml`、`aisec_eval/__init__.py`、`Dockerfile`、`aisec_eval/http.py` 与既有测试硬编码；`.github/workflows/ai-security-ci.yml` 增加 `bundle --help`/`verify-bundle --help` 新参数断言，并在 container 与 demo-e2e 增加 bundle/verify-bundle 来源链门禁（签名来源链打包/验真 JSON 断言、空 `--lineage-root` 与 `--lineage-max-depth 1` 失败退出 1 且不产新 bundle）。
+
+- 产物与实测（2026-12-30）：全量 pytest **431 passed / 298.769s**；wheel `323,412 bytes` SHA-256 `bf8d50a0dd8e7032ef9d2e40d5e74b1f80300b4c9d1720141260f43b76b79f18`、sdist（大小/SHA-256 见 `docs/live-scan-2026-12-27.md` 6.47）；干净 venv wheel E2E `ok=true`（0.43 bundle/verify-bundle 来源链门禁与 0.41/0.42 回归）；Docker `ai-security-eval:0.43.0` 构建成功且容器 smoke 120 行 exit 0（含 `container bundle/verify-bundle source-lineage gate OK`）；workflow YAML 解析、76 个内嵌 Python 块 compile 与 10 个 shell 块 `bash -n` 通过；本地提交并建立 `v0.43.0` annotated tag。详见 `docs/live-scan-2026-12-27.md` 6.47。
+
 ## 0.42.0 — 2026-12-30
 
 ### CI 来源链预使用门禁（ci --check-lineage）

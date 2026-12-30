@@ -895,28 +895,23 @@ def _load_signing_key(args: argparse.Namespace) -> tuple[bytes | None, int | Non
     return signing_key, None
 
 
-def cmd_verify_manifest(args: argparse.Namespace) -> int:
-    manifest_path = Path(args.manifest)
-    if not manifest_path.is_file():
-        print(f"错误：manifest 不存在：{manifest_path}", file=sys.stderr)
-        return 2
-    artifact_root = Path(args.artifact_root) if args.artifact_root else None
-    if artifact_root is not None and not artifact_root.is_dir():
-        print(f"错误：--artifact-root 不是目录：{artifact_root}", file=sys.stderr)
-        return 2
+def _parse_lineage_options(
+    args: argparse.Namespace,
+) -> tuple[dict[str, object] | None, int | None]:
+    """Validate --check-lineage and its companion options for verification commands."""
     lineage_root = Path(args.lineage_root) if args.lineage_root else None
     if lineage_root is not None and not args.check_lineage:
         print("错误：--lineage-root 需要同时指定 --check-lineage", file=sys.stderr)
-        return 2
+        return None, 2
     if args.require_lineage_signature and not args.check_lineage:
         print("错误：--require-lineage-signature 需要同时指定 --check-lineage", file=sys.stderr)
-        return 2
+        return None, 2
     if args.lineage_max_depth is not None and not args.check_lineage:
         print("错误：--lineage-max-depth 需要同时指定 --check-lineage", file=sys.stderr)
-        return 2
+        return None, 2
     if lineage_root is not None and not lineage_root.is_dir():
         print(f"错误：--lineage-root 不是目录：{lineage_root}", file=sys.stderr)
-        return 2
+        return None, 2
     lineage_max_depth = (
         args.lineage_max_depth
         if args.lineage_max_depth is not None
@@ -927,16 +922,48 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
             f"错误：--lineage-max-depth 必须在 1..{LINEAGE_MAX_DEPTH_LIMIT} 之间",
             file=sys.stderr,
         )
-        return 2
-    signing_key, error_code = _load_signing_key(args)
-    if error_code is not None:
-        return error_code
+        return None, 2
+    return (
+        {
+            "check_lineage": bool(args.check_lineage),
+            "lineage_root": lineage_root,
+            "require_lineage_signature": bool(args.require_lineage_signature),
+            "lineage_max_depth": lineage_max_depth,
+        },
+        None,
+    )
+
+
+def _require_lineage_signing_key(
+    args: argparse.Namespace, signing_key: bytes | None
+) -> int | None:
     if args.require_lineage_signature and signing_key is None:
         print(
             "错误：--require-lineage-signature 需要同时通过 --signing-key-env 指定签名密钥环境变量",
             file=sys.stderr,
         )
         return 2
+    return None
+
+
+def cmd_verify_manifest(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.manifest)
+    if not manifest_path.is_file():
+        print(f"错误：manifest 不存在：{manifest_path}", file=sys.stderr)
+        return 2
+    artifact_root = Path(args.artifact_root) if args.artifact_root else None
+    if artifact_root is not None and not artifact_root.is_dir():
+        print(f"错误：--artifact-root 不是目录：{artifact_root}", file=sys.stderr)
+        return 2
+    lineage_options, error_code = _parse_lineage_options(args)
+    if error_code is not None:
+        return error_code
+    signing_key, error_code = _load_signing_key(args)
+    if error_code is not None:
+        return error_code
+    error_code = _require_lineage_signing_key(args, signing_key)
+    if error_code is not None:
+        return error_code
     try:
         report = verify_manifest(
             manifest_path,
@@ -945,10 +972,7 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
             allow_running=bool(args.allow_running),
             signing_key=signing_key,
             require_signature=bool(args.require_signature),
-            check_lineage=bool(args.check_lineage),
-            lineage_root=lineage_root,
-            require_lineage_signature=bool(args.require_lineage_signature),
-            lineage_max_depth=lineage_max_depth,
+            **lineage_options,
         )
     except OSError as exc:
         print(f"错误：无法读取 manifest：{manifest_path}: {exc}", file=sys.stderr)
@@ -1013,7 +1037,13 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     if artifact_root is not None and not artifact_root.is_dir():
         print(f"错误：--artifact-root 不是目录：{artifact_root}", file=sys.stderr)
         return 2
+    lineage_options, error_code = _parse_lineage_options(args)
+    if error_code is not None:
+        return error_code
     signing_key, error_code = _load_signing_key(args)
+    if error_code is not None:
+        return error_code
+    error_code = _require_lineage_signing_key(args, signing_key)
     if error_code is not None:
         return error_code
     try:
@@ -1024,6 +1054,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             signing_key=signing_key,
             require_signature=bool(args.require_signature),
             max_uncompressed_bytes=args.max_bundle_bytes,
+            **lineage_options,
         )
     except BundleError as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -1043,10 +1074,16 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             sig_text = " 签名=verified"
         elif sig.get("present"):
             sig_text = " 签名=未验证"
+        lineage = report.get("lineage")
+        lineage_text = ""
+        if isinstance(lineage, dict):
+            lineage_text = (
+                f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
+            )
         print(
             f"bundle 已生成：{report['bundle']} 条目={report['entry_count']} "
             f"大小={report['bundle_size']} sha256={report['bundle_sha256']} "
-            f"run_id={report['run_id']} status={report['status']}{sig_text}"
+            f"run_id={report['run_id']} status={report['status']}{sig_text}{lineage_text}"
         )
         return 0
     print(
@@ -1060,6 +1097,10 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         print(f"- [manifest] {err}", file=sys.stderr)
     for err in manifest_report.get("artifact_errors", []):
         print(f"- [{err['kind']}] {err['location']}: {err['message']}", file=sys.stderr)
+    lineage = report.get("lineage")
+    if isinstance(lineage, dict):
+        for err in lineage.get("errors", []):
+            print(f"- [lineage] {err}", file=sys.stderr)
     return 1
 
 
@@ -1080,7 +1121,13 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"错误：--expected-sha256 无效：{exc}", file=sys.stderr)
             return 2
+    lineage_options, error_code = _parse_lineage_options(args)
+    if error_code is not None:
+        return error_code
     signing_key, error_code = _load_signing_key(args)
+    if error_code is not None:
+        return error_code
+    error_code = _require_lineage_signing_key(args, signing_key)
     if error_code is not None:
         return error_code
     try:
@@ -1092,6 +1139,7 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
             signing_key=signing_key,
             require_signature=bool(args.require_signature),
             max_uncompressed_bytes=args.max_bundle_bytes,
+            **lineage_options,
         )
     except OSError as exc:
         print(f"错误：无法读取 bundle：{bundle_path}: {exc}", file=sys.stderr)
@@ -1108,17 +1156,27 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
             sig_text = " 签名=verified"
         elif sig.get("present"):
             sig_text = " 签名=未验证"
+        lineage = report.get("lineage")
+        lineage_text = ""
+        if isinstance(lineage, dict):
+            lineage_text = (
+                f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
+            )
         print(
             f"bundle 校验通过：run_id={report['run_id']} status={report['status']} "
             f"条目={report['entry_count']} 产物={report['passed']}/{report['checked']}"
-            f"{sig_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
+            f"{sig_text}{lineage_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
         )
         return 0
     manifest_report = report.get("manifest") or {}
+    lineage = report.get("lineage")
+    if not isinstance(lineage, dict):
+        lineage = manifest_report.get("lineage")
     total_errors = (
         len(report.get("bundle_errors", []))
         + len(manifest_report.get("manifest_errors", []))
         + len(manifest_report.get("artifact_errors", []))
+        + (len(lineage.get("errors", [])) if isinstance(lineage, dict) else 0)
     )
     print(
         f"bundle 校验失败：run_id={report.get('run_id')} status={report.get('status')} "
@@ -1131,6 +1189,9 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         print(f"- [manifest] {err}", file=sys.stderr)
     for err in manifest_report.get("artifact_errors", []):
         print(f"- [{err['kind']}] {err['location']}: {err['message']}", file=sys.stderr)
+    if isinstance(lineage, dict):
+        for err in lineage.get("errors", []):
+            print(f"- [lineage] {err}", file=sys.stderr)
     return 1
 
 
@@ -1446,6 +1507,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="从该环境变量读取 HMAC 签名密钥并在打包前验证 manifest 签名")
     bp.add_argument("--require-signature", action="store_true",
                     help="要求 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
+    bp.add_argument("--check-lineage", action="store_true",
+                    help="打包前递归校验 manifest 的 baseline_manifest/retest_manifest 外部来源链")
+    bp.add_argument("--lineage-root", default=None, metavar="DIR",
+                    help="配合 --check-lineage：在指定目录下按相对路径/文件名查找重定位后的外部来源清单")
+    bp.add_argument("--require-lineage-signature", action="store_true",
+                    help="配合 --check-lineage：要求每个外部来源清单都带有有效 HMAC 签名（复用 --signing-key-env）")
+    bp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
+                    help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     bp.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES,
                     help=f"解压后内容大小上限字节数（默认 {DEFAULT_MAX_BUNDLE_BYTES}）")
     bp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
@@ -1466,6 +1535,14 @@ def build_parser() -> argparse.ArgumentParser:
                      help="从该环境变量读取 HMAC 签名密钥并验证内嵌 manifest 签名")
     vbp.add_argument("--require-signature", action="store_true",
                      help="要求内嵌 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
+    vbp.add_argument("--check-lineage", action="store_true",
+                     help="递归校验内嵌 manifest 的 baseline_manifest/retest_manifest 外部来源链")
+    vbp.add_argument("--lineage-root", default=None, metavar="DIR",
+                     help="配合 --check-lineage：在指定目录下按相对路径/文件名查找外部来源清单")
+    vbp.add_argument("--require-lineage-signature", action="store_true",
+                     help="配合 --check-lineage：要求每个外部来源清单都带有有效 HMAC 签名（复用 --signing-key-env）")
+    vbp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
+                     help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     vbp.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES,
                      help=f"解压后内容大小上限字节数（默认 {DEFAULT_MAX_BUNDLE_BYTES}）")
     vbp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
