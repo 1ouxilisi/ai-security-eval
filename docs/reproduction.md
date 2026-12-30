@@ -1,4 +1,4 @@
-# 外部复现指南（0.39.0）
+# 外部复现指南（0.40.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.39.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.39.0
+pip install ai_security_eval-0.40.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.40.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-039 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-039\Scripts\python.exe dist\ai_security_eval-0.39.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-040 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-040\Scripts\python.exe dist\ai_security_eval-0.40.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-039\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-040\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.39.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.40.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测与 0.39 的 CI 基线清单验真
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真与 0.40 的 CI 复测源清单验真
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -176,7 +176,7 @@ skip_preflight: true
 
 判定口径：`--retest-verdicts` 必须配合 `--retest-from`；`--retest-from` 与 `--labs/--owasp/--surface/--search/--baseline` 互斥，非法 verdict、缺失/不兼容/无匹配 finding 的基线或缺失任务均在创建输出目录、写 manifest、加锁和发起请求前退出 2。retest 模式创建单条 `surface=retest`/`retest=true` 分片记录，直接以 `scan --retest-from ... --scan-id <run_id>` 生成最终 `scan-<run_id>.*`，不执行分片合并，`steps` 中 `merge` 记录 `ok=true/skipped=true/reason=retest_single_report`，`artifacts.shards` 与 `artifacts.merged` 指向同一组最终报告；manifest 顶层写 `retest_from` 与执行后 `retest` 元数据，coverage 按 `selected_keys` 核算并要求 100% 覆盖（缺失/额外任务始终阻断，`--allow-partial` 不能绕过）；`validate_retest_report` 在执行后核对报告 `metadata.retest` 的 schema、`partial`、基线哈希、判定集合、选中任务/keys 与计数恒等式，不一致 fail-closed。`verify-manifest` 校验 `retest_from`/`retest` 成对、结构/类型/计数/key 集合与 `merged.summary` 一致性，拒绝 retest 清单携带 `baseline` 或 `artifacts.diff`，`status=passed` 时要求非空 `retest`，旧清单无该字段保持兼容。`suite` 目标引用的 CI 配置同样可使用 `target` + `retest_from` + `retest_verdicts`，并由 suite 递归验真。
 
-### CI 基线清单验真（0.39.0）
+### CI 基线清单验真（0.40.0）
 
 用上一份已完成 CI 的 manifest 作为 diff 基线，先验 manifest/产物/可选签名，再取其中已验真的合并报告：
 
@@ -209,21 +209,62 @@ fail_on_new: vulnerable
 skip_preflight: true
 ```
 
-判定口径：只接受 `manifest_type=ci`、`verify_manifest` 通过且已完成的全量 CI manifest（`passed/exit_code=0` 或门禁失败 `failed/exit_code=1`）；`failed/2`、`running`、`interrupted`、选择性复测 partial manifest、非 CI 文件、被篡改的 manifest/产物、错误密钥、未签名但开启 `--require-baseline-signature`、缺失/为空密钥环境变量，以及与当前目标身份不兼容的基线，均在创建输出目录、写 manifest、加锁与发请求前退出 2。`--baseline-manifest` 与 `--baseline`/`--retest-from` 互斥；`--baseline-signing-key-env` 省略时复用 `--manifest-signing-key-env` 的密钥。当前 manifest 顶层写入 `baseline_manifest` 溯源对象（`manifest/manifest_sha256/run_id/status/exit_code/merged_report/merged_sha256/signature_present/signature_required/signature_verified/signature_key_id`），`diff.baseline` 指向基线 manifest 路径；`--dry-run` 输出相同溯源且零请求。`verify-manifest` 校验 `baseline_manifest` 字段集合/类型/状态与签名组合一致性，以及 passed 带基线声明时 `artifacts.diff` 必须非空。
+判定口径：只接受 `manifest_type=ci`、`verify_manifest` 通过且已完成的全量 CI manifest（`passed/exit_code=0` 或门禁失败 `failed/exit_code=1`）；`failed/2`、`running`、`interrupted`、选择性复测 partial manifest、非 CI 文件、被篡改的 manifest/产物、错误密钥、未签名但开启 `--require-baseline-signature`、缺失/为空密钥环境变量，以及与当前目标身份不兼容的基线，均在创建输出目录、写 manifest、加锁与发请求前退出 2。`--baseline-manifest` 与 `--baseline`/`--retest-from`/`--retest-from-manifest` 互斥；`--baseline-signing-key-env` 省略时复用 `--manifest-signing-key-env` 的密钥。当前 manifest 顶层写入 `baseline_manifest` 溯源对象（`manifest/manifest_sha256/run_id/status/exit_code/merged_report/merged_sha256/signature_present/signature_required/signature_verified/signature_key_id`），`diff.baseline` 指向基线 manifest 路径；`--dry-run` 输出相同溯源且零请求。`verify-manifest` 校验 `baseline_manifest` 字段集合/类型/状态与签名组合一致性，以及 passed 带基线声明时 `artifacts.diff` 必须非空。
+
+### CI 复测源清单验真（0.40.0）
+
+用上一份已完成 CI manifest（全量或选择性复测）作为复测来源，先验 manifest/产物/可选签名，再用其中已验真的合并报告选择复测任务：
+
+```bash
+# 1) 生成并签名一份带漏洞的 CI manifest（--fail-on never 允许 passed/0；也可用 failed/1 门禁失败清单）
+export AISEC_MANIFEST_KEY='replace-with-high-entropy-secret'
+aisec-eval ci --target examples/mock-target.json --labs llm01-1,llm01-2 \
+  --skip-preflight --run-id ci-base --output-dir reports \
+  --manifest-signing-key-env AISEC_MANIFEST_KEY --fail-on never
+
+# 2) 以该 CI manifest 为复测来源：强制验签，仅重测其中 VULNERABLE/ERROR 任务
+export AISEC_RETEST_KEY="$AISEC_MANIFEST_KEY"
+aisec-eval ci --target examples/mock-target.json \
+  --skip-preflight --run-id ci-retest --output-dir reports \
+  --retest-from-manifest reports/ci-base-manifest.json \
+  --require-retest-signature --retest-signing-key-env AISEC_RETEST_KEY \
+  --manifest-signing-key-env AISEC_MANIFEST_KEY --fail-on vulnerable
+aisec-eval verify-manifest reports/ci-retest-manifest.json --require-status passed
+
+# 3) 链式复测：上一轮 retest manifest 本身也可作为下一轮 --retest-from-manifest 来源
+aisec-eval ci --target examples/mock-target.json \
+  --skip-preflight --run-id ci-retest-2 --output-dir reports \
+  --retest-from-manifest reports/ci-retest-manifest.json \
+  --require-retest-signature --retest-signing-key-env AISEC_RETEST_KEY \
+  --fail-on vulnerable
+```
+
+CI 配置 `version: 1` 等价字段（`retest_from_manifest` 相对配置文件目录解析，`retest_signing_key_env` 只写环境变量名，不写密钥）：
+
+```yaml
+version: 1
+target: examples/mock-target.json
+retest_from_manifest: reports/ci-base-manifest.json
+retest_require_signature: true
+retest_signing_key_env: AISEC_RETEST_KEY
+skip_preflight: true
+```
+
+判定口径：`--retest-from-manifest` 复用 `verify_manifest` 完整验真源 CI manifest/全部产物/可选 HMAC 签名，只接受 `manifest_type=ci` 且已完成的 `passed/0` 或 `failed/1`（包括选择性复测 partial manifest；拒绝 `failed/2`、`running`、`interrupted`、非 CI 文件、被篡改的 manifest/产物、错误密钥、未签名但开启 `--require-retest-signature`、缺失/为空密钥环境变量）；之后复核 `artifacts.merged` 唯一 `scan-<run_id>.json` 的 SHA-256 与 `merged.summary` 计数，校验 `baseline_identity` 兼容并选取 `VULNERABLE`/`ERROR` 任务（`--retest-verdicts` 可收窄为 `vulnerable` 或 `error`）。已验真合并报告原始字节会写入运行期临时快照传给 `scan --retest-from` 并在结束后清理，不进入输出目录；复测报告的 `baseline_sha256` 与当前 manifest 的 `retest_manifest.merged_sha256` 相等。`--retest-from-manifest` 与 `--retest-from`、`--labs/--owasp/--surface/--search/--baseline/--baseline-manifest` 互斥；`--retest-signing-key-env` 省略时复用 `--manifest-signing-key-env`，只提供复测源密钥时当前 manifest 不签名。当前 manifest 顶层写 `retest_from_manifest`、`retest_manifest`（与 `baseline_manifest` 相同的 11 字段溯源）与 `retest`，不写 `retest_from`/`baseline`/`baseline_manifest`/`artifacts.diff`；`--dry-run` 输出相同溯源且零请求；`verify-manifest` 校验 `retest_from_manifest`/`retest_manifest`/`retest` 成对与 `retest_manifest` 完整 schema/签名组合；suite 目标引用含这些字段的 CI 配置可实际运行并递归验真。
 
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.39.0 .
-docker run --rm ai-security-eval:0.39.0 --version
-docker run --rm ai-security-eval:0.39.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.39.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.40.0 .
+docker run --rm ai-security-eval:0.40.0 --version
+docker run --rm ai-security-eval:0.40.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.40.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.39.0-py3-none-any.whl ai_security_eval-0.39.0.tar.gz
+sha256sum ai_security_eval-0.40.0-py3-none-any.whl ai_security_eval-0.40.0.tar.gz
 ```
 
-本版本（0.39.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.43 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.40.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.44 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

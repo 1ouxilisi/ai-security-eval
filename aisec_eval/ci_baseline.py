@@ -1,9 +1,13 @@
 """Load a verified merged scan report from a previous CI manifest.
 
-This closes the baseline provenance gap for ``ci --baseline``: instead of
-trusting an arbitrary ``scan-*.json`` file, callers can point at a completed CI
-manifest, which is first verified (artifact digests and optional HMAC
-signature) and then yields the merged scan report used for diffing.
+Two provenance-checked entry points share the same verification core:
+
+* ``load_baseline_scan_from_manifest`` rejects partial (selective-retest)
+  manifests and supplies a full-run baseline for ``ci --baseline-manifest``.
+* ``load_retest_scan_from_manifest`` accepts any completed CI manifest
+  (full or selective-retest) and returns the verified merged report bytes so
+  ``ci --retest-from-manifest`` can safely build its retest plan and feed an
+  immutable snapshot to the scan subprocess.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from .verification import verify_manifest
 
 
 class CIBaselineError(ValueError):
-    """Raised when a baseline CI manifest cannot be verified or used."""
+    """Raised when a baseline/retest-source CI manifest cannot be verified or used."""
 
 
 def _artifact_error_messages(report: dict[str, Any]) -> list[str]:
@@ -31,47 +35,54 @@ def _artifact_error_messages(report: dict[str, Any]) -> list[str]:
     return messages
 
 
-def _safe_relative_path(rel: Any, manifest_dir: Path) -> Path:
+def _safe_relative_path(rel: Any, manifest_dir: Path, role: str) -> Path:
+    noun = "基线" if role == "baseline" else "复测源"
     if not isinstance(rel, str) or not rel.strip():
-        raise CIBaselineError("基线 CI manifest 的合并报告缺少 relative_path")
+        raise CIBaselineError(f"{noun} CI manifest 的合并报告缺少 relative_path")
     if "\\" in rel or rel.startswith("/") or PurePosixPath(rel).is_absolute():
-        raise CIBaselineError(f"基线 CI manifest 的合并报告 relative_path 非法：{rel!r}")
+        raise CIBaselineError(f"{noun} CI manifest 的合并报告 relative_path 非法：{rel!r}")
     pure = PurePosixPath(rel)
     if any(part in {"", ".", ".."} for part in pure.parts):
-        raise CIBaselineError(f"基线 CI manifest 的合并报告 relative_path 非法：{rel!r}")
+        raise CIBaselineError(f"{noun} CI manifest 的合并报告 relative_path 非法：{rel!r}")
     root = manifest_dir.resolve()
     candidate = (manifest_dir / pure).resolve()
     try:
         candidate.relative_to(root)
     except ValueError as exc:
         raise CIBaselineError(
-            f"基线 CI manifest 的合并报告越出 manifest 目录：{rel!r}"
+            f"{noun} CI manifest 的合并报告越出 manifest 目录：{rel!r}"
         ) from exc
     return candidate
 
 
-def load_baseline_scan_from_manifest(
+def _has_retest_fields(manifest: dict[str, Any]) -> bool:
+    return any(
+        manifest.get(key) is not None
+        for key in ("retest", "retest_from", "retest_from_manifest", "retest_manifest")
+    )
+
+
+def _load_manifest_scan(
     path: str | Path,
     *,
-    signing_key: bytes | str | None = None,
-    require_signature: bool = False,
-) -> tuple[ScanReport, dict[str, Any]]:
-    """Verify *path* as a full CI run manifest and load its merged report.
-
-    Accepted baseline manifests: ``status == "passed"`` with ``exit_code == 0``
-    or ``status == "failed"`` with ``exit_code == 1`` (a gate failure still
-    contains a complete merged report).  ``running`` / ``interrupted`` /
-    ``failed`` with exit code 2 and selective-retest manifests are rejected.
-    """
+    signing_key: bytes | str | None,
+    require_signature: bool,
+    role: str,
+) -> tuple[ScanReport, dict[str, Any], bytes]:
+    noun = "基线" if role == "baseline" else "复测源"
     manifest_path = Path(path)
     if require_signature and signing_key is None:
+        if role == "baseline":
+            raise CIBaselineError(
+                "要求基线签名校验但未提供签名密钥（--baseline-signing-key-env）"
+            )
         raise CIBaselineError(
-            "要求基线签名校验但未提供签名密钥（--baseline-signing-key-env）"
+            "要求复测源签名校验但未提供签名密钥（--retest-signing-key-env 或 --manifest-signing-key-env）"
         )
     try:
         raw = manifest_path.read_bytes()
     except OSError as exc:
-        raise CIBaselineError(f"基线 manifest 无法读取：{manifest_path}: {exc}") from exc
+        raise CIBaselineError(f"{noun} manifest 无法读取：{manifest_path}: {exc}") from exc
 
     try:
         report = verify_manifest(
@@ -80,50 +91,63 @@ def load_baseline_scan_from_manifest(
             require_signature=require_signature,
         )
     except OSError as exc:
-        raise CIBaselineError(f"基线 manifest 无法读取：{manifest_path}: {exc}") from exc
+        raise CIBaselineError(f"{noun} manifest 无法读取：{manifest_path}: {exc}") from exc
 
     errors = list(report.get("manifest_errors") or [])
     errors.extend(_artifact_error_messages(report))
     if not report.get("ok"):
-        label = (
-            "基线 CI manifest 校验失败"
-            if report.get("manifest_type") == "ci"
-            else "基线文件不是有效的 CI manifest"
-        )
+        if role == "baseline":
+            label = (
+                "基线 CI manifest 校验失败"
+                if report.get("manifest_type") == "ci"
+                else "基线文件不是有效的 CI manifest"
+            )
+        else:
+            label = (
+                "复测源 CI manifest 校验失败"
+                if report.get("manifest_type") == "ci"
+                else "复测源文件不是有效的 CI manifest"
+            )
         detail = "；".join(errors) if errors else "未知校验错误"
         raise CIBaselineError(f"{label}：{detail}")
     if report.get("manifest_type") != "ci":
         raise CIBaselineError(
-            f"基线 manifest 必须是 CI manifest（实际：{report.get('manifest_type')!r}）"
+            f"{noun} manifest 必须是 CI manifest（实际：{report.get('manifest_type')!r}）"
         )
 
     try:
         manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:  # pragma: no cover
-        raise CIBaselineError(f"基线 CI manifest JSON 无法解析：{exc}") from exc
+        raise CIBaselineError(f"{noun} CI manifest JSON 无法解析：{exc}") from exc
     if not isinstance(manifest, dict):  # pragma: no cover - verify_manifest rejects
-        raise CIBaselineError("基线 CI manifest 顶层必须是 JSON 对象")
+        raise CIBaselineError(f"{noun} CI manifest 顶层必须是 JSON 对象")
 
     run_id = manifest.get("run_id")
     status = manifest.get("status")
     exit_code = manifest.get("exit_code")
     if not isinstance(run_id, str) or not run_id.strip():  # pragma: no cover
-        raise CIBaselineError("基线 CI manifest 缺少合法 run_id")
+        raise CIBaselineError(f"{noun} CI manifest 缺少合法 run_id")
     if status == "passed" and exit_code == 0:
         pass
     elif status == "failed" and exit_code == 1:
         pass
     elif status == "failed" and exit_code == 2:
         raise CIBaselineError(
-            "基线 CI manifest 是失败中止的清单（status=failed, exit_code=2），"
-            "没有可用于对比的完整合并报告"
+            f"{noun} CI manifest 是失败中止的清单（status=failed, exit_code=2），"
+            f"没有可用于{'对比' if role == 'baseline' else '复测'}的完整合并报告"
         )
     else:
+        if role == "baseline":
+            raise CIBaselineError(
+                "基线 CI manifest 必须是已完成的全量运行（status=passed/exit_code=0 "
+                f"或 status=failed/exit_code=1），实际为 status={status!r} exit_code={exit_code!r}"
+            )
         raise CIBaselineError(
-            "基线 CI manifest 必须是已完成的全量运行（status=passed/exit_code=0 "
-            f"或 status=failed/exit_code=1），实际为 status={status!r} exit_code={exit_code!r}"
+            "复测源 CI manifest 必须是已完成的全量或选择性复测运行"
+            "（status=passed/exit_code=0 或 status=failed/exit_code=1），"
+            f"实际为 status={status!r} exit_code={exit_code!r}"
         )
-    if manifest.get("retest") is not None or manifest.get("retest_from") is not None:
+    if role == "baseline" and _has_retest_fields(manifest):
         raise CIBaselineError(
             "基线 CI manifest 是选择性复测清单（partial），不能作为全量 diff 基线；"
             "请改用未启用 --retest-from 的 CI manifest"
@@ -144,25 +168,25 @@ def load_baseline_scan_from_manifest(
     ]
     if len(matches) != 1:
         raise CIBaselineError(
-            f"基线 CI manifest 的 artifacts.merged 中缺少唯一的合并 JSON 报告：{expected_name}"
+            f"{noun} CI manifest 的 artifacts.merged 中缺少唯一的合并 JSON 报告：{expected_name}"
         )
     merged_record = matches[0]
     merged_rel = merged_record.get("relative_path")
-    merged_path = _safe_relative_path(merged_rel, manifest_path.resolve().parent)
+    merged_path = _safe_relative_path(merged_rel, manifest_path.resolve().parent, role)
     try:
         merged_raw = merged_path.read_bytes()
     except OSError as exc:
-        raise CIBaselineError(f"基线合并报告无法读取：{merged_path}: {exc}") from exc
+        raise CIBaselineError(f"{noun}合并报告无法读取：{merged_path}: {exc}") from exc
     actual_sha = hashlib.sha256(merged_raw).hexdigest()
     if actual_sha != merged_record.get("sha256"):
         raise CIBaselineError(
-            f"基线合并报告 SHA-256 不一致：{merged_rel}（期望 {merged_record.get('sha256')}，"
+            f"{noun}合并报告 SHA-256 不一致：{merged_rel}（期望 {merged_record.get('sha256')}，"
             f"实际 {actual_sha}）"
         )
     try:
         merged_report = ScanReport.from_dict(json.loads(merged_raw.decode("utf-8")))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
-        raise CIBaselineError(f"基线合并报告无法解析：{merged_rel}: {exc}") from exc
+        raise CIBaselineError(f"{noun}合并报告无法解析：{merged_rel}: {exc}") from exc
 
     manifest_merged = manifest.get("merged")
     manifest_summary = (
@@ -173,7 +197,7 @@ def load_baseline_scan_from_manifest(
             expected_value = manifest_summary.get(field)
             if expected_value is not None and expected_value != getattr(merged_report.summary, field):
                 raise CIBaselineError(
-                    f"基线 CI manifest 的 merged.summary.{field} 与合并报告不一致："
+                    f"{noun} CI manifest 的 merged.summary.{field} 与合并报告不一致："
                     f"{expected_value!r} != {getattr(merged_report.summary, field)!r}"
                 )
 
@@ -182,12 +206,12 @@ def load_baseline_scan_from_manifest(
     signature_verified = signature.get("verified")
     signature_key_id = signature.get("key_id")
     if signature_present and not (isinstance(signature_key_id, str) and signature_key_id.strip()):
-        raise CIBaselineError("基线 CI manifest 签名缺少合法 key_id")
+        raise CIBaselineError(f"{noun} CI manifest 签名缺少合法 key_id")
     if not signature_present:
         signature_key_id = None
         signature_verified = None
     if signature_verified is False:
-        raise CIBaselineError("基线 CI manifest 签名校验未通过")
+        raise CIBaselineError(f"{noun} CI manifest 签名校验未通过")
 
     provenance: dict[str, Any] = {
         "manifest": str(path),
@@ -202,4 +226,46 @@ def load_baseline_scan_from_manifest(
         "signature_verified": signature_verified,
         "signature_key_id": signature_key_id,
     }
+    return merged_report, provenance, merged_raw
+
+
+def load_baseline_scan_from_manifest(
+    path: str | Path,
+    *,
+    signing_key: bytes | str | None = None,
+    require_signature: bool = False,
+) -> tuple[ScanReport, dict[str, Any]]:
+    """Verify *path* as a full CI run manifest and load its merged report.
+
+    Accepted baseline manifests: ``status == "passed"`` with ``exit_code == 0``
+    or ``status == "failed"`` with ``exit_code == 1`` (a gate failure still
+    contains a complete merged report).  ``running`` / ``interrupted`` /
+    ``failed`` with exit code 2 and selective-retest manifests are rejected.
+    """
+    merged_report, provenance, _raw = _load_manifest_scan(
+        path,
+        signing_key=signing_key,
+        require_signature=require_signature,
+        role="baseline",
+    )
     return merged_report, provenance
+
+
+def load_retest_scan_from_manifest(
+    path: str | Path,
+    *,
+    signing_key: bytes | str | None = None,
+    require_signature: bool = False,
+) -> tuple[ScanReport, dict[str, Any], bytes]:
+    """Verify *path* as a completed CI manifest (full or partial retest) for retesting.
+
+    Returns ``(merged_report, provenance, merged_raw_bytes)``.  The raw bytes
+    are the exact verified merged report content (their SHA-256 equals
+    ``provenance["merged_sha256"]``) and can be fed to a retest scan snapshot.
+    """
+    return _load_manifest_scan(
+        path,
+        signing_key=signing_key,
+        require_signature=require_signature,
+        role="retest",
+    )

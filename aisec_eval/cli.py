@@ -1260,9 +1260,19 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--baseline-signing-key-env", default=None, metavar="VAR",
                     help="从该环境变量读取基线 CI manifest 验签密钥（默认复用 --manifest-signing-key-env）")
     cp.add_argument("--retest-from", default=None, metavar="BASELINE_JSON",
-                    help="选择性复测：以基线 scan JSON 中 VULNERABLE/ERROR 任务为范围，单报告执行并写入 manifest.retest（不能与 --labs/--owasp/--surface/--search/--baseline/--baseline-manifest 同时使用）")
+                    help="选择性复测：以基线 scan JSON 中 VULNERABLE/ERROR 任务为范围，单报告执行并写入 manifest.retest（不能与 --retest-from-manifest/--labs/--owasp/--surface/--search/--baseline/--baseline-manifest 同时使用）")
+    cp.add_argument("--retest-from-manifest", default=None, metavar="CI_MANIFEST",
+                    help="选择性复测源 CI manifest 路径：先校验清单/产物/可选签名，再用其中已验真的合并报告确定复测范围（不能与 --retest-from/--labs/--owasp/--surface/--search/--baseline/--baseline-manifest 同时使用）")
+    cp.add_argument("--require-retest-signature", dest="retest_require_signature",
+                    action="store_true", default=None,
+                    help="要求复测源 CI manifest 必须带有效 HMAC 签名（覆盖配置 retest_require_signature）")
+    cp.add_argument("--no-require-retest-signature", dest="retest_require_signature",
+                    action="store_false",
+                    help="关闭配置中的 retest_require_signature")
+    cp.add_argument("--retest-signing-key-env", default=None, metavar="VAR",
+                    help="从该环境变量读取复测源 CI manifest 验签密钥（默认复用 --manifest-signing-key-env）")
     cp.add_argument("--retest-verdicts", default=None, metavar="LIST",
-                    help="配合 --retest-from：复测的基线判定集合（逗号分隔，默认 vulnerable,error；仅支持 VULNERABLE,ERROR）")
+                    help="配合 --retest-from 或 --retest-from-manifest：复测的基线判定集合（逗号分隔，默认 vulnerable,error；仅支持 VULNERABLE,ERROR）")
     cp.add_argument("--waivers", help="YAML/JSON 豁免文件；已登记漏洞保留在报告中但不再触发门禁，过期即失败")
     cp.add_argument("--fail-on-new", choices=["vulnerable", "any", "never"], default="vulnerable")
     cp.add_argument("--fail-on", choices=["vulnerable", "error", "never"], default="vulnerable")

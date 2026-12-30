@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,11 @@ from typing import Any
 from . import __version__
 from .atomic import atomic_write_text
 from .catalog import DEFAULT_CATALOG, CatalogError, catalog_fingerprint, filter_labs, load_catalog
-from .ci_baseline import CIBaselineError, load_baseline_scan_from_manifest
+from .ci_baseline import (
+    CIBaselineError,
+    load_baseline_scan_from_manifest,
+    load_retest_scan_from_manifest,
+)
 from .cli import CI_NUMERIC_CHECKS, _numeric_arg_errors, _parse_csv, main as cli_main
 from .diffing import diff_reports, record_key, validate_baseline_identity
 from .engine import build_tasks
@@ -20,7 +25,13 @@ from .merging import expected_payload_keys
 from .locking import RunLock, RunLockError
 from .models import EvalRecord, MAX_REPEAT, ScanReport, local_now
 from .regression import run_regression, write_regression_reports
-from .retesting import RetestError, parse_retest_verdicts, prepare_retest, validate_retest_report
+from .retesting import (
+    RetestError,
+    parse_retest_verdicts,
+    prepare_retest,
+    prepare_retest_report,
+    validate_retest_report,
+)
 from .targets import ConfigError, load_generic_config, run_generic_preflight, validate_config
 from .verification import sign_manifest
 from .waivers import WaiverError, apply_waivers, load_waivers
@@ -129,13 +140,14 @@ def _retest_key_parts(key: str) -> tuple[str, int]:
 def _scan_argv(args: Any, shard: dict[str, Any], admin_user: str | None,
                admin_password: str | None, alice_user: str | None,
                alice_password: str | None, formats: str,
-               retest_info: dict[str, Any] | None = None) -> list[str]:
+               retest_info: dict[str, Any] | None = None,
+               retest_source: str | None = None) -> list[str]:
     if retest_info is not None:
         argv = [
             "scan", "--target", args.target, "--base-url", args.base_url,
             "--user", args.user, "--password", args.password,
             "--catalog", args.catalog,
-            "--retest-from", str(args.retest_from),
+            "--retest-from", str(retest_source or args.retest_from),
             "--retest-verdicts", ",".join(retest_info["verdicts"]),
             "--workers", str(args.workers),
             "--retries", str(args.retries), "--timeout", str(args.timeout),
@@ -190,16 +202,30 @@ def run_ci(args: Any) -> int:
     if args.repeat < 1 or args.repeat > MAX_REPEAT:
         numeric_errors.append(f"--repeat 必须在 1..{MAX_REPEAT} 之间：{args.repeat}")
     retest_from = getattr(args, "retest_from", None)
+    retest_from_manifest = getattr(args, "retest_from_manifest", None)
     retest_raw = getattr(args, "retest_verdicts", None)
     baseline_manifest_arg = getattr(args, "baseline_manifest", None)
     baseline_arg = getattr(args, "baseline", None)
     baseline_require_signature = bool(getattr(args, "baseline_require_signature", None))
     baseline_key_env = getattr(args, "baseline_signing_key_env", None)
     manifest_signing_key_env = getattr(args, "manifest_signing_key_env", None)
+    retest_require_signature = bool(getattr(args, "retest_require_signature", None))
+    retest_key_env = getattr(args, "retest_signing_key_env", None)
     retest_verdicts: tuple[str, ...] | None = None
-    if retest_raw is not None and not retest_from:
-        numeric_errors.append("--retest-verdicts 需要同时指定 --retest-from")
-    if retest_from:
+    if retest_raw is not None and not (retest_from or retest_from_manifest):
+        numeric_errors.append(
+            "--retest-verdicts 需要同时指定 --retest-from 或 --retest-from-manifest"
+        )
+    if retest_from and retest_from_manifest:
+        numeric_errors.append(
+            "--retest-from 不能与 --retest-from-manifest 同时使用"
+        )
+    for retest_source, retest_label in (
+        (retest_from, "--retest-from"),
+        (retest_from_manifest, "--retest-from-manifest"),
+    ):
+        if not retest_source:
+            continue
         conflicts = [
             flag for attr, flag in (
                 ("labs", "--labs"), ("owasp", "--owasp"), ("surface", "--surface"),
@@ -209,13 +235,17 @@ def run_ci(args: Any) -> int:
         ]
         if conflicts:
             numeric_errors.append(
-                "--retest-from 不能与以下参数同时使用：" + ", ".join(conflicts)
+                f"{retest_label} 不能与以下参数同时使用：" + ", ".join(conflicts)
             )
         else:
             try:
                 retest_verdicts = parse_retest_verdicts(retest_raw)
             except (RetestError, ValueError) as exc:
                 numeric_errors.append(str(exc))
+    if (retest_require_signature or retest_key_env) and not retest_from_manifest:
+        numeric_errors.append(
+            "--retest-signing-key-env / --require-retest-signature 需要同时指定 --retest-from-manifest"
+        )
     if baseline_manifest_arg and baseline_arg:
         numeric_errors.append("--baseline-manifest 不能与 --baseline 同时使用")
     if not baseline_manifest_arg and (baseline_require_signature or baseline_key_env):
@@ -229,6 +259,15 @@ def run_ci(args: Any) -> int:
     ):
         numeric_errors.append(
             "--require-baseline-signature 需要 --baseline-signing-key-env 或 "
+            "--manifest-signing-key-env 指定密钥环境变量"
+        )
+    if (
+        retest_from_manifest
+        and retest_require_signature
+        and not (retest_key_env or manifest_signing_key_env)
+    ):
+        numeric_errors.append(
+            "--require-retest-signature 需要 --retest-signing-key-env 或 "
             "--manifest-signing-key-env 指定密钥环境变量"
         )
     if numeric_errors:
@@ -247,7 +286,7 @@ def run_ci(args: Any) -> int:
     target_is_aigoat = args.target.lower() == "aigoat"
     shards: list[dict[str, Any]] = []
     selected_labs: list[Any] = []
-    if not retest_from:
+    if not (retest_from or retest_from_manifest):
         try:
             shards, selected_labs = plan_shards(args, run_id=run_id)
         except ValueError as exc:
@@ -267,37 +306,6 @@ def run_ci(args: Any) -> int:
             return 2
     target_name = "aigoat" if target_is_aigoat else str(generic_cfg.get("name") or "http-target")
     target_url = args.base_url if target_is_aigoat else str(generic_cfg.get("url") or "")
-
-    retest_info: dict[str, Any] | None = None
-    if retest_from:
-        try:
-            all_labs = load_catalog(args.catalog)
-            full_tasks = build_tasks(all_labs, payload_index=0, all_payloads=True)
-            retest_identity = {
-                "target": target_name,
-                "target_url": target_url,
-                "defense_level": args.defense_level if target_is_aigoat else None,
-                "catalog_fingerprint": catalog_fingerprint(all_labs),
-            }
-            retest_tasks, retest_info = prepare_retest(
-                retest_from, full_tasks, retest_verdicts or (), retest_identity,
-            )
-        except (RetestError, CatalogError, ValueError) as exc:
-            print(f"[ci] 配置错误：{exc}", file=sys.stderr)
-            return 2
-        selected_ids = {lab.id for lab, *_ in retest_tasks}
-        selected_labs = [lab for lab in all_labs if lab.id in selected_ids]
-        reset_kb = bool(
-            target_is_aigoat and any(lab.surface == "rag.kb" for lab in selected_labs)
-        )
-        shards = [{
-            "shard_id": run_id,
-            "surface": "retest",
-            "labs": [lab.id for lab in selected_labs],
-            "task_count": len(retest_info["selected_keys"]),
-            "reset_kb": reset_kb,
-            "retest": True,
-        }]
 
     started_at = local_now()
     waivers = []
@@ -319,6 +327,76 @@ def run_ci(args: Any) -> int:
             )
             return 2
         signing_key = raw_signing_key.encode("utf-8")
+
+    retest_info: dict[str, Any] | None = None
+    retest_manifest_info: dict[str, Any] | None = None
+    retest_manifest_raw: bytes | None = None
+    if retest_from or retest_from_manifest:
+        try:
+            if retest_from_manifest:
+                retest_signing_key: bytes | None = None
+                if retest_key_env:
+                    raw_retest_key = os.environ.get(retest_key_env)
+                    if not raw_retest_key:
+                        print(
+                            f"[ci] 配置错误：环境变量 {retest_key_env} 未设置或为空（复测源 manifest 验签密钥）",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    retest_signing_key = raw_retest_key.encode("utf-8")
+                elif signing_key is not None:
+                    retest_signing_key = signing_key
+                if retest_require_signature and retest_signing_key is None:
+                    print(
+                        "[ci] 配置错误：--require-retest-signature 需要同时通过 "
+                        "--retest-signing-key-env 或 --manifest-signing-key-env 指定密钥环境变量",
+                        file=sys.stderr,
+                    )
+                    return 2
+                retest_source_report, retest_manifest_info, retest_manifest_raw = (
+                    load_retest_scan_from_manifest(
+                        retest_from_manifest,
+                        signing_key=retest_signing_key,
+                        require_signature=retest_require_signature,
+                    )
+                )
+            all_labs = load_catalog(args.catalog)
+            full_tasks = build_tasks(all_labs, payload_index=0, all_payloads=True)
+            retest_identity = {
+                "target": target_name,
+                "target_url": target_url,
+                "defense_level": args.defense_level if target_is_aigoat else None,
+                "catalog_fingerprint": catalog_fingerprint(all_labs),
+            }
+            if retest_from_manifest:
+                retest_tasks, retest_info = prepare_retest_report(
+                    retest_source_report,
+                    retest_manifest_info["merged_sha256"],
+                    retest_from_manifest,
+                    full_tasks,
+                    retest_verdicts or (),
+                    retest_identity,
+                )
+            else:
+                retest_tasks, retest_info = prepare_retest(
+                    retest_from, full_tasks, retest_verdicts or (), retest_identity,
+                )
+        except (CIBaselineError, RetestError, CatalogError, ValueError) as exc:
+            print(f"[ci] 配置错误：{exc}", file=sys.stderr)
+            return 2
+        selected_ids = {lab.id for lab, *_ in retest_tasks}
+        selected_labs = [lab for lab in all_labs if lab.id in selected_ids]
+        reset_kb = bool(
+            target_is_aigoat and any(lab.surface == "rag.kb" for lab in selected_labs)
+        )
+        shards = [{
+            "shard_id": run_id,
+            "surface": "retest",
+            "labs": [lab.id for lab in selected_labs],
+            "task_count": len(retest_info["selected_keys"]),
+            "reset_kb": reset_kb,
+            "retest": True,
+        }]
 
     baseline_report = None
     baseline_identity = None
@@ -409,7 +487,10 @@ def run_ci(args: Any) -> int:
             "max_flaky": getattr(args, "max_flaky", None),
         }
         if retest_info is not None:
-            plan["retest_from"] = str(retest_from)
+            if retest_from:
+                plan["retest_from"] = str(retest_from)
+            else:
+                plan["retest_from_manifest"] = retest_manifest_info
             plan["retest"] = retest_info
         return plan
 
@@ -435,7 +516,14 @@ def run_ci(args: Any) -> int:
     except RunLockError as exc:
         print(f"[ci] 运行冲突：{exc}", file=sys.stderr)
         return 2
+    retest_tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    retest_scan_path: str | None = str(retest_from) if retest_from else None
     try:
+        if retest_from_manifest and retest_manifest_raw is not None:
+            retest_tmp_ctx = tempfile.TemporaryDirectory(prefix="aisec-retest-source-")
+            snapshot = Path(retest_tmp_ctx.name) / f"retest-source-{run_id}.json"
+            snapshot.write_bytes(retest_manifest_raw)
+            retest_scan_path = str(snapshot)
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest: dict[str, Any] = {
             "schema_version": "1.0",
@@ -479,6 +567,10 @@ def run_ci(args: Any) -> int:
         }
         if retest_from:
             manifest["retest_from"] = str(retest_from)
+            manifest["retest"] = None
+        elif retest_from_manifest:
+            manifest["retest_from_manifest"] = str(retest_from_manifest)
+            manifest["retest_manifest"] = retest_manifest_info
             manifest["retest"] = None
         if baseline_manifest_info is not None:
             manifest["baseline_manifest"] = baseline_manifest_info
@@ -529,6 +621,15 @@ def run_ci(args: Any) -> int:
                   f"sha256={retest_info['baseline_sha256'][:12]} "
                   f"verdicts={'/'.join(retest_info['verdicts'])} "
                   f"selected_tasks={retest_info['selected_tasks']}", flush=True)
+        if retest_manifest_info is not None:
+            print(
+                f"[ci] retest manifest={retest_manifest_info['manifest']} "
+                f"run_id={retest_manifest_info['run_id']} "
+                f"sha256={retest_manifest_info['manifest_sha256'][:12]} "
+                f"signature_present={str(retest_manifest_info['signature_present']).lower()} "
+                f"signature_verified={retest_manifest_info['signature_verified']}",
+                flush=True,
+            )
         if baseline_manifest_info is not None:
             print(
                 f"[ci] baseline manifest={baseline_manifest_info['manifest']} "
@@ -641,7 +742,7 @@ def run_ci(args: Any) -> int:
                   f"labs={len(shard['labs'])} tasks={shard['task_count']}", flush=True)
             argv = _scan_argv(
                 args, shard, admin_user, admin_password, alice_user, alice_password,
-                formats_csv, retest_info=retest_info,
+                formats_csv, retest_info=retest_info, retest_source=retest_scan_path,
             )
             code = cli_main(argv)
             if code == 130:
@@ -872,4 +973,6 @@ def run_ci(args: Any) -> int:
         print("\n[ci] 已中断（exit 130）", file=sys.stderr)
         return _finish(130, "interrupted")
     finally:
+        if retest_tmp_ctx is not None:
+            retest_tmp_ctx.cleanup()
         run_lock.release()

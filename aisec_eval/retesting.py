@@ -69,10 +69,30 @@ def prepare_retest(
     verdicts: tuple[str, ...],
     expected_identity: dict[str, Any],
 ) -> tuple[list[tuple[Lab, int, str]], dict[str, Any]]:
-    """Validate a baseline and select matching tasks from the current catalog."""
+    """Validate a baseline scan JSON file and select matching tasks."""
     if not verdicts:
         raise RetestError("复测判定集合不能为空")
     baseline, digest = load_retest_baseline(baseline_path)
+    return prepare_retest_report(
+        baseline, digest, baseline_path, all_tasks, verdicts, expected_identity
+    )
+
+
+def prepare_retest_report(
+    baseline: ScanReport,
+    digest: str,
+    baseline_ref: Path | str,
+    all_tasks: Iterable[tuple[Lab, int, str]],
+    verdicts: tuple[str, ...],
+    expected_identity: dict[str, Any],
+) -> tuple[list[tuple[Lab, int, str]], dict[str, Any]]:
+    """Validate an already-loaded baseline report and select matching tasks.
+
+    ``digest`` must be the SHA-256 of the exact serialized baseline bytes that a
+    retest scan will later reference as ``baseline_sha256``.
+    """
+    if not verdicts:
+        raise RetestError("复测判定集合不能为空")
     try:
         identity = validate_baseline_identity(baseline, expected_identity)
     except ValueError as exc:
@@ -92,7 +112,7 @@ def prepare_retest(
             selected_verdicts[key] = verdict
 
     meta = baseline.metadata if isinstance(baseline.metadata, dict) else {}
-    scan_id = str(meta.get("scan_id") or Path(baseline_path).stem)
+    scan_id = str(meta.get("scan_id") or Path(str(baseline_ref)).stem)
     if not selected_verdicts:
         raise RetestError(
             f"复测基线 {scan_id} 中没有 {', '.join(verdicts)} 记录，无需复测"

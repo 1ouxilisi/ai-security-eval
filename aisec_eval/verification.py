@@ -167,13 +167,39 @@ def _validate_retest_manifest(manifest: dict[str, Any], manifest_errors: list[st
     """Validate optional selective-retest metadata carried by a CI manifest."""
     has_retest = "retest" in manifest
     has_from = "retest_from" in manifest
-    if not has_retest and not has_from:
+    has_from_manifest = "retest_from_manifest" in manifest
+    has_retest_manifest = "retest_manifest" in manifest
+    if not (has_retest or has_from or has_from_manifest or has_retest_manifest):
         return
+    if has_from and has_from_manifest:
+        manifest_errors.append(
+            "manifest.retest_from 与 manifest.retest_from_manifest 不能同时设置"
+        )
     from_value = manifest.get("retest_from")
-    if not isinstance(from_value, str) or not from_value.strip():
+    if has_from and (not isinstance(from_value, str) or not from_value.strip()):
         manifest_errors.append("manifest.retest_from 必须是非空字符串")
+    from_manifest_value = manifest.get("retest_from_manifest")
+    if has_from_manifest and (
+        not isinstance(from_manifest_value, str) or not from_manifest_value.strip()
+    ):
+        manifest_errors.append("manifest.retest_from_manifest 必须是非空字符串")
+    if has_retest_manifest and not has_from_manifest:
+        manifest_errors.append(
+            "manifest 提供了 retest_manifest 但缺少 retest_from_manifest 字段"
+        )
+    if has_from_manifest and not has_retest_manifest:
+        manifest_errors.append(
+            "manifest 提供了 retest_from_manifest 但缺少 retest_manifest 字段"
+        )
+    if has_retest_manifest:
+        _validate_retest_source_manifest(manifest, manifest_errors)
     if not has_retest:
-        manifest_errors.append("manifest 提供了 retest_from 但缺少 retest 字段")
+        if has_from:
+            manifest_errors.append("manifest 提供了 retest_from 但缺少 retest 字段")
+        elif has_from_manifest:
+            manifest_errors.append("manifest 提供了 retest_from_manifest 但缺少 retest 字段")
+        elif has_retest_manifest:
+            manifest_errors.append("manifest 提供了 retest_manifest 但缺少 retest 字段")
         return
     rt = manifest.get("retest")
     if rt is None:
@@ -183,7 +209,7 @@ def _validate_retest_manifest(manifest: dict[str, Any], manifest_errors: list[st
     if not isinstance(rt, dict):
         manifest_errors.append("manifest.retest 必须是对象或 null")
         return
-    if not has_from:
+    if not has_from and not has_from_manifest:
         manifest_errors.append("manifest 提供了 retest 但缺少 retest_from 字段")
     if rt.get("schema_version") != "aisec-retest/1":
         manifest_errors.append("manifest.retest.schema_version 必须为 aisec-retest/1")
@@ -450,6 +476,26 @@ def _validate_baseline_manifest(manifest: dict[str, Any], manifest_errors: list[
             manifest_errors.append(
                 "manifest.baseline_manifest 要求签名时必须 signature_verified=true"
             )
+
+
+def _validate_retest_source_manifest(
+    manifest: dict[str, Any], manifest_errors: list[str]
+) -> None:
+    """Validate retest_manifest provenance using the same schema as baseline_manifest."""
+    raw = manifest.get("retest_manifest")
+    if raw is None:
+        manifest_errors.append("manifest.retest_manifest 必须是对象")
+        return
+    if not isinstance(raw, dict):
+        manifest_errors.append("manifest.retest_manifest 必须是对象或 null")
+        return
+    proxied_errors: list[str] = []
+    _validate_baseline_manifest({"baseline_manifest": raw}, proxied_errors)
+    for message in proxied_errors:
+        manifest_errors.append(
+            message.replace("baseline_manifest", "retest_manifest")
+            .replace("验签失败不应进入 diff", "验签失败不应进入复测")
+        )
 
 
 def verify_manifest(

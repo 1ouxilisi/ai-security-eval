@@ -2,6 +2,15 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.40.0 — 2026-12-30
+
+### CI 复测源清单验真（ci --retest-from-manifest）
+- 新增 `ci --retest-from-manifest CI_MANIFEST`：复用 0.39 的 CI manifest 验真核心（`aisec_eval/ci_baseline.py` 重构为共享 `_load_manifest_scan`，新增 `load_retest_scan_from_manifest(path, *, signing_key=None, require_signature=False) -> (ScanReport, provenance_dict, merged_raw_bytes)`），先调用 `verify_manifest` 完整校验源 CI manifest/全部产物/可选 HMAC 签名，要求 `manifest_type=ci` 且已完成（`passed/0` 或 `failed/1`；拒绝 `failed/2`、`running`、`interrupted`、非 CI 文件），再从 `artifacts.merged` 定位唯一 `scan-<run_id>.json`、安全解析相对路径、复核 SHA-256、解析合并报告并核对 `merged.summary`；与 `--baseline-manifest` 不同，复测源允许选择性复测 partial manifest（`retest`/`retest_from`/`retest_from_manifest`/`retest_manifest`），支持对上一轮复测仍剩余的 finding 继续链式复测。返回的已验真原始字节会写入运行期临时快照并传给 `scan --retest-from`，复测报告的 `baseline_sha256` 与顶层 `retest_manifest.merged_sha256` 绑定同一哈希；临时快照在运行结束时清理，不进入输出目录。
+- `aisec_eval/retesting.py` 抽取 `prepare_retest_report(report, digest, baseline_ref, all_tasks, verdicts, expected_identity)`，供 `prepare_retest`（裸 JSON 文件）与 CI manifest 来源共用同一身份/目录/判定/任务校验逻辑。
+- `ci` CLI 新增 `--retest-from-manifest CI_MANIFEST`、`--require-retest-signature` / `--no-require-retest-signature`（dest `retest_require_signature`，默认 `None`）与 `--retest-signing-key-env VAR`；`--retest-verdicts` 现在可配合 `--retest-from` 或 `--retest-from-manifest`。CI 配置新增 `retest_from_manifest`（file，相对配置目录解析）、`retest_require_signature` 与 `retest_signing_key_env`（校验合法环境变量名）。`retest_from` 与 `retest_from_manifest` 互斥、任一复测源与 `baseline`/`baseline_manifest` 互斥，复测签名开关/密钥环境变量必须伴随 `retest_from_manifest`；CLI 切换来源时自动清理冲突的配置注入项（包括 `labs/owasp/surface/search` 等与复测互斥的范围字段）。`--retest-from-manifest` 与 `--retest-from`、`--labs/--owasp/--surface/--search/--baseline/--baseline-manifest` 互斥；`--retest-signing-key-env` 省略时复用 `--manifest-signing-key-env` 的密钥，显式指定但为空/未设置退 2。
+- 流水线集成：在建输出目录、写 manifest、加锁与发请求前完成源 manifest 验真、签名校验、身份校验与复测任务选择；`--dry-run` 在计划中输出 `retest_from_manifest` 溯源对象与 `retest` 计划且零请求。当前 manifest 顶层写入 `retest_from_manifest` 路径与 `retest_manifest` 溯源对象（与 0.39 `baseline_manifest` 相同 11 字段：`manifest/manifest_sha256/run_id/status/exit_code/merged_report/merged_sha256/signature_present/signature_required/signature_verified/signature_key_id`），不写 `retest_from`，不写 `baseline`/`baseline_manifest`/`artifacts.diff`；日志输出 `[ci] retest manifest=... run_id=... sha256=... signature_present=... signature_verified=...`。
+- `verify_manifest`：`_validate_retest_manifest` 扩展为支持 `retest_from_manifest` + `retest_manifest` 来源（与 `retest_from` 二选一），`retest_manifest` 复用 `baseline_manifest` 的完整 schema/状态/签名组合校验（经代理字段适配错误前缀），`retest_from_manifest`/`retest_manifest`/`retest` 成对校验，passed 必须带非空 `retest`，仍拒绝 retest manifest 携带 `baseline` 或 `artifacts.diff`；`baseline_manifest` 加载侧将带新来源字段的 partial manifest 一并识别并拒绝作为 diff 基线。
+
 ## 0.39.0 — 2026-12-29
 
 ### CI 基线清单验真（ci --baseline-manifest）

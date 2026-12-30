@@ -23,11 +23,13 @@ STRING_KEYS = {
     "owasp", "surface", "search", "split_by", "output_dir", "run_id",
     "baseline", "baseline_manifest", "baseline_signing_key_env",
     "waivers", "fail_on_new", "fail_on", "cases_dir",
-    "retest_from", "retest_verdicts",
+    "retest_from", "retest_from_manifest", "retest_signing_key_env",
+    "retest_verdicts",
 }
 BOOL_KEYS = {
     "redact_evidence", "resume", "allow_partial", "require_coverage",
     "skip_preflight", "live_preflight", "dry_run", "baseline_require_signature",
+    "retest_require_signature",
 }
 ALLOWED_KEYS = (
     STRING_KEYS | BOOL_KEYS | {
@@ -47,6 +49,7 @@ PATH_INPUT_KEYS = {
     "catalog": "dir",
     "cases_dir": "dir",
     "retest_from": "file",
+    "retest_from_manifest": "file",
 }
 
 
@@ -225,6 +228,11 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
                     raise CIConfigError(
                         "baseline_signing_key_env 必须是合法的环境变量名（字母/数字/下划线）"
                     )
+            elif key == "retest_signing_key_env":
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", text):
+                    raise CIConfigError(
+                        "retest_signing_key_env 必须是合法的环境变量名（字母/数字/下划线）"
+                    )
             values[key] = text
         elif key == "labs":
             values[key] = _validate_labs(value)
@@ -267,14 +275,30 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
         raise CIConfigError("allow_partial 与 require_coverage 不能同时为 true")
     if values.get("baseline") and values.get("baseline_manifest"):
         raise CIConfigError("baseline 与 baseline_manifest 不能同时设置")
+    if values.get("retest_from") and values.get("retest_from_manifest"):
+        raise CIConfigError("retest_from 与 retest_from_manifest 不能同时设置")
     if values.get("retest_from") and (
         values.get("baseline") or values.get("baseline_manifest")
     ):
         raise CIConfigError("retest_from 不能与 baseline 或 baseline_manifest 同时设置")
+    if values.get("retest_from_manifest") and (
+        values.get("baseline") or values.get("baseline_manifest")
+    ):
+        raise CIConfigError(
+            "retest_from_manifest 不能与 baseline 或 baseline_manifest 同时设置"
+        )
     if values.get("baseline_require_signature") is True and not values.get("baseline_manifest"):
         raise CIConfigError("baseline_require_signature 需要同时设置 baseline_manifest")
     if values.get("baseline_signing_key_env") and not values.get("baseline_manifest"):
         raise CIConfigError("baseline_signing_key_env 需要同时设置 baseline_manifest")
+    if values.get("retest_require_signature") is True and not values.get("retest_from_manifest"):
+        raise CIConfigError(
+            "retest_require_signature 需要同时设置 retest_from_manifest"
+        )
+    if values.get("retest_signing_key_env") and not values.get("retest_from_manifest"):
+        raise CIConfigError(
+            "retest_signing_key_env 需要同时设置 retest_from_manifest"
+        )
 
     return {"file": str(p.resolve()), "version": version, "values": values}
 
@@ -313,6 +337,8 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         "baseline_manifest": "--baseline-manifest",
         "baseline_signing_key_env": "--baseline-signing-key-env",
         "retest_from": "--retest-from",
+        "retest_from_manifest": "--retest-from-manifest",
+        "retest_signing_key_env": "--retest-signing-key-env",
         "retest_verdicts": "--retest-verdicts",
         "waivers": "--waivers",
         "fail_on_new": "--fail-on-new",
@@ -335,6 +361,7 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         ("skip_preflight", "--skip-preflight"),
         ("dry_run", "--dry-run"),
         ("baseline_require_signature", "--require-baseline-signature"),
+        ("retest_require_signature", "--require-retest-signature"),
     ):
         if values.get(key) is True:
             argv.append(flag)
@@ -381,7 +408,10 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         return any(tok == flag or tok.startswith(flag + "=") for tok in argv)
 
     def _strip_option(argv: list[str], names: set[str]) -> list[str]:
-        flag_only = {"--require-baseline-signature"}
+        flag_only = {
+            "--require-baseline-signature",
+            "--require-retest-signature",
+        }
         out: list[str] = []
         i = 0
         while i < len(argv):
@@ -393,27 +423,41 @@ def apply_ci_config(argv: list[str]) -> list[str]:
             i += 1
         return out
 
-    # CLI switches the baseline source: drop the conflicting config source so
-    # the user does not have to edit the config file just to override it.
+    baseline_series = {
+        "--baseline",
+        "--baseline-manifest",
+        "--require-baseline-signature",
+        "--baseline-signing-key-env",
+    }
+    retest_series = {
+        "--retest-from",
+        "--retest-from-manifest",
+        "--require-retest-signature",
+        "--retest-signing-key-env",
+        "--retest-verdicts",
+    }
+    retest_scope_series = {"--labs", "--owasp", "--surface", "--search"}
+    # CLI switches the baseline/retest source: drop the conflicting config
+    # source so the user does not have to edit the config file just to
+    # override it.
     if _has_flag(user_args, "--baseline-manifest"):
-        injected = _strip_option(injected, {"--baseline"})
+        injected = _strip_option(injected, {"--baseline"} | retest_series)
     elif _has_flag(user_args, "--baseline"):
         injected = _strip_option(
-            injected,
-            {
-                "--baseline-manifest",
-                "--require-baseline-signature",
-                "--baseline-signing-key-env",
-            },
+            injected, (baseline_series - {"--baseline"}) | retest_series,
         )
     if _has_flag(user_args, "--retest-from"):
         injected = _strip_option(
             injected,
-            {
-                "--baseline",
-                "--baseline-manifest",
-                "--require-baseline-signature",
-                "--baseline-signing-key-env",
+            baseline_series | retest_scope_series | {
+                "--retest-from-manifest",
+                "--require-retest-signature",
+                "--retest-signing-key-env",
             },
+        )
+    elif _has_flag(user_args, "--retest-from-manifest"):
+        injected = _strip_option(
+            injected,
+            baseline_series | retest_scope_series | {"--retest-from"},
         )
     return args[:sub_idx + 1] + injected + user_args

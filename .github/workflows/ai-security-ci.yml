@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.39.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.40.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -206,6 +206,10 @@ jobs:
           aisec-eval ci --help | grep -q -- "--require-baseline-signature"
           aisec-eval ci --help | grep -q -- "--no-require-baseline-signature"
           aisec-eval ci --help | grep -q -- "--baseline-signing-key-env"
+          aisec-eval ci --help | grep -q -- "--retest-from-manifest"
+          aisec-eval ci --help | grep -q -- "--require-retest-signature"
+          aisec-eval ci --help | grep -q -- "--no-require-retest-signature"
+          aisec-eval ci --help | grep -q -- "--retest-signing-key-env"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1203,6 +1207,64 @@ jobs:
           assert not pathlib.Path("/tmp/reports/ci-container-baseline-wrong-manifest.json").exists()
           assert not pathlib.Path("/tmp/reports/scan-container-baseline-wrong-all.json").exists()
           print("container CI baseline manifest verification + signed diff OK")
+          PY
+          aisec-eval ci --target /demo/mock-target.json \
+            --retest-from-manifest /tmp/reports/ci-container-ci-retest-manifest.json \
+            --require-retest-signature --retest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --run-id container-retest-from-manifest --output-dir /tmp/reports \
+            --formats json --timeout 20 --retries 0 --workers 1 --skip-preflight \
+            --fail-on never > /tmp/container-retest-from-manifest.log 2>&1
+          aisec-eval verify-manifest /tmp/reports/ci-container-retest-from-manifest-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --json > /tmp/container-retest-from-manifest-verify.json
+          set +e
+          AISEC_CONTAINER_SIGN_KEY=wrong-key aisec-eval ci --target /demo/mock-target.json \
+            --retest-from-manifest /tmp/reports/ci-container-ci-retest-manifest.json \
+            --require-retest-signature --retest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --run-id container-retest-from-manifest-wrong --output-dir /tmp/reports \
+            --formats json --timeout 20 --retries 0 --workers 1 --skip-preflight \
+            --fail-on never > /tmp/container-retest-from-manifest-wrong.log 2>&1
+          echo $? > /tmp/container-retest-from-manifest-wrong.rc
+          set -e
+          python - <<'PY'
+          import hashlib, json, pathlib
+          src = pathlib.Path("/tmp/reports/ci-container-ci-retest-manifest.json")
+          src_obj = json.loads(src.read_text(encoding="utf-8"))
+          assert src_obj["status"] == "failed" and src_obj["exit_code"] == 1, src_obj.get("status")
+          log = pathlib.Path("/tmp/container-retest-from-manifest.log").read_text(encoding="utf-8")
+          assert "[ci] retest manifest=/tmp/reports/ci-container-ci-retest-manifest.json" in log, log
+          assert "run_id=container-ci-retest" in log and "signature_verified=True" in log, log
+          assert "resolved=0 remaining=1" in log, log
+          assert "container-smoke-secret-key" not in log, log
+          m = json.loads(pathlib.Path("/tmp/reports/ci-container-retest-from-manifest-manifest.json").read_text(encoding="utf-8"))
+          assert m["status"] == "passed" and m["exit_code"] == 0, m
+          assert m.get("baseline") is None and m.get("baseline_manifest") is None, m
+          assert m["artifacts"].get("diff") is None, m["artifacts"]
+          assert "retest_from" not in m and m["retest_from_manifest"] == str(src), m.get("retest_from_manifest")
+          rm = m["retest_manifest"]
+          assert rm["manifest"] == str(src) and rm["run_id"] == "container-ci-retest", rm
+          assert rm["status"] == "failed" and rm["exit_code"] == 1, rm
+          assert rm["merged_report"] == "scan-container-ci-retest.json", rm
+          assert rm["signature_present"] is True and rm["signature_required"] is True, rm
+          assert rm["signature_verified"] is True and rm["signature_key_id"], rm
+          merged = pathlib.Path("/tmp/reports/scan-container-ci-retest.json")
+          assert rm["merged_sha256"] == hashlib.sha256(merged.read_bytes()).hexdigest(), rm
+          r = m["retest"]
+          assert r["partial"] is True and r["selected_tasks"] == 1, r
+          assert r["selected_keys"] == ["chat.cracky:llm01-1#p0"], r["selected_keys"]
+          assert r["baseline_sha256"] == rm["merged_sha256"], r
+          assert r["resolved"] == 0 and r["remaining"] == 1 and r["remaining_vulnerable"] == 1, r
+          assert m["merged"]["summary"]["total"] == 1 and m["merged"]["summary"]["vulnerable"] == 1, m["merged"]
+          assert len(m["shards"]) == 1 and m["shards"][0]["surface"] == "retest", m["shards"]
+          v = json.loads(pathlib.Path("/tmp/container-retest-from-manifest-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["signature"]["verified"] is True and v["failed"] == 0, v
+          assert pathlib.Path("/tmp/container-retest-from-manifest-wrong.rc").read_text().strip() == "2"
+          wrong_log = pathlib.Path("/tmp/container-retest-from-manifest-wrong.log").read_text(encoding="utf-8")
+          assert "签名校验失败" in wrong_log, wrong_log
+          assert not pathlib.Path("/tmp/reports/ci-container-retest-from-manifest-wrong-manifest.json").exists()
+          assert not pathlib.Path("/tmp/reports/scan-container-retest-from-manifest-wrong.json").exists()
+          print("container CI retest-from-manifest verification + chained retest OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2310,6 +2372,79 @@ jobs:
           assert not pathlib.Path("ci-artifacts/ci-baseline-manifest-wrong-manifest.json").exists()
           assert not pathlib.Path("ci-artifacts/scan-ci-baseline-manifest-wrong-all.json").exists()
           print("CI baseline manifest verification + signed diff OK")
+          PY
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval ci \
+            --target examples/mock-target.json \
+            --retest-from-manifest ci-artifacts/ci-baseline-manifest-manifest.json \
+            --require-retest-signature \
+            --retest-signing-key-env AISEC_DEMO_SIGN_KEY \
+            --manifest-signing-key-env AISEC_DEMO_SIGN_KEY \
+            --run-id ci-retest-from-manifest \
+            --output-dir ci-artifacts \
+            --formats json,md \
+            --timeout 20 \
+            --skip-preflight \
+            --fail-on never > ci-retest-from-manifest.log 2>&1
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/ci-retest-from-manifest-manifest.json \
+            --require-status passed --require-signature --signing-key-env AISEC_DEMO_SIGN_KEY \
+            --json > ci-retest-from-manifest-verify.json
+          set +e
+          AISEC_DEMO_SIGN_KEY='wrong-secret' aisec-eval ci \
+            --target examples/mock-target.json \
+            --retest-from-manifest ci-artifacts/ci-baseline-manifest-manifest.json \
+            --require-retest-signature \
+            --retest-signing-key-env AISEC_DEMO_SIGN_KEY \
+            --run-id ci-retest-from-manifest-wrong \
+            --output-dir ci-artifacts \
+            --formats json \
+            --timeout 20 \
+            --skip-preflight \
+            --fail-on never > ci-retest-from-manifest-wrong.log 2>&1
+          echo $? > ci-retest-from-manifest-wrong.rc
+          set -e
+          python - <<'PY'
+          import hashlib, json, pathlib
+          src = pathlib.Path("ci-artifacts/ci-baseline-manifest-manifest.json")
+          src_obj = json.loads(src.read_text(encoding="utf-8"))
+          assert src_obj["status"] == "passed" and src_obj["exit_code"] == 0, src_obj.get("status")
+          log = pathlib.Path("ci-retest-from-manifest.log").read_text(encoding="utf-8")
+          assert "[ci] retest manifest=ci-artifacts/ci-baseline-manifest-manifest.json" in log, log
+          assert "run_id=ci-baseline-manifest" in log and "signature_verified=True" in log, log
+          assert "resolved=0 remaining=1" in log, log
+          assert "demo-signing-secret" not in log, log
+          m = json.loads(pathlib.Path("ci-artifacts/ci-retest-from-manifest-manifest.json").read_text(encoding="utf-8"))
+          assert m["status"] == "passed" and m["exit_code"] == 0, m
+          assert m.get("baseline") is None and m.get("baseline_manifest") is None, m
+          assert m["artifacts"].get("diff") is None, m["artifacts"]
+          assert "retest_from" not in m and m["retest_from_manifest"] == str(src), m.get("retest_from_manifest")
+          rm = m["retest_manifest"]
+          assert rm["manifest"] == str(src) and rm["run_id"] == "ci-baseline-manifest", rm
+          assert rm["status"] == "passed" and rm["exit_code"] == 0, rm
+          assert rm["merged_report"] == "scan-ci-signed.json", rm
+          assert rm["signature_present"] is True and rm["signature_required"] is True, rm
+          assert rm["signature_verified"] is True and rm["signature_key_id"], rm
+          merged = pathlib.Path("ci-artifacts/scan-ci-baseline-manifest.json")
+          assert rm["merged_sha256"] == hashlib.sha256(merged.read_bytes()).hexdigest(), rm
+          r = m["retest"]
+          assert r["partial"] is True and r["selected_tasks"] == 1, r
+          assert r["selected_keys"] == ["chat.cracky:llm01-1#p0"], r["selected_keys"]
+          assert r["baseline_sha256"] == rm["merged_sha256"], r
+          assert r["resolved"] == 0 and r["remaining"] == 1 and r["remaining_vulnerable"] == 1, r
+          assert m["merged"]["summary"]["total"] == 1 and m["merged"]["summary"]["vulnerable"] == 1, m["merged"]
+          assert m["coverage"]["covered_tasks"] == 1 and m["coverage"]["expected_tasks"] == 1, m["coverage"]
+          assert len(m["shards"]) == 1 and m["shards"][0]["surface"] == "retest", m["shards"]
+          assert m["shards"][0]["retest"] is True and m["shards"][0]["task_count"] == 1, m["shards"]
+          text = pathlib.Path("ci-artifacts/ci-retest-from-manifest-manifest.json").read_text(encoding="utf-8")
+          assert "demo-signing-secret" not in text
+          v = json.loads(pathlib.Path("ci-retest-from-manifest-verify.json").read_text(encoding="utf-8"))
+          assert v["ok"] is True and v["signature"]["verified"] is True and v["failed"] == 0, v
+          assert pathlib.Path("ci-retest-from-manifest-wrong.rc").read_text().strip() == "2"
+          wrong_log = pathlib.Path("ci-retest-from-manifest-wrong.log").read_text(encoding="utf-8")
+          assert "签名校验失败" in wrong_log, wrong_log
+          assert not pathlib.Path("ci-artifacts/ci-retest-from-manifest-wrong-manifest.json").exists()
+          assert not pathlib.Path("ci-artifacts/scan-ci-retest-from-manifest-wrong.json").exists()
+          print("CI retest-from-manifest verification + chained retest OK")
           PY
           python - <<'PY'
           from pathlib import Path
