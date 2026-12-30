@@ -25,6 +25,8 @@ from .diffing import diff_reports
 from .lineage import (
     DEFAULT_LINEAGE_MAX_DEPTH,
     LINEAGE_MAX_DEPTH_LIMIT,
+    LineageSnapshotSigningError,
+    sign_lineage_snapshot,
     verify_lineage_snapshot,
 )
 from .engine import CheckpointError, ScanEngine, build_tasks, normalize_shard, select_shard_tasks
@@ -878,14 +880,16 @@ def cmd_validate_target(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
-def _load_signing_key(args: argparse.Namespace) -> tuple[bytes | None, int | None]:
+def _load_signing_key(
+    args: argparse.Namespace, *, key_label: str = "manifest 签名密钥"
+) -> tuple[bytes | None, int | None]:
     """Read the optional HMAC signing key from the environment variable."""
     signing_key: bytes | None = None
     if args.signing_key_env:
         raw_key = os.environ.get(args.signing_key_env)
         if not raw_key:
             print(
-                f"错误：环境变量 {args.signing_key_env} 未设置或为空（manifest 签名密钥）",
+                f"错误：环境变量 {args.signing_key_env} 未设置或为空（{key_label}）",
                 file=sys.stderr,
             )
             return None, 2
@@ -1033,36 +1037,85 @@ def cmd_verify_lineage_snapshot(args: argparse.Namespace) -> int:
     error_code = _require_lineage_signing_key(args, signing_key)
     if error_code is not None:
         return error_code
+    if args.require_index_signature and signing_key is None:
+        print(
+            "错误：--require-index-signature 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+            file=sys.stderr,
+        )
+        return 2
     report = verify_lineage_snapshot(
         snapshot_dir,
         signing_key=signing_key,
         require_signature=bool(args.require_lineage_signature),
+        require_index_signature=bool(args.require_index_signature),
     )
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["ok"] else 1
     if report["ok"]:
+        index_sig = report.get("index_signature") or {}
+        index_sig_text = ""
+        if index_sig.get("verified") is True:
+            index_sig_text = " 索引签名=verified"
+        elif index_sig.get("present"):
+            index_sig_text = " 索引签名=未验证"
         print(
             f"来源链快照校验通过：来源={report['verified']}/{report['checked']} "
-            f"文件={report['file_count']} 目录={report['root']}"
+            f"文件={report['file_count']} 目录={report['root']}{index_sig_text}"
         )
         for warning in report.get("warnings", []):
             print(f"警告：{warning}", file=sys.stderr)
         return 0
     source_error_count = sum(len(source.get("errors", [])) for source in report.get("sources", []))
+    index_sig_errors = list((report.get("index_signature") or {}).get("errors", []))
     print(
         f"来源链快照校验失败：来源={report['verified']}/{report['checked']} "
-        f"文件={report['file_count']} 错误 {len(report['errors']) + source_error_count} 项 "
+        f"文件={report['file_count']} 错误 {len(report['errors']) + source_error_count + len(index_sig_errors)} 项 "
         f"目录={report['root']}",
         file=sys.stderr,
     )
     for err in report.get("errors", []):
         print(f"- [snapshot] {err}", file=sys.stderr)
+    for err in index_sig_errors:
+        print(f"- [index-signature] {err}", file=sys.stderr)
     for source in report.get("sources", []):
         label = source.get("id") if source.get("id") is not None else source.get("index", "?")
         for err in source.get("errors", []):
             print(f"- [source {label}] {err}", file=sys.stderr)
     return 1
+
+
+def cmd_sign_lineage_snapshot(args: argparse.Namespace) -> int:
+    snapshot_dir = Path(args.directory)
+    if not snapshot_dir.exists() or not snapshot_dir.is_dir():
+        print(f"错误：来源链快照目录不存在或不是目录：{snapshot_dir}", file=sys.stderr)
+        return 2
+    if not args.signing_key_env:
+        print(
+            "错误：sign-lineage-snapshot 需要 --signing-key-env 指定签名密钥环境变量",
+            file=sys.stderr,
+        )
+        return 2
+    signing_key, error_code = _load_signing_key(
+        args, key_label="来源链快照签名密钥"
+    )
+    if error_code is not None:
+        return error_code
+    try:
+        report = sign_lineage_snapshot(snapshot_dir, signing_key)
+    except LineageSnapshotSigningError as exc:
+        print(f"来源链快照签名失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    sig = report["signature"]
+    print(
+        f"已签名来源链快照：来源={report['source_count']}/{report['source_count']} "
+        f"文件={report['file_count']} index_sha256={report['index_sha256']} "
+        f"key_id={sig['key_id']} 签名文件={report['signature_file']}"
+    )
+    return 0
 
 
 def cmd_bundle(args: argparse.Namespace) -> int:
@@ -1596,8 +1649,20 @@ def build_parser() -> argparse.ArgumentParser:
                       help="从该环境变量读取 HMAC 签名密钥并验证快照内来源清单签名")
     vlsp.add_argument("--require-lineage-signature", action="store_true",
                       help="要求快照内每个来源清单都带有效 HMAC 签名（需同时指定 --signing-key-env）")
+    vlsp.add_argument("--require-index-signature", action="store_true",
+                      help="要求快照根目录存在有效的 lineage-snapshot.sig.json 索引签名（需同时指定 --signing-key-env）")
     vlsp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
     vlsp.set_defaults(func=cmd_verify_lineage_snapshot)
+
+    slsp = sub.add_parser(
+        "sign-lineage-snapshot",
+        help="对已通过校验的来源链快照索引生成分离 HMAC-SHA256 签名（lineage-snapshot.sig.json）",
+    )
+    slsp.add_argument("directory", help="包含 lineage-snapshot.json 的来源链快照目录")
+    slsp.add_argument("--signing-key-env", default=None, metavar="VAR",
+                      help="从该环境变量读取 HMAC 签名密钥并写入 snapshot index 分离签名（必需）")
+    slsp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
+    slsp.set_defaults(func=cmd_sign_lineage_snapshot)
 
     bp = sub.add_parser(
         "bundle", aliases=["pack"],

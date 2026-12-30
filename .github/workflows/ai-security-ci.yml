@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.46.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.47.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -231,6 +231,8 @@ jobs:
           aisec-eval verify-bundle --help | grep -q -- "--extract-lineage"
           aisec-eval verify-lineage-snapshot --help | grep -q -- "--signing-key-env"
           aisec-eval verify-lineage-snapshot --help | grep -q -- "--require-lineage-signature"
+          aisec-eval verify-lineage-snapshot --help | grep -q -- "--require-index-signature"
+          aisec-eval sign-lineage-snapshot --help | grep -q -- "--signing-key-env"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1517,6 +1519,65 @@ jobs:
           assert all(s["ok"] is False and s["signature"]["verified"] is False for s in wv["sources"]), wv["sources"]
           assert "container-smoke-wrong-key" not in pathlib.Path("/tmp/container-lineage-snapshot-wrong.err").read_text(encoding="utf-8")
           print("container lineage snapshot standalone verify gate OK")
+          PY
+          aisec-eval sign-lineage-snapshot /tmp/container-lineage-exported \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-lineage-signed.json
+          aisec-eval verify-lineage-snapshot /tmp/container-lineage-exported \
+            --require-index-signature --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-lineage-index-verify.json
+          aisec-eval verify-lineage-snapshot /tmp/container-lineage-exported --json \
+            > /tmp/container-lineage-index-nokey.json
+          set +e
+          AISEC_CONTAINER_WRONG_KEY='container-smoke-wrong-key' aisec-eval verify-lineage-snapshot \
+            /tmp/container-lineage-exported --require-index-signature --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_WRONG_KEY --json \
+            > /tmp/container-lineage-index-wrong.json 2> /tmp/container-lineage-index-wrong.err
+          echo $? > /tmp/container-lineage-index-wrong.rc
+          aisec-eval verify-lineage-snapshot /tmp/container-lineage-exported \
+            --require-index-signature --json \
+            > /tmp/container-lineage-index-nokey-require.out 2> /tmp/container-lineage-index-nokey-require.err
+          echo $? > /tmp/container-lineage-index-nokey-require.rc
+          set -e
+          python - <<'PY'
+          import hashlib, json, pathlib
+          sv = json.loads(pathlib.Path("/tmp/container-lineage-signed.json").read_text(encoding="utf-8"))
+          vv = json.loads(pathlib.Path("/tmp/container-lineage-index-verify.json").read_text(encoding="utf-8"))
+          nv = json.loads(pathlib.Path("/tmp/container-lineage-index-nokey.json").read_text(encoding="utf-8"))
+          av = json.loads(pathlib.Path("/tmp/container-lineage-snapshot-audit.json").read_text(encoding="utf-8"))
+          sig_path = pathlib.Path("/tmp/container-lineage-exported/lineage-snapshot.sig.json")
+          assert sig_path.is_file(), sig_path
+          sig = json.loads(sig_path.read_text(encoding="utf-8"))
+          assert set(sig) == {"schema_version", "algorithm", "key_id", "index_sha256", "source_count", "file_count", "value"}, sig
+          assert sig["schema_version"] == "aisec-lineage-snapshot-signature/1" and sig["algorithm"] == "hmac-sha256", sig
+          expected_index_sha = hashlib.sha256(pathlib.Path("/tmp/container-lineage-exported/lineage-snapshot.json").read_bytes()).hexdigest()
+          assert sig["index_sha256"] == av["index_sha256"] == expected_index_sha, sig
+          assert sig["source_count"] == av["source_count"] and sig["file_count"] == av["file_count"], sig
+          assert sv["ok"] is True and sv["index_file"].endswith("lineage-snapshot.json") and sv["signature_file"].endswith("lineage-snapshot.sig.json"), sv
+          assert sv["schema_version"] == "aisec-lineage-snapshot-signature/1" and sv["signature"]["algorithm"] == "hmac-sha256", sv
+          assert sv["signature"]["key_id"] == sig["key_id"] and sv["signature"]["value"] == sig["value"], sv
+          assert sv["index_sha256"] == sig["index_sha256"] and sv["source_count"] == sig["source_count"] and sv["file_count"] == sig["file_count"], sv
+          assert vv["ok"] is True and vv["errors"] == [] and vv["warnings"] == [], vv
+          assert vv["checked"] == vv["verified"] == vv["source_count"] >= 2, vv
+          assert vv["index_signature"]["present"] is True and vv["index_signature"]["required"] is True and vv["index_signature"]["verified"] is True, vv["index_signature"]
+          assert vv["index_signature"]["algorithm"] == "hmac-sha256" and vv["index_signature"]["key_id"] == sig["key_id"], vv["index_signature"]
+          assert vv["index_signature"]["schema_version"] == "aisec-lineage-snapshot-signature/1", vv["index_signature"]
+          assert vv["index_signature"]["index_sha256"] == vv["index_sha256"] == sig["index_sha256"], vv
+          assert vv["index_signature"]["errors"] == [], vv["index_signature"]
+          assert nv["ok"] is True and nv["index_signature"]["present"] is True and nv["index_signature"]["required"] is False and nv["index_signature"]["verified"] is None, nv["index_signature"]
+          assert any("快照索引：签名未验证" in w for w in nv["warnings"]), nv["warnings"]
+          assert pathlib.Path("/tmp/container-lineage-index-wrong.rc").read_text().strip() == "1"
+          wv = json.loads(pathlib.Path("/tmp/container-lineage-index-wrong.json").read_text(encoding="utf-8"))
+          assert wv["ok"] is False and wv["index_signature"]["present"] is True and wv["index_signature"]["verified"] is False, wv
+          assert any("快照索引签名校验失败" in e for e in wv["index_signature"]["errors"]), wv["index_signature"]
+          assert pathlib.Path("/tmp/container-lineage-index-nokey-require.rc").read_text().strip() == "2"
+          err_text = pathlib.Path("/tmp/container-lineage-index-nokey-require.err").read_text(encoding="utf-8")
+          assert "--require-index-signature" in err_text and "--signing-key-env" in err_text, err_text
+          audit_text = pathlib.Path("/tmp/container-lineage-signed.json").read_text(encoding="utf-8") + pathlib.Path("/tmp/container-lineage-index-verify.json").read_text(encoding="utf-8")
+          assert "container-smoke-secret-key" not in audit_text and "container-smoke-wrong-key" not in audit_text
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-lineage-index-wrong.err").read_text(encoding="utf-8")
+          print("container lineage snapshot index signature gate OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2961,6 +3022,64 @@ jobs:
           assert all(s["ok"] is False and s["signature"]["verified"] is False for s in wv["sources"]), wv["sources"]
           assert "demo-wrong-key" not in pathlib.Path("ci-lineage-snapshot-wrong.err").read_text(encoding="utf-8")
           print("lineage snapshot standalone verify gate (3-level chain) OK")
+          PY
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval sign-lineage-snapshot \
+            ci-artifacts/ci-lineage-exported --signing-key-env AISEC_DEMO_SIGN_KEY --json \
+            > ci-lineage-index-sign.json
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-lineage-snapshot \
+            ci-artifacts/ci-lineage-exported --require-index-signature --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-index-verify.json
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-lineage-snapshot \
+            ci-artifacts/ci-lineage-exported --json > ci-lineage-index-nokey.json
+          set +e
+          AISEC_DEMO_WRONG_KEY='demo-wrong-key' aisec-eval verify-lineage-snapshot \
+            ci-artifacts/ci-lineage-exported --require-index-signature --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_WRONG_KEY --json \
+            > ci-lineage-index-wrong.json 2> ci-lineage-index-wrong.err
+          echo $? > ci-lineage-index-wrong.rc
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-lineage-snapshot \
+            ci-artifacts/ci-lineage-exported --require-index-signature --json \
+            > ci-lineage-index-nokey-require.out 2> ci-lineage-index-nokey-require.err
+          echo $? > ci-lineage-index-nokey-require.rc
+          set -e
+          python - <<'PY'
+          import hashlib, json, pathlib
+          sv = json.loads(pathlib.Path("ci-lineage-index-sign.json").read_text(encoding="utf-8"))
+          vv = json.loads(pathlib.Path("ci-lineage-index-verify.json").read_text(encoding="utf-8"))
+          nv = json.loads(pathlib.Path("ci-lineage-index-nokey.json").read_text(encoding="utf-8"))
+          av = json.loads(pathlib.Path("ci-lineage-snapshot-audit.json").read_text(encoding="utf-8"))
+          sig_path = pathlib.Path("ci-artifacts/ci-lineage-exported/lineage-snapshot.sig.json")
+          assert sig_path.is_file(), sig_path
+          sig = json.loads(sig_path.read_text(encoding="utf-8"))
+          assert set(sig) == {"schema_version", "algorithm", "key_id", "index_sha256", "source_count", "file_count", "value"}, sig
+          assert sig["schema_version"] == "aisec-lineage-snapshot-signature/1" and sig["algorithm"] == "hmac-sha256", sig
+          expected_index_sha = hashlib.sha256(pathlib.Path("ci-artifacts/ci-lineage-exported/lineage-snapshot.json").read_bytes()).hexdigest()
+          assert sig["index_sha256"] == av["index_sha256"] == expected_index_sha, sig
+          assert sig["source_count"] == av["source_count"] and sig["file_count"] == av["file_count"], sig
+          assert sv["ok"] is True and sv["index_file"].endswith("lineage-snapshot.json") and sv["signature_file"].endswith("lineage-snapshot.sig.json"), sv
+          assert sv["schema_version"] == "aisec-lineage-snapshot-signature/1" and sv["signature"]["algorithm"] == "hmac-sha256", sv
+          assert sv["signature"]["key_id"] == sig["key_id"] and sv["signature"]["value"] == sig["value"], sv
+          assert sv["index_sha256"] == sig["index_sha256"] and sv["source_count"] == sig["source_count"] and sv["file_count"] == sig["file_count"], sv
+          assert vv["ok"] is True and vv["errors"] == [] and vv["warnings"] == [], vv
+          assert vv["checked"] == vv["verified"] == vv["source_count"] >= 2, vv
+          assert vv["index_signature"]["present"] is True and vv["index_signature"]["required"] is True and vv["index_signature"]["verified"] is True, vv["index_signature"]
+          assert vv["index_signature"]["algorithm"] == "hmac-sha256" and vv["index_signature"]["key_id"] == sig["key_id"], vv["index_signature"]
+          assert vv["index_signature"]["schema_version"] == "aisec-lineage-snapshot-signature/1", vv["index_signature"]
+          assert vv["index_signature"]["index_sha256"] == vv["index_sha256"] == sig["index_sha256"], vv
+          assert vv["index_signature"]["errors"] == [], vv["index_signature"]
+          assert nv["ok"] is True and nv["index_signature"]["present"] is True and nv["index_signature"]["required"] is False and nv["index_signature"]["verified"] is None, nv["index_signature"]
+          assert any("快照索引：签名未验证" in w for w in nv["warnings"]), nv["warnings"]
+          assert pathlib.Path("ci-lineage-index-wrong.rc").read_text().strip() == "1"
+          wv = json.loads(pathlib.Path("ci-lineage-index-wrong.json").read_text(encoding="utf-8"))
+          assert wv["ok"] is False and wv["index_signature"]["present"] is True and wv["index_signature"]["verified"] is False, wv
+          assert any("快照索引签名校验失败" in e for e in wv["index_signature"]["errors"]), wv["index_signature"]
+          assert pathlib.Path("ci-lineage-index-nokey-require.rc").read_text().strip() == "2"
+          err_text = pathlib.Path("ci-lineage-index-nokey-require.err").read_text(encoding="utf-8")
+          assert "--require-index-signature" in err_text and "--signing-key-env" in err_text, err_text
+          audit_text = pathlib.Path("ci-lineage-index-sign.json").read_text(encoding="utf-8") + pathlib.Path("ci-lineage-index-verify.json").read_text(encoding="utf-8")
+          assert "demo-signing-secret" not in audit_text and "demo-wrong-key" not in audit_text
+          assert "demo-wrong-key" not in pathlib.Path("ci-lineage-index-wrong.err").read_text(encoding="utf-8")
+          print("lineage snapshot index signature gate (3-level chain) OK")
           PY
           python - <<'PY'
           from pathlib import Path

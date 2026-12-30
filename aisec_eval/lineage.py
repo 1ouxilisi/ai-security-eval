@@ -11,8 +11,11 @@ not read again during offline verification.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 import re
+import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -21,8 +24,20 @@ LINEAGE_MAX_DEPTH_LIMIT = 32
 LINEAGE_ROOT_SNAPSHOT_INDEX = "lineage-snapshot.json"
 LINEAGE_ROOT_SNAPSHOT_SCHEMA = "aisec-lineage-snapshot/1"
 LINEAGE_ROOT_SNAPSHOT_SOURCES_PREFIX = "lineage/sources/"
+LINEAGE_ROOT_SNAPSHOT_SIGNATURE = "lineage-snapshot.sig.json"
+LINEAGE_ROOT_SNAPSHOT_SIGNATURE_SCHEMA = "aisec-lineage-snapshot-signature/1"
+SNAPSHOT_SIGNING_ALGORITHM = "hmac-sha256"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SNAPSHOT_INDEX_KEYS = {"schema_version", "sources"}
+_SNAPSHOT_INDEX_SIGNATURE_KEYS = {
+    "schema_version",
+    "algorithm",
+    "key_id",
+    "index_sha256",
+    "source_count",
+    "file_count",
+    "value",
+}
 _SNAPSHOT_SOURCE_KEYS = {
     "id",
     "role",
@@ -259,11 +274,40 @@ def load_lineage_root_snapshot(
     return True, source_index, errors
 
 
+class LineageSnapshotSigningError(ValueError):
+    """Raised when a lineage snapshot index cannot be signed."""
+
+
+def _snapshot_signing_key_bytes(key: bytes | str) -> bytes:
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    if not key:
+        raise LineageSnapshotSigningError("签名密钥不能为空")
+    return key
+
+
+def snapshot_index_signature_payload(
+    *, index_sha256: str, source_count: int, file_count: int
+) -> bytes:
+    """Canonical bytes covered by a detached snapshot index signature."""
+    payload = {
+        "purpose": "aisec-lineage-snapshot-index",
+        "schema_version": LINEAGE_ROOT_SNAPSHOT_SCHEMA,
+        "index_sha256": index_sha256,
+        "source_count": source_count,
+        "file_count": file_count,
+    }
+    return json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
 def verify_lineage_snapshot(
     root: Path | str,
     *,
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
+    require_index_signature: bool = False,
 ) -> dict[str, Any]:
     """Verify an exported lineage snapshot directory standalone.
 
@@ -288,6 +332,19 @@ def verify_lineage_snapshot(
         "verified": 0,
         "errors": [],
         "warnings": [],
+        "index_signature": {
+            "file": str(
+                (root_path / LINEAGE_ROOT_SNAPSHOT_SIGNATURE).resolve()
+            ),
+            "present": False,
+            "required": bool(require_index_signature),
+            "verified": None,
+            "algorithm": None,
+            "key_id": None,
+            "index_sha256": None,
+            "schema_version": None,
+            "errors": [],
+        },
         "sources": [],
     }
     errors: list[str] = report["errors"]
@@ -334,6 +391,134 @@ def verify_lineage_snapshot(
 
     mapping = source_index if isinstance(source_index, dict) else {}
     source_reports: list[dict[str, Any]] = report["sources"]
+
+    # --- detached index signature (lineage-snapshot.sig.json) -------------
+    sig_report = report["index_signature"]
+    sig_errors: list[str] = sig_report["errors"]
+    sig_path = root_path / LINEAGE_ROOT_SNAPSHOT_SIGNATURE
+    sig_present = sig_path.exists() or sig_path.is_symlink()
+    if require_index_signature and signing_key is None:
+        sig_errors.append("要求验证快照索引签名但未提供签名密钥")
+    if sig_present:
+        sig_report["present"] = True
+        if sig_path.is_symlink() or not sig_path.is_file():
+            sig_errors.append("来源链快照索引签名文件不是普通文件")
+        else:
+            try:
+                raw_sig = sig_path.read_bytes()
+            except OSError as exc:
+                sig_errors.append(f"无法读取来源链快照索引签名：{exc}")
+            else:
+                try:
+                    parsed_sig = json.loads(raw_sig.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    sig_errors.append(f"来源链快照索引签名不是有效 JSON：{exc}")
+                    parsed_sig = None
+                if isinstance(parsed_sig, dict):
+                    if set(parsed_sig) != _SNAPSHOT_INDEX_SIGNATURE_KEYS:
+                        sig_errors.append("来源链快照索引签名字段集合非法")
+                    else:
+                        sig_schema = parsed_sig.get("schema_version")
+                        algorithm = parsed_sig.get("algorithm")
+                        key_id = parsed_sig.get("key_id")
+                        sig_index_sha = parsed_sig.get("index_sha256")
+                        sig_source_count = parsed_sig.get("source_count")
+                        sig_file_count = parsed_sig.get("file_count")
+                        value = parsed_sig.get("value")
+                        if isinstance(sig_schema, str):
+                            sig_report["schema_version"] = sig_schema
+                        if isinstance(algorithm, str):
+                            sig_report["algorithm"] = algorithm
+                        if isinstance(key_id, str):
+                            sig_report["key_id"] = key_id
+                        if isinstance(sig_index_sha, str):
+                            sig_report["index_sha256"] = sig_index_sha
+                        if sig_schema != LINEAGE_ROOT_SNAPSHOT_SIGNATURE_SCHEMA:
+                            sig_errors.append(
+                                "来源链快照索引签名 schema_version 非法："
+                                f"{sig_schema!r}"
+                            )
+                        if algorithm != SNAPSHOT_SIGNING_ALGORITHM:
+                            sig_errors.append(
+                                f"不支持的快照索引签名算法：{algorithm!r}"
+                            )
+                        if not isinstance(key_id, str) or not key_id.strip():
+                            sig_errors.append("来源链快照索引签名 key_id 非法")
+                        if (
+                            not isinstance(sig_index_sha, str)
+                            or not _SHA256_RE.match(sig_index_sha)
+                        ):
+                            sig_errors.append("来源链快照索引签名 index_sha256 非法")
+                        elif sig_index_sha != report["index_sha256"]:
+                            sig_errors.append(
+                                "快照索引签名覆盖的 index_sha256 与当前索引不一致"
+                                f"（签名 {sig_index_sha}，实际 {report['index_sha256']}）"
+                            )
+                        for label, count, actual in (
+                            ("source_count", sig_source_count, report["source_count"]),
+                            ("file_count", sig_file_count, report["file_count"]),
+                        ):
+                            if (
+                                isinstance(count, bool)
+                                or not isinstance(count, int)
+                                or count < 0
+                            ):
+                                sig_errors.append(
+                                    f"来源链快照索引签名 {label} 非法：{count!r}"
+                                )
+                            elif count != actual:
+                                sig_errors.append(
+                                    f"快照索引签名 {label} 与当前快照不一致"
+                                    f"（签名 {count}，实际 {actual}）"
+                                )
+                        if not isinstance(value, str) or not _SHA256_RE.match(value):
+                            sig_errors.append("来源链快照索引签名 value 非法")
+                        if signing_key is None:
+                            if require_index_signature:
+                                if not any(
+                                    "未提供签名密钥" in e for e in sig_errors
+                                ):
+                                    sig_errors.append(
+                                        "要求验证快照索引签名但未提供签名密钥"
+                                    )
+                            else:
+                                warnings.append(
+                                    "快照索引：签名未验证（未提供签名密钥）"
+                                )
+                        elif not sig_errors:
+                            key_bytes = (
+                                signing_key.encode("utf-8")
+                                if isinstance(signing_key, str)
+                                else signing_key
+                            )
+                            if not key_bytes:
+                                sig_report["verified"] = False
+                                sig_errors.append("签名密钥不能为空")
+                            else:
+                                expected_value = hmac.new(
+                                    key_bytes,
+                                    snapshot_index_signature_payload(
+                                        index_sha256=report["index_sha256"],
+                                        source_count=report["source_count"],
+                                        file_count=report["file_count"],
+                                    ),
+                                    hashlib.sha256,
+                                ).hexdigest()
+                                if hmac.compare_digest(value, expected_value):
+                                    sig_report["verified"] = True
+                                else:
+                                    sig_report["verified"] = False
+                                    sig_errors.append(
+                                        "快照索引签名校验失败（索引可能被篡改或密钥不匹配）"
+                                    )
+                        else:
+                            sig_report["verified"] = False
+                elif parsed_sig is not None:
+                    sig_errors.append("来源链快照索引签名顶层必须是 JSON 对象")
+        if signing_key is not None and sig_report["verified"] is None:
+            sig_report["verified"] = False
+    elif require_index_signature:
+        sig_errors.append("来源链快照缺少索引签名（--require-index-signature）")
 
     def _scalar(value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, (str, int)):
@@ -463,10 +648,108 @@ def verify_lineage_snapshot(
     report["verified"] = sum(1 for entry in source_reports if entry.get("ok") is True)
     report["ok"] = bool(
         not errors
+        and not sig_errors
         and len(source_reports) == len(parsed_sources)
         and report["verified"] == len(parsed_sources)
     )
     return report
+
+
+def sign_lineage_snapshot(
+    root: Path | str, key: bytes | str
+) -> dict[str, Any]:
+    """Create a detached HMAC-SHA256 signature for a lineage snapshot index.
+
+    The snapshot is fully verified (without requiring manifest signatures or an
+    index signature) before anything is written.  The detached signature file
+    ``lineage-snapshot.sig.json`` lives next to ``lineage-snapshot.json`` and
+    covers the raw index SHA-256 plus schema/source/file counts.
+    """
+    root_path = Path(root)
+    if not root_path.is_dir():
+        raise LineageSnapshotSigningError(
+            f"来源链快照目录不存在或不是目录：{root_path}"
+        )
+    key_bytes = _snapshot_signing_key_bytes(key)
+    report = verify_lineage_snapshot(root_path)
+    if not report.get("ok"):
+        messages = [str(item) for item in report.get("errors", [])]
+        for source in report.get("sources", []):
+            messages.extend(str(item) for item in source.get("errors", []))
+        detail = "；".join(messages[:3]) or "快照校验未通过"
+        raise LineageSnapshotSigningError(
+            f"拒绝签名未通过校验的来源链快照：{detail}"
+        )
+    index_sha = report.get("index_sha256")
+    source_count = report.get("source_count")
+    file_count = report.get("file_count")
+    if (
+        not isinstance(index_sha, str)
+        or not _SHA256_RE.match(index_sha)
+        or isinstance(source_count, bool)
+        or not isinstance(source_count, int)
+        or source_count < 0
+        or isinstance(file_count, bool)
+        or not isinstance(file_count, int)
+        or file_count < 0
+    ):
+        raise LineageSnapshotSigningError("来源链快照报告缺少可签名的索引信息")
+    value = hmac.new(
+        key_bytes,
+        snapshot_index_signature_payload(
+            index_sha256=index_sha,
+            source_count=source_count,
+            file_count=file_count,
+        ),
+        hashlib.sha256,
+    ).hexdigest()
+    key_id = hashlib.sha256(key_bytes).hexdigest()[:16]
+    signature_obj = {
+        "schema_version": LINEAGE_ROOT_SNAPSHOT_SIGNATURE_SCHEMA,
+        "algorithm": SNAPSHOT_SIGNING_ALGORITHM,
+        "key_id": key_id,
+        "index_sha256": index_sha,
+        "source_count": source_count,
+        "file_count": file_count,
+        "value": value,
+    }
+    sig_path = root_path / LINEAGE_ROOT_SNAPSHOT_SIGNATURE
+    if sig_path.is_symlink() or (sig_path.exists() and not sig_path.is_file()):
+        raise LineageSnapshotSigningError("来源链快照索引签名目标不是普通文件")
+    raw_sig = (
+        json.dumps(signature_obj, ensure_ascii=False, indent=2, sort_keys=True)
+        + "\n"
+    ).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".lineage-snapshot.sig.", dir=str(root_path)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw_sig)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, sig_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return {
+        "ok": True,
+        "root": report["root"],
+        "index_file": report["index_file"],
+        "signature_file": str(sig_path.resolve()),
+        "schema_version": signature_obj["schema_version"],
+        "index_sha256": index_sha,
+        "source_count": source_count,
+        "file_count": file_count,
+        "signature": {
+            "algorithm": SNAPSHOT_SIGNING_ALGORITHM,
+            "key_id": key_id,
+            "value": value,
+        },
+    }
 
 
 def new_lineage_context(

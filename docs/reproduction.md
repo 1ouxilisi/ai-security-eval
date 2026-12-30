@@ -1,4 +1,4 @@
-# 外部复现指南（0.46.0）
+# 外部复现指南（0.47.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.46.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.46.0
+pip install ai_security_eval-0.47.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.47.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-046 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-046\Scripts\python.exe dist\ai_security_eval-0.46.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-047 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-047\Scripts\python.exe dist\ai_security_eval-0.47.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-046\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-047\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.46.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.47.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用与 0.46 的独立快照校验
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验与 0.47 的快照索引分离签名
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -398,21 +398,38 @@ AISEC_MANIFEST_KEY='<hmac-key>' aisec-eval verify-lineage-snapshot \
   --require-lineage-signature --signing-key-env AISEC_MANIFEST_KEY --json
 ```
 
-期望结果：第 18 步 `ok=true`、`schema_version="aisec-lineage-snapshot/1"`、`checked==verified==source_count`，`file_count` 等于索引声明文件总数，每个来源 `manifest_type="ci"`、`ok=true`、`resolved_manifest` 位于导出目录内、`actual_manifest_sha256==manifest_sha256`；文本模式输出 `来源链快照校验通过：来源=verified/checked 文件=file_count 目录=<abs>`，带签名但无密钥时 warning 为「来源 NNNN：manifest 含签名但未提供 --signing-key-env，签名未验证」且退出 0。第 19 步每个来源 `signature.present=true`、`required=true`、`verified=true`，`warnings` 为空且密钥不出现在报告/输出中。篡改导出目录内任一声明文件（同长度改字节）、添加未声明文件、删除声明文件、损坏索引或 schema 非法均返回 `ok=false` 退出 1，stderr 逐条 `- [snapshot] ...` / `- [source <id或index>] ...`；错误密钥或 `--require-lineage-signature` 遇到未签名来源退出 1；目录不存在/不是目录、`--signing-key-env` 未设置或为空、`--require-lineage-signature` 未配密钥环境变量退出 2；合法空 `sources` 快照通过（`checked=verified=0`）。该命令不新增索引签名/信任根，仍属本地文件完整性/共享 HMAC 信任模型，不替代 bundle `--expected-sha256`、根 manifest `--require-signature` 或导出前 `verify-bundle`。
+期望结果：第 18 步 `ok=true`、`schema_version="aisec-lineage-snapshot/1"`、`checked==verified==source_count`，`file_count` 等于索引声明文件总数，每个来源 `manifest_type="ci"`、`ok=true`、`resolved_manifest` 位于导出目录内、`actual_manifest_sha256==manifest_sha256`；文本模式输出 `来源链快照校验通过：来源=verified/checked 文件=file_count 目录=<abs>`，带签名但无密钥时 warning 为「来源 NNNN：manifest 含签名但未提供 --signing-key-env，签名未验证」且退出 0。第 19 步每个来源 `signature.present=true`、`required=true`、`verified=true`，`warnings` 为空且密钥不出现在报告/输出中。篡改导出目录内任一声明文件（同长度改字节）、添加未声明文件、删除声明文件、损坏索引或 schema 非法均返回 `ok=false` 退出 1，stderr 逐条 `- [snapshot] ...` / `- [source <id或index>] ...`；错误密钥或 `--require-lineage-signature` 遇到未签名来源退出 1；目录不存在/不是目录、`--signing-key-env` 未设置或为空、`--require-lineage-signature` 未配密钥环境变量退出 2；合法空 `sources` 快照通过（`checked=verified=0`）。0.46.0 时该命令不新增索引签名/信任根；0.47.0 起可通过下方分离索引签名防索引字节被静默改写（仍属共享 HMAC 信任模型，不替代 bundle `--expected-sha256`、根 manifest `--require-signature` 或导出前 `verify-bundle`）。
+
+### 快照索引分离签名与强制验签（0.47.0）
+
+接第 18–19 步，为导出的来源链快照目录增加独立索引签名文件 `lineage-snapshot.sig.json`（不改写 `lineage-snapshot.json`）：
+
+```bash
+# 20) 完整校验快照后，对索引生成分离式 HMAC-SHA256 签名
+AISEC_MANIFEST_KEY='<hmac-key>' aisec-eval sign-lineage-snapshot \
+  reports/ci-retest-lineage-exported --signing-key-env AISEC_MANIFEST_KEY --json
+
+# 21) 强制要求索引签名 + 来源清单签名均验证通过
+AISEC_MANIFEST_KEY='<hmac-key>' aisec-eval verify-lineage-snapshot \
+  reports/ci-retest-lineage-exported --require-index-signature \
+  --require-lineage-signature --signing-key-env AISEC_MANIFEST_KEY --json
+```
+
+期望结果：第 20 步输出 `ok=true`、`signature.algorithm="hmac-sha256"`、`key_id` 为密钥 SHA-256 前 16 位、`index_sha256` 等于 `lineage-snapshot.json` 原始字节 SHA-256、`source_count`/`file_count` 与快照一致，目录下新增 `lineage-snapshot.sig.json`（schema `aisec-lineage-snapshot-signature/1`，字段 `schema_version/algorithm/key_id/index_sha256/source_count/file_count/value`），`lineage-snapshot.json` 字节与签名前一致，密钥不落盘；文本模式输出 `已签名来源链快照：来源=... 文件=... index_sha256=... key_id=... 签名文件=...`。第 21 步报告 `ok=true` 且 `index_signature.present=true`、`required=true`、`verified=true`、`algorithm="hmac-sha256"`、`index_sha256` 与顶层一致、`errors=[]`，文本成功输出追加 ` 索引签名=verified`。篡改索引任意字节（包括只改空白导致 JSON 语义不变）、用错误密钥验签、删除/损坏签名文件、把签名字段改成非法值、用符号链接替代签名文件均 fail-closed（`ok=false` 退出 1，stderr 追加 `- [index-signature] ...`）；`--require-index-signature` 未配 `--signing-key-env`、签名密钥 env 缺失/为空退出 2；未传 `--require-index-signature` 且无密钥时，带签名快照仍 `ok=true`，只产生「快照索引：签名未验证（未提供签名密钥）」warning、`index_signature.verified=null`，文本追加 ` 索引签名=未验证`；无签名快照保持 0.46 行为。校验失败时 `sign-lineage-snapshot` 拒绝签名退出 1 且不写入签名文件。
 
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.46.0 .
-docker run --rm ai-security-eval:0.46.0 --version
-docker run --rm ai-security-eval:0.46.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.46.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.47.0 .
+docker run --rm ai-security-eval:0.47.0 --version
+docker run --rm ai-security-eval:0.47.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.47.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.46.0-py3-none-any.whl ai_security_eval-0.46.0.tar.gz
+sha256sum ai_security_eval-0.47.0-py3-none-any.whl ai_security_eval-0.46.0.tar.gz
 ```
 
-本版本（0.46.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.50 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.47.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.51 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
