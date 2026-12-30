@@ -28,6 +28,7 @@ LINEAGE_ROOT_SNAPSHOT_SIGNATURE = "lineage-snapshot.sig.json"
 LINEAGE_ROOT_SNAPSHOT_SIGNATURE_SCHEMA = "aisec-lineage-snapshot-signature/1"
 SNAPSHOT_SIGNING_ALGORITHM = "hmac-sha256"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SNAPSHOT_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _SNAPSHOT_INDEX_KEYS = {"schema_version", "sources"}
 _SNAPSHOT_INDEX_SIGNATURE_KEYS = {
     "schema_version",
@@ -278,6 +279,32 @@ class LineageSnapshotSigningError(ValueError):
     """Raised when a lineage snapshot index cannot be signed."""
 
 
+class LineageSnapshotPinError(ValueError):
+    """Raised when an externally pinned snapshot index value is invalid."""
+
+
+def normalize_expected_index_sha256(value: str) -> str:
+    """Validate and normalize an expected snapshot index SHA-256 digest."""
+    if not isinstance(value, str):
+        raise LineageSnapshotPinError("expected_index_sha256 必须是字符串")
+    normalized = value.strip().lower()
+    if normalized.startswith("sha256:"):
+        normalized = normalized[7:].strip()
+    if not _SHA256_RE.match(normalized):
+        raise LineageSnapshotPinError("SHA-256 必须是 64 位十六进制字符串")
+    return normalized
+
+
+def normalize_expected_index_key_id(value: str) -> str:
+    """Validate and normalize an expected snapshot index signature key_id."""
+    if not isinstance(value, str):
+        raise LineageSnapshotPinError("expected_index_key_id 必须是字符串")
+    normalized = value.strip().lower()
+    if not _SNAPSHOT_KEY_ID_RE.match(normalized):
+        raise LineageSnapshotPinError("索引签名 key_id 必须是 16 位十六进制字符串")
+    return normalized
+
+
 def _snapshot_signing_key_bytes(key: bytes | str) -> bytes:
     if isinstance(key, str):
         key = key.encode("utf-8")
@@ -308,6 +335,8 @@ def verify_lineage_snapshot(
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
     require_index_signature: bool = False,
+    expected_index_sha256: str | None = None,
+    expected_index_key_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify an exported lineage snapshot directory standalone.
 
@@ -317,9 +346,28 @@ def verify_lineage_snapshot(
     signature).  The report is self-contained and does not require an outer
     manifest; it is intended for auditing or preflighting an extracted
     snapshot directory before using it as ``--lineage-root``.
+
+    ``expected_index_sha256`` and ``expected_index_key_id`` pin the snapshot
+    index to values obtained out of band (for example from a trusted ticket),
+    defending against whole-snapshot replay with a different but individually
+    valid snapshot.  Pinning ``expected_index_key_id`` implies a required,
+    verifiable index signature under ``signing_key``.
     """
     root_path = Path(root)
     index_path = root_path / LINEAGE_ROOT_SNAPSHOT_INDEX
+    pinned_sha256 = (
+        None
+        if expected_index_sha256 is None
+        else normalize_expected_index_sha256(expected_index_sha256)
+    )
+    pinned_key_id = (
+        None
+        if expected_index_key_id is None
+        else normalize_expected_index_key_id(expected_index_key_id)
+    )
+    effective_require_index_signature = bool(
+        require_index_signature or pinned_key_id is not None
+    )
     report: dict[str, Any] = {
         "ok": False,
         "root": str(root_path.resolve()),
@@ -337,7 +385,7 @@ def verify_lineage_snapshot(
                 (root_path / LINEAGE_ROOT_SNAPSHOT_SIGNATURE).resolve()
             ),
             "present": False,
-            "required": bool(require_index_signature),
+            "required": effective_require_index_signature,
             "verified": None,
             "algorithm": None,
             "key_id": None,
@@ -397,7 +445,7 @@ def verify_lineage_snapshot(
     sig_errors: list[str] = sig_report["errors"]
     sig_path = root_path / LINEAGE_ROOT_SNAPSHOT_SIGNATURE
     sig_present = sig_path.exists() or sig_path.is_symlink()
-    if require_index_signature and signing_key is None:
+    if effective_require_index_signature and signing_key is None:
         sig_errors.append("要求验证快照索引签名但未提供签名密钥")
     if sig_present:
         sig_report["present"] = True
@@ -474,7 +522,7 @@ def verify_lineage_snapshot(
                         if not isinstance(value, str) or not _SHA256_RE.match(value):
                             sig_errors.append("来源链快照索引签名 value 非法")
                         if signing_key is None:
-                            if require_index_signature:
+                            if effective_require_index_signature:
                                 if not any(
                                     "未提供签名密钥" in e for e in sig_errors
                                 ):
@@ -517,8 +565,64 @@ def verify_lineage_snapshot(
                     sig_errors.append("来源链快照索引签名顶层必须是 JSON 对象")
         if signing_key is not None and sig_report["verified"] is None:
             sig_report["verified"] = False
-    elif require_index_signature:
-        sig_errors.append("来源链快照缺少索引签名（--require-index-signature）")
+    elif effective_require_index_signature:
+        if require_index_signature:
+            sig_errors.append("来源链快照缺少索引签名（--require-index-signature）")
+        else:
+            sig_errors.append(
+                "来源链快照缺少索引签名（--expected-index-key-id 需要有效索引签名）"
+            )
+
+    # --- external pinning of snapshot identity (trust anchor) -------------
+    pin_report: dict[str, Any] | None = None
+    pin_errors: list[str] = []
+    if pinned_sha256 is not None or pinned_key_id is not None:
+        pin_report = {
+            "expected_index_sha256": pinned_sha256,
+            "actual_index_sha256": report["index_sha256"],
+            "sha256_matches": None,
+            "expected_key_id": pinned_key_id,
+            "actual_key_id": sig_report.get("key_id"),
+            "key_id_matches": None,
+            "errors": pin_errors,
+        }
+        report["index_pinning"] = pin_report
+        if pinned_sha256 is not None:
+            sha_matches = report["index_sha256"] == pinned_sha256
+            pin_report["sha256_matches"] = sha_matches
+            if not sha_matches:
+                if report["index_sha256"] is None:
+                    pin_errors.append(
+                        "无法固定快照索引 SHA-256：索引文件缺失或不可读"
+                        f"（期望 {pinned_sha256}）"
+                    )
+                else:
+                    pin_errors.append(
+                        "快照索引 SHA-256 与期望值不一致"
+                        f"（期望 {pinned_sha256}，实际 {report['index_sha256']}）"
+                    )
+        if pinned_key_id is not None:
+            actual_key_id = sig_report.get("key_id")
+            if not sig_report.get("present"):
+                pin_report["key_id_matches"] = False
+                pin_errors.append(
+                    "快照缺少索引签名，无法匹配期望的 key_id"
+                    f"（期望 {pinned_key_id}）"
+                )
+            elif not isinstance(actual_key_id, str) or not actual_key_id.strip():
+                pin_report["key_id_matches"] = False
+                pin_errors.append(
+                    "快照索引签名缺少可比较的 key_id"
+                    f"（期望 {pinned_key_id}）"
+                )
+            elif actual_key_id.strip().lower() != pinned_key_id:
+                pin_report["key_id_matches"] = False
+                pin_errors.append(
+                    "快照索引签名 key_id 与期望值不一致"
+                    f"（期望 {pinned_key_id}，实际 {actual_key_id}）"
+                )
+            else:
+                pin_report["key_id_matches"] = True
 
     def _scalar(value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, (str, int)):
@@ -649,6 +753,7 @@ def verify_lineage_snapshot(
     report["ok"] = bool(
         not errors
         and not sig_errors
+        and not pin_errors
         and len(source_reports) == len(parsed_sources)
         and report["verified"] == len(parsed_sources)
     )

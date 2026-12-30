@@ -1,4 +1,4 @@
-# 外部复现指南（0.47.0）
+# 外部复现指南（0.48.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.47.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.47.0
+pip install ai_security_eval-0.48.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.48.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-047 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-047\Scripts\python.exe dist\ai_security_eval-0.47.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-048 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-048\Scripts\python.exe dist\ai_security_eval-0.48.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-047\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-048\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.47.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.48.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验与 0.47 的快照索引分离签名
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名与 0.48 的索引 SHA-256/key_id 外部固定
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -417,19 +417,39 @@ AISEC_MANIFEST_KEY='<hmac-key>' aisec-eval verify-lineage-snapshot \
 
 期望结果：第 20 步输出 `ok=true`、`signature.algorithm="hmac-sha256"`、`key_id` 为密钥 SHA-256 前 16 位、`index_sha256` 等于 `lineage-snapshot.json` 原始字节 SHA-256、`source_count`/`file_count` 与快照一致，目录下新增 `lineage-snapshot.sig.json`（schema `aisec-lineage-snapshot-signature/1`，字段 `schema_version/algorithm/key_id/index_sha256/source_count/file_count/value`），`lineage-snapshot.json` 字节与签名前一致，密钥不落盘；文本模式输出 `已签名来源链快照：来源=... 文件=... index_sha256=... key_id=... 签名文件=...`。第 21 步报告 `ok=true` 且 `index_signature.present=true`、`required=true`、`verified=true`、`algorithm="hmac-sha256"`、`index_sha256` 与顶层一致、`errors=[]`，文本成功输出追加 ` 索引签名=verified`。篡改索引任意字节（包括只改空白导致 JSON 语义不变）、用错误密钥验签、删除/损坏签名文件、把签名字段改成非法值、用符号链接替代签名文件均 fail-closed（`ok=false` 退出 1，stderr 追加 `- [index-signature] ...`）；`--require-index-signature` 未配 `--signing-key-env`、签名密钥 env 缺失/为空退出 2；未传 `--require-index-signature` 且无密钥时，带签名快照仍 `ok=true`，只产生「快照索引：签名未验证（未提供签名密钥）」warning、`index_signature.verified=null`，文本追加 ` 索引签名=未验证`；无签名快照保持 0.46 行为。校验失败时 `sign-lineage-snapshot` 拒绝签名退出 1 且不写入签名文件。
 
+### 快照索引外部固定（0.48.0）
+
+接第 20–21 步，把 `lineage-snapshot.json` 原始字节 SHA-256 与签名 `key_id` 固定为带外可信值（例如从构建票据复制），用于拒绝把整个快照目录替换为另一份自身一致甚至签名合法的快照：
+
+```bash
+# 22) 从第 20/21 步输出取得 index_sha256 与 signature.key_id（16 位十六进制）
+AISEC_MANIFEST_KEY='<hmac-key>' aisec-eval verify-lineage-snapshot \
+  reports/ci-retest-lineage-exported \
+  --require-index-signature --require-lineage-signature \
+  --signing-key-env AISEC_MANIFEST_KEY \
+  --expected-index-sha256 sha256:<64位索引SHA-256> \
+  --expected-index-key-id <16位key_id> --json
+
+# 23) 只用固定 SHA-256（可不提供密钥）也应拒绝被替换的快照
+aisec-eval verify-lineage-snapshot reports/ci-retest-lineage-exported \
+  --expected-index-sha256 <64位索引SHA-256> --json
+```
+
+期望结果：第 22 步 `ok=true`、`index_signature.present/required/verified=true`、`index_pinning.expected_index_sha256==actual_index_sha256==index_sha256`、`sha256_matches=true`、`expected_key_id==actual_key_id==signature.key_id`、`key_id_matches=true`、`errors=[]`，文本模式追加 ` 索引签名=verified` 与 ` 索引固定=sha256,key_id=<key_id>`；`--expected-index-sha256` 可带 `sha256:` 前缀并忽略大小写，`--expected-index-key-id` 忽略大小写。固定 SHA-256 错误（即使 key_id 与签名仍有效）或 key_id 错误（即使 SHA-256 与签名仍有效）均 `ok=false` 退出 1，stderr 追加 `- [index-pin] ...`；把快照整体替换为另一份使用同一密钥签名的合法快照时，`index_signature.verified=true` 但 `index_pinning.sha256_matches=false`，仍退出 1；把签名者更换为另一把密钥时 `key_id_matches=false` 并退出 1。`--expected-index-key-id` 未配 `--signing-key-env`、两个固定参数格式非法退出 2；`--expected-index-key-id` 遇到未签名快照（即使提供密钥）按缺索引签名失败退出 1，`index_signature.required=true`。未传任何固定参数时报告不包含 `index_pinning`，输出与 0.47 完全一致。外部固定值仍由调用方通过可信带外渠道取得和保存，工具不提供非对称可信根或固定值轮换。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.47.0 .
-docker run --rm ai-security-eval:0.47.0 --version
-docker run --rm ai-security-eval:0.47.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.47.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.48.0 .
+docker run --rm ai-security-eval:0.48.0 --version
+docker run --rm ai-security-eval:0.48.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.48.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.47.0-py3-none-any.whl ai_security_eval-0.46.0.tar.gz
+sha256sum ai_security_eval-0.48.0-py3-none-any.whl ai_security_eval-0.48.0.tar.gz
 ```
 
-本版本（0.47.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.51 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.48.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.52 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

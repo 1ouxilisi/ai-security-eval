@@ -25,7 +25,10 @@ from .diffing import diff_reports
 from .lineage import (
     DEFAULT_LINEAGE_MAX_DEPTH,
     LINEAGE_MAX_DEPTH_LIMIT,
+    LineageSnapshotPinError,
     LineageSnapshotSigningError,
+    normalize_expected_index_key_id,
+    normalize_expected_index_sha256,
     sign_lineage_snapshot,
     verify_lineage_snapshot,
 )
@@ -1031,23 +1034,50 @@ def cmd_verify_lineage_snapshot(args: argparse.Namespace) -> int:
     if not snapshot_dir.exists() or not snapshot_dir.is_dir():
         print(f"错误：来源链快照目录不存在或不是目录：{snapshot_dir}", file=sys.stderr)
         return 2
+    pinned_sha256 = None
+    if args.expected_index_sha256 is not None:
+        try:
+            pinned_sha256 = normalize_expected_index_sha256(args.expected_index_sha256)
+        except LineageSnapshotPinError as exc:
+            print(f"错误：--expected-index-sha256 无效：{exc}", file=sys.stderr)
+            return 2
+    pinned_key_id = None
+    if args.expected_index_key_id is not None:
+        try:
+            pinned_key_id = normalize_expected_index_key_id(args.expected_index_key_id)
+        except LineageSnapshotPinError as exc:
+            print(f"错误：--expected-index-key-id 无效：{exc}", file=sys.stderr)
+            return 2
     signing_key, error_code = _load_signing_key(args)
     if error_code is not None:
         return error_code
     error_code = _require_lineage_signing_key(args, signing_key)
     if error_code is not None:
         return error_code
-    if args.require_index_signature and signing_key is None:
-        print(
-            "错误：--require-index-signature 需要同时通过 --signing-key-env 指定签名密钥环境变量",
-            file=sys.stderr,
-        )
+    if (args.require_index_signature or pinned_key_id is not None) and signing_key is None:
+        if args.require_index_signature and pinned_key_id is None:
+            print(
+                "错误：--require-index-signature 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+                file=sys.stderr,
+            )
+        elif pinned_key_id is not None and not args.require_index_signature:
+            print(
+                "错误：--expected-index-key-id 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "错误：--require-index-signature 与 --expected-index-key-id 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+                file=sys.stderr,
+            )
         return 2
     report = verify_lineage_snapshot(
         snapshot_dir,
         signing_key=signing_key,
         require_signature=bool(args.require_lineage_signature),
         require_index_signature=bool(args.require_index_signature),
+        expected_index_sha256=pinned_sha256,
+        expected_index_key_id=pinned_key_id,
     )
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -1059,18 +1089,30 @@ def cmd_verify_lineage_snapshot(args: argparse.Namespace) -> int:
             index_sig_text = " 索引签名=verified"
         elif index_sig.get("present"):
             index_sig_text = " 索引签名=未验证"
+        pin_text = ""
+        index_pinning = report.get("index_pinning")
+        if isinstance(index_pinning, dict):
+            pin_parts: list[str] = []
+            if index_pinning.get("expected_index_sha256") is not None:
+                pin_parts.append("sha256")
+            if index_pinning.get("expected_key_id") is not None:
+                pin_parts.append(f"key_id={index_pinning.get('actual_key_id')}")
+            if pin_parts:
+                pin_text = " 索引固定=" + ",".join(pin_parts)
         print(
             f"来源链快照校验通过：来源={report['verified']}/{report['checked']} "
-            f"文件={report['file_count']} 目录={report['root']}{index_sig_text}"
+            f"文件={report['file_count']} 目录={report['root']}{index_sig_text}{pin_text}"
         )
         for warning in report.get("warnings", []):
             print(f"警告：{warning}", file=sys.stderr)
         return 0
     source_error_count = sum(len(source.get("errors", [])) for source in report.get("sources", []))
     index_sig_errors = list((report.get("index_signature") or {}).get("errors", []))
+    pin_errors = list((report.get("index_pinning") or {}).get("errors", []))
     print(
         f"来源链快照校验失败：来源={report['verified']}/{report['checked']} "
-        f"文件={report['file_count']} 错误 {len(report['errors']) + source_error_count + len(index_sig_errors)} 项 "
+        f"文件={report['file_count']} "
+        f"错误 {len(report['errors']) + source_error_count + len(index_sig_errors) + len(pin_errors)} 项 "
         f"目录={report['root']}",
         file=sys.stderr,
     )
@@ -1078,6 +1120,8 @@ def cmd_verify_lineage_snapshot(args: argparse.Namespace) -> int:
         print(f"- [snapshot] {err}", file=sys.stderr)
     for err in index_sig_errors:
         print(f"- [index-signature] {err}", file=sys.stderr)
+    for err in pin_errors:
+        print(f"- [index-pin] {err}", file=sys.stderr)
     for source in report.get("sources", []):
         label = source.get("id") if source.get("id") is not None else source.get("index", "?")
         for err in source.get("errors", []):
@@ -1651,6 +1695,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="要求快照内每个来源清单都带有效 HMAC 签名（需同时指定 --signing-key-env）")
     vlsp.add_argument("--require-index-signature", action="store_true",
                       help="要求快照根目录存在有效的 lineage-snapshot.sig.json 索引签名（需同时指定 --signing-key-env）")
+    vlsp.add_argument("--expected-index-sha256", default=None, metavar="HEX",
+                      help="外部固定的 lineage-snapshot.json 原始字节 SHA-256（64 位十六进制，可带 sha256: 前缀），不一致则校验失败")
+    vlsp.add_argument("--expected-index-key-id", default=None, metavar="KEYID",
+                      help="外部固定的索引签名 key_id（16 位十六进制），隐含要求有效且已验证的索引签名（需同时指定 --signing-key-env）")
     vlsp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
     vlsp.set_defaults(func=cmd_verify_lineage_snapshot)
 

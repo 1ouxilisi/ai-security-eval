@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.47.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.48.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -232,6 +232,8 @@ jobs:
           aisec-eval verify-lineage-snapshot --help | grep -q -- "--signing-key-env"
           aisec-eval verify-lineage-snapshot --help | grep -q -- "--require-lineage-signature"
           aisec-eval verify-lineage-snapshot --help | grep -q -- "--require-index-signature"
+          aisec-eval verify-lineage-snapshot --help | grep -q -- "--expected-index-sha256"
+          aisec-eval verify-lineage-snapshot --help | grep -q -- "--expected-index-key-id"
           aisec-eval sign-lineage-snapshot --help | grep -q -- "--signing-key-env"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
@@ -1578,6 +1580,105 @@ jobs:
           assert "container-smoke-secret-key" not in audit_text and "container-smoke-wrong-key" not in audit_text
           assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-lineage-index-wrong.err").read_text(encoding="utf-8")
           print("container lineage snapshot index signature gate OK")
+          PY
+          python - <<'PY'
+          import json, os, pathlib, subprocess
+
+          snapshot = "/tmp/container-lineage-exported"
+          signed = json.loads(pathlib.Path("/tmp/container-lineage-signed.json").read_text(encoding="utf-8"))
+          index_sha = signed["index_sha256"]
+          key_id = signed["signature"]["key_id"]
+
+          def run_pin(args, *, with_key=True):
+              env = dict(os.environ)
+              if not with_key:
+                  env.pop("AISEC_CONTAINER_SIGN_KEY", None)
+              proc = subprocess.run(
+                  ["aisec-eval", "verify-lineage-snapshot", snapshot, *args],
+                  capture_output=True, text=True, encoding="utf-8", env=env,
+              )
+              return proc.returncode, proc.stdout, proc.stderr
+
+          rc, out, err = run_pin([
+              "--signing-key-env", "AISEC_CONTAINER_SIGN_KEY",
+              "--require-lineage-signature",
+              "--expected-index-sha256", "sha256:" + index_sha.upper(),
+              "--expected-index-key-id", key_id.upper(),
+              "--json",
+          ])
+          assert rc == 0, (rc, out, err)
+          pinned = json.loads(out)
+          assert pinned["ok"] is True and pinned["errors"] == [] and pinned["warnings"] == [], pinned
+          pin = pinned["index_pinning"]
+          assert pin["expected_index_sha256"] == pin["actual_index_sha256"] == index_sha, pin
+          assert pin["sha256_matches"] is True and pin["key_id_matches"] is True, pin
+          assert pin["expected_key_id"] == pin["actual_key_id"] == key_id, pin
+          assert pin["errors"] == [], pin
+          assert pinned["index_signature"]["required"] is True and pinned["index_signature"]["verified"] is True, pinned["index_signature"]
+
+          rc, out, err = run_pin([
+              "--signing-key-env", "AISEC_CONTAINER_SIGN_KEY",
+              "--require-lineage-signature",
+              "--expected-index-sha256", index_sha,
+              "--expected-index-key-id", key_id,
+          ])
+          assert rc == 0 and err == "", (rc, out, err)
+          assert "索引签名=verified" in out, out
+          assert f"索引固定=sha256,key_id={key_id}" in out, out
+
+          rc, out, err = run_pin([
+              "--signing-key-env", "AISEC_CONTAINER_SIGN_KEY",
+              "--expected-index-sha256", "0" * 64,
+              "--expected-index-key-id", key_id,
+              "--json",
+          ])
+          assert rc == 1, (rc, out, err)
+          wrong_sha = json.loads(out)
+          assert wrong_sha["ok"] is False and wrong_sha["index_signature"]["verified"] is True, wrong_sha
+          assert wrong_sha["index_pinning"]["sha256_matches"] is False, wrong_sha["index_pinning"]
+          assert wrong_sha["index_pinning"]["key_id_matches"] is True, wrong_sha["index_pinning"]
+          assert any("快照索引 SHA-256 与期望值不一致" in e for e in wrong_sha["index_pinning"]["errors"]), wrong_sha["index_pinning"]
+
+          rc, out, err = run_pin([
+              "--signing-key-env", "AISEC_CONTAINER_SIGN_KEY",
+              "--expected-index-sha256", index_sha,
+              "--expected-index-key-id", "f" * 16,
+              "--json",
+          ])
+          assert rc == 1, (rc, out, err)
+          wrong_key_id = json.loads(out)
+          assert wrong_key_id["ok"] is False, wrong_key_id
+          assert wrong_key_id["index_pinning"]["sha256_matches"] is True, wrong_key_id["index_pinning"]
+          assert wrong_key_id["index_pinning"]["key_id_matches"] is False, wrong_key_id["index_pinning"]
+          assert any("key_id 与期望值不一致" in e for e in wrong_key_id["index_pinning"]["errors"]), wrong_key_id["index_pinning"]
+
+          rc, out, err = run_pin([
+              "--expected-index-key-id", key_id,
+          ], with_key=False)
+          assert rc == 2 and out == "", (rc, out, err)
+          assert "--expected-index-key-id" in err and "--signing-key-env" in err, err
+
+          rc, out, err = run_pin([
+              "--expected-index-sha256", "not-a-sha256",
+          ])
+          assert rc == 2 and out == "", (rc, out, err)
+          assert "--expected-index-sha256" in err and "64 位十六进制" in err, err
+
+          rc, out, err = run_pin([
+              "--expected-index-sha256", index_sha,
+              "--json",
+          ], with_key=False)
+          assert rc == 0, (rc, out, err)
+          no_key_pin = json.loads(out)
+          assert no_key_pin["ok"] is True, no_key_pin
+          assert no_key_pin["index_pinning"]["sha256_matches"] is True, no_key_pin["index_pinning"]
+          assert no_key_pin["index_pinning"]["key_id_matches"] is None, no_key_pin["index_pinning"]
+          assert any("快照索引：签名未验证" in w for w in no_key_pin["warnings"]), no_key_pin["warnings"]
+
+          audit_text = "".join([out, err]) + json.dumps(pinned) + json.dumps(wrong_sha) + json.dumps(wrong_key_id) + json.dumps(no_key_pin)
+          for secret in ("container-smoke-secret-key", "container-smoke-wrong-key"):
+              assert secret not in audit_text, secret
+          print("container lineage snapshot index pin gate OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -3080,6 +3181,107 @@ jobs:
           assert "demo-signing-secret" not in audit_text and "demo-wrong-key" not in audit_text
           assert "demo-wrong-key" not in pathlib.Path("ci-lineage-index-wrong.err").read_text(encoding="utf-8")
           print("lineage snapshot index signature gate (3-level chain) OK")
+          PY
+          python - <<'PY'
+          import json, os, pathlib, subprocess
+
+          snapshot = "ci-artifacts/ci-lineage-exported"
+          signed = json.loads(pathlib.Path("ci-lineage-index-sign.json").read_text(encoding="utf-8"))
+          index_sha = signed["index_sha256"]
+          key_id = signed["signature"]["key_id"]
+
+          def run_pin(args, *, with_key=True):
+              env = dict(os.environ)
+              if with_key:
+                  env["AISEC_DEMO_SIGN_KEY"] = "demo-signing-secret"
+              else:
+                  env.pop("AISEC_DEMO_SIGN_KEY", None)
+              proc = subprocess.run(
+                  ["aisec-eval", "verify-lineage-snapshot", snapshot, *args],
+                  capture_output=True, text=True, encoding="utf-8", env=env,
+              )
+              return proc.returncode, proc.stdout, proc.stderr
+
+          rc, out, err = run_pin([
+              "--signing-key-env", "AISEC_DEMO_SIGN_KEY",
+              "--require-lineage-signature",
+              "--expected-index-sha256", "sha256:" + index_sha.upper(),
+              "--expected-index-key-id", key_id.upper(),
+              "--json",
+          ])
+          assert rc == 0, (rc, out, err)
+          pinned = json.loads(out)
+          assert pinned["ok"] is True and pinned["errors"] == [] and pinned["warnings"] == [], pinned
+          pin = pinned["index_pinning"]
+          assert pin["expected_index_sha256"] == pin["actual_index_sha256"] == index_sha, pin
+          assert pin["sha256_matches"] is True and pin["key_id_matches"] is True, pin
+          assert pin["expected_key_id"] == pin["actual_key_id"] == key_id, pin
+          assert pin["errors"] == [], pin
+          assert pinned["index_signature"]["required"] is True and pinned["index_signature"]["verified"] is True, pinned["index_signature"]
+
+          rc, out, err = run_pin([
+              "--signing-key-env", "AISEC_DEMO_SIGN_KEY",
+              "--require-lineage-signature",
+              "--expected-index-sha256", index_sha,
+              "--expected-index-key-id", key_id,
+          ])
+          assert rc == 0 and err == "", (rc, out, err)
+          assert "索引签名=verified" in out, out
+          assert f"索引固定=sha256,key_id={key_id}" in out, out
+
+          rc, out, err = run_pin([
+              "--signing-key-env", "AISEC_DEMO_SIGN_KEY",
+              "--expected-index-sha256", "0" * 64,
+              "--expected-index-key-id", key_id,
+              "--json",
+          ])
+          assert rc == 1, (rc, out, err)
+          wrong_sha = json.loads(out)
+          assert wrong_sha["ok"] is False and wrong_sha["index_signature"]["verified"] is True, wrong_sha
+          assert wrong_sha["index_pinning"]["sha256_matches"] is False, wrong_sha["index_pinning"]
+          assert wrong_sha["index_pinning"]["key_id_matches"] is True, wrong_sha["index_pinning"]
+          assert any("快照索引 SHA-256 与期望值不一致" in e for e in wrong_sha["index_pinning"]["errors"]), wrong_sha["index_pinning"]
+
+          rc, out, err = run_pin([
+              "--signing-key-env", "AISEC_DEMO_SIGN_KEY",
+              "--expected-index-sha256", index_sha,
+              "--expected-index-key-id", "f" * 16,
+              "--json",
+          ])
+          assert rc == 1, (rc, out, err)
+          wrong_key_id = json.loads(out)
+          assert wrong_key_id["ok"] is False, wrong_key_id
+          assert wrong_key_id["index_pinning"]["sha256_matches"] is True, wrong_key_id["index_pinning"]
+          assert wrong_key_id["index_pinning"]["key_id_matches"] is False, wrong_key_id["index_pinning"]
+          assert any("key_id 与期望值不一致" in e for e in wrong_key_id["index_pinning"]["errors"]), wrong_key_id["index_pinning"]
+
+          rc, out, err = run_pin([
+              "--expected-index-key-id", key_id,
+          ], with_key=False)
+          assert rc == 2 and out == "", (rc, out, err)
+          assert "--expected-index-key-id" in err and "--signing-key-env" in err, err
+
+          rc, out, err = run_pin([
+              "--expected-index-sha256", "not-a-sha256",
+          ])
+          assert rc == 2 and out == "", (rc, out, err)
+          assert "--expected-index-sha256" in err and "64 位十六进制" in err, err
+
+          rc, out, err = run_pin([
+              "--expected-index-sha256", index_sha,
+              "--json",
+          ], with_key=False)
+          assert rc == 0, (rc, out, err)
+          no_key_pin = json.loads(out)
+          assert no_key_pin["ok"] is True, no_key_pin
+          assert no_key_pin["index_pinning"]["sha256_matches"] is True, no_key_pin["index_pinning"]
+          assert no_key_pin["index_pinning"]["key_id_matches"] is None, no_key_pin["index_pinning"]
+          assert any("快照索引：签名未验证" in w for w in no_key_pin["warnings"]), no_key_pin["warnings"]
+
+          audit_text = "".join([out, err]) + json.dumps(pinned) + json.dumps(wrong_sha) + json.dumps(wrong_key_id) + json.dumps(no_key_pin)
+          for secret in ("demo-signing-secret", "demo-wrong-key"):
+              assert secret not in audit_text, secret
+          print("lineage snapshot index pin gate (3-level chain) OK")
           PY
           python - <<'PY'
           from pathlib import Path
