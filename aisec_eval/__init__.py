@@ -1,2 +1,2 @@
 """AI Security Eval Kit."""
-__version__ = "0.41.0"
+__version__ = "0.42.0"

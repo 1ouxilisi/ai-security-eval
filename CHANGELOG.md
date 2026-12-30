@@ -2,6 +2,21 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.42.0 — 2026-12-30
+
+### CI 来源链预使用门禁（ci --check-lineage）
+- `aisec_eval/ci_baseline.py`：`_load_manifest_scan` 新增 `check_lineage=False`、`lineage_root=None`、`require_lineage_signature=False`、`lineage_max_depth=DEFAULT_LINEAGE_MAX_DEPTH`，返回 `(merged_report, provenance, merged_raw, lineage)`。启用时把同一组参数透传给 `verify_manifest`，将来源链错误以「来源链校验失败：...」并入 `CIBaselineError`；若 `ok=false`、lineage 无错误且 `checked != verified` 则追加通用来源链失败。`require_lineage_signature` 未同时启用 `check_lineage` 或缺少对应来源签名密钥时按角色报错。原 `load_baseline_scan_from_manifest` / `load_retest_scan_from_manifest` 签名兼容并新增同组 lineage 关键字参数（仍返回原 2/3 元组，既有调用与输出形状不变）；新增 `load_baseline_scan_from_manifest_with_lineage`（返回 `(report, provenance, lineage)`）与 `load_retest_scan_from_manifest_with_lineage`（返回 `(report, provenance, raw, lineage)`）。当前 manifest 的 provenance 仍保持原 11 字段，不写入 lineage。
+- `aisec_eval/cli.py`：`ci` 新增 `--check-lineage` / `--no-check-lineage`（dest `check_lineage`，默认 `None`）、`--lineage-root DIR`、`--require-lineage-signature` / `--no-require-lineage-signature`（dest `require_lineage_signature`，默认 `None`）、`--lineage-max-depth N`（默认 `None`，帮助复用 `DEFAULT_LINEAGE_MAX_DEPTH`/`LINEAGE_MAX_DEPTH_LIMIT`）。
+- `aisec_eval/ci_config.py`：CI 配置新增字符串 `lineage_root`、布尔 `check_lineage`/`require_lineage_signature`、整数 `lineage_max_depth`（1..32）；`lineage_root` 按输入目录相对配置文件目录解析；加载时校验 `check_lineage` 必须配合 `baseline_manifest`/`retest_from_manifest`，`lineage_root`/`require_lineage_signature`/`lineage_max_depth` 必须配合 `check_lineage`；`ci_config_to_argv` 生成对应 CLI 参数；CLI 切到裸 `--baseline`/`--retest-from` 时连同来源链参数一并剥离配置注入，`--no-check-lineage` 剥离全部来源链配置项。
+- `aisec_eval/pipeline.py`：`run_ci` 在配置错误统一出口前完成整组校验——`--lineage-max-depth` 1..32、附加参数需 `--check-lineage`、`--check-lineage` 需 manifest 来源（不能用于裸 `--baseline`/`--retest-from`）、`--lineage-root` 必须为已存在目录、`--require-lineage-signature` 需对应来源签名密钥环境变量（baseline 用 `--baseline-signing-key-env` 或 `--manifest-signing-key-env`，retest 用 `--retest-signing-key-env` 或 `--manifest-signing-key-env`）；非法组合均在创建输出/写 manifest/加锁/请求前退出 2。baseline/retest 加载改用 `_with_lineage` loader；`--dry-run` 仅在报告非空时追加 `baseline_lineage` 或 `retest_lineage`；实际运行日志在来源 manifest 行末追加 `lineage=verified/checked`（仅启用时）。
+
+### 兼容性与验证
+- 默认关闭时（未启用 `check_lineage` 且未传 `--check-lineage`）既有 CLI 行为、CI 配置兼容、manifest schema、provenance 11 字段、`verify-manifest` 输出与退出码完全不变；启用时只增加来源链预检约束与 dry-run/日志可见性，不修改当前 manifest schema；内置目录仍为 46 实验 / 129 payload。
+- 新增 `tests/test_release_042.py`（18 个测试用例）：配置加载/路径/argv/覆盖剥离与 9 组非法配置；legacy loader 兼容与 `_with_lineage` 返回结构；强制来源签名缺 check/缺密钥/unsigned/错误密钥拒绝矩阵；三层 retest 链验证（`checked=3/verified=3`、roles `["retest","baseline","baseline"]`、depths `[1,2,3]`、raw SHA-256 对账）及叶子篡改前旧 loader 通过而门禁 loader 拒绝；CLI baseline 搬迁后 `--lineage-root` 与 `--lineage-max-depth` dry-run、缺 root 失败、删除来源后默认关闭兼容；CLI 失败矩阵（祖先 manifest/产物篡改、祖先缺失、错误密钥 + require）均在输出目录创建前退出 2；CLI retest 三层 dry-run（`selected_tasks=1`、lineage 角色/深度）、深度上限失败、篡改叶子失败；配置流成功/断链失败/`--no-check-lineage` 覆盖恢复；CLI 参数组合校验全覆盖。全量 `pytest tests` → **426 passed in 311.80s (0:05:12)**（日志见 `docs/live-scan-2026-12-27.md` 6.46）。
+- README/CHANGELOG/docs/reproduction 同步更新到 0.42.0；版本号更新于 `pyproject.toml`、`aisec_eval/__init__.py`、`Dockerfile`、`aisec_eval/http.py` 与既有测试硬编码；`.github/workflows/ai-security-ci.yml` 增加 `ci --help` 新参数断言，并在 container 与 demo-e2e 增加 CI 来源链预使用门禁（retest/baseline 启用 `--check-lineage --require-lineage-signature`，校验 dry-run/日志/`verify-manifest --check-lineage` 递归结果、空 `--lineage-root` 重定位失败与 `--lineage-max-depth` 超限均在输出前退出 2）。
+
+- 产物与实测（2026-12-30）：全量 pytest **426 passed / 311.796s**；wheel `320,931 bytes` SHA-256 `d7b4d2d47f39e34fe5a3a3fc3a871f7e98ec76c41518ec630b0c06f6c69d7177`、sdist `743,943 bytes` SHA-256 `4665ba96cba05b6edab7b6ccf39c062d04cd8d885260dd6f0bac84bdf9fd5316`；干净 venv wheel E2E `ok=true`（0.42 retest/baseline 来源链门禁 dry-run/实跑/失败矩阵/配置覆盖 + 0.41 回归）；Docker `ai-security-eval:0.42.0` 构建成功且容器 smoke 119 行 exit 0（含 `container CI source-lineage gate (retest chain, relocation failure) OK`）；workflow YAML 解析、75 个内嵌 Python 块 compile 与 10 个 shell 块 `bash -n` 通过；本地提交并建立 `v0.42.0` annotated tag。详见 `docs/live-scan-2026-12-27.md` 6.46。
+
 ## 0.41.0 — 2026-12-30
 
 ### verify-manifest 来源链递归验真（--check-lineage）

@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 import yaml
 
+from .lineage import LINEAGE_MAX_DEPTH_LIMIT
 from .models import MAX_REPEAT
 from .retesting import RetestError, parse_retest_verdicts
 
@@ -24,17 +25,18 @@ STRING_KEYS = {
     "baseline", "baseline_manifest", "baseline_signing_key_env",
     "waivers", "fail_on_new", "fail_on", "cases_dir",
     "retest_from", "retest_from_manifest", "retest_signing_key_env",
-    "retest_verdicts",
+    "retest_verdicts", "lineage_root",
 }
 BOOL_KEYS = {
     "redact_evidence", "resume", "allow_partial", "require_coverage",
     "skip_preflight", "live_preflight", "dry_run", "baseline_require_signature",
-    "retest_require_signature",
+    "retest_require_signature", "check_lineage", "require_lineage_signature",
 }
 ALLOWED_KEYS = (
     STRING_KEYS | BOOL_KEYS | {
         "version", "labs", "formats", "defense_level", "workers",
         "retries", "timeout", "rate_limit", "repeat", "max_flaky",
+        "lineage_max_depth",
     }
 )
 SECRET_KEY_FRAGMENTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "credential")
@@ -50,6 +52,7 @@ PATH_INPUT_KEYS = {
     "cases_dir": "dir",
     "retest_from": "file",
     "retest_from_manifest": "file",
+    "lineage_root": "dir",
 }
 
 
@@ -266,6 +269,16 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
             if not _is_int(value) or value < 0:
                 raise CIConfigError("max_flaky 必须是 >= 0 的整数")
             values[key] = value
+        elif key == "lineage_max_depth":
+            if (
+                not _is_int(value)
+                or value < 1
+                or value > LINEAGE_MAX_DEPTH_LIMIT
+            ):
+                raise CIConfigError(
+                    f"lineage_max_depth 必须是 1..{LINEAGE_MAX_DEPTH_LIMIT} 的整数"
+                )
+            values[key] = value
         elif key in BOOL_KEYS:
             values[key] = _validate_bool(key, value)
         else:  # pragma: no cover - guarded by ALLOWED_KEYS
@@ -298,6 +311,25 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
     if values.get("retest_signing_key_env") and not values.get("retest_from_manifest"):
         raise CIConfigError(
             "retest_signing_key_env 需要同时设置 retest_from_manifest"
+        )
+    if values.get("check_lineage") is True and not (
+        values.get("baseline_manifest") or values.get("retest_from_manifest")
+    ):
+        raise CIConfigError(
+            "check_lineage 需要同时设置 baseline_manifest 或 retest_from_manifest"
+        )
+    if values.get("lineage_root") and values.get("check_lineage") is not True:
+        raise CIConfigError("lineage_root 需要同时设置 check_lineage: true")
+    if (
+        values.get("require_lineage_signature") is True
+        and values.get("check_lineage") is not True
+    ):
+        raise CIConfigError(
+            "require_lineage_signature 需要同时设置 check_lineage: true"
+        )
+    if "lineage_max_depth" in values and values.get("check_lineage") is not True:
+        raise CIConfigError(
+            "lineage_max_depth 需要同时设置 check_lineage: true"
         )
 
     return {"file": str(p.resolve()), "version": version, "values": values}
@@ -344,6 +376,8 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         "fail_on_new": "--fail-on-new",
         "fail_on": "--fail-on",
         "cases_dir": "--cases-dir",
+        "lineage_root": "--lineage-root",
+        "lineage_max_depth": "--lineage-max-depth",
     }
     for key, flag in option_map.items():
         if key in values:
@@ -362,6 +396,8 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         ("dry_run", "--dry-run"),
         ("baseline_require_signature", "--require-baseline-signature"),
         ("retest_require_signature", "--require-retest-signature"),
+        ("check_lineage", "--check-lineage"),
+        ("require_lineage_signature", "--require-lineage-signature"),
     ):
         if values.get(key) is True:
             argv.append(flag)
@@ -411,6 +447,10 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         flag_only = {
             "--require-baseline-signature",
             "--require-retest-signature",
+            "--check-lineage",
+            "--no-check-lineage",
+            "--require-lineage-signature",
+            "--no-require-lineage-signature",
         }
         out: list[str] = []
         i = 0
@@ -437,6 +477,12 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         "--retest-verdicts",
     }
     retest_scope_series = {"--labs", "--owasp", "--surface", "--search"}
+    lineage_series = {
+        "--check-lineage",
+        "--lineage-root",
+        "--require-lineage-signature",
+        "--lineage-max-depth",
+    }
     # CLI switches the baseline/retest source: drop the conflicting config
     # source so the user does not have to edit the config file just to
     # override it.
@@ -444,7 +490,8 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         injected = _strip_option(injected, {"--baseline"} | retest_series)
     elif _has_flag(user_args, "--baseline"):
         injected = _strip_option(
-            injected, (baseline_series - {"--baseline"}) | retest_series,
+            injected,
+            (baseline_series - {"--baseline"}) | retest_series | lineage_series,
         )
     if _has_flag(user_args, "--retest-from"):
         injected = _strip_option(
@@ -453,11 +500,13 @@ def apply_ci_config(argv: list[str]) -> list[str]:
                 "--retest-from-manifest",
                 "--require-retest-signature",
                 "--retest-signing-key-env",
-            },
+            } | lineage_series,
         )
     elif _has_flag(user_args, "--retest-from-manifest"):
         injected = _strip_option(
             injected,
             baseline_series | retest_scope_series | {"--retest-from"},
         )
+    if _has_flag(user_args, "--no-check-lineage"):
+        injected = _strip_option(injected, lineage_series)
     return args[:sub_idx + 1] + injected + user_args

@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.41.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.42.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -214,6 +214,11 @@ jobs:
           aisec-eval verify-manifest --help | grep -q -- "--lineage-root"
           aisec-eval verify-manifest --help | grep -q -- "--require-lineage-signature"
           aisec-eval verify-manifest --help | grep -q -- "--lineage-max-depth"
+          aisec-eval ci --help | grep -q -- "--check-lineage"
+          aisec-eval ci --help | grep -q -- "--no-check-lineage"
+          aisec-eval ci --help | grep -q -- "--lineage-root"
+          aisec-eval ci --help | grep -q -- "--require-lineage-signature"
+          aisec-eval ci --help | grep -q -- "--lineage-max-depth"
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1301,6 +1306,53 @@ jobs:
           w = json.loads(pathlib.Path("/tmp/container-lineage-wrong.json").read_text(encoding="utf-8"))
           assert w["ok"] is False and w["lineage"]["errors"], w.get("lineage")
           print("container verify-manifest lineage chain OK")
+          PY
+          aisec-eval ci --target /demo/mock-target.json \
+            --retest-from-manifest /tmp/reports/ci-container-baseline-next-manifest.json \
+            --check-lineage --require-lineage-signature \
+            --retest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --manifest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --run-id container-ci-lineage \
+            --output-dir /tmp/reports \
+            --formats json --timeout 20 --retries 0 --workers 1 --skip-preflight \
+            --fail-on never > /tmp/container-ci-lineage.log 2>&1
+          aisec-eval verify-manifest /tmp/reports/ci-container-ci-lineage-manifest.json \
+            --require-status passed --require-signature --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-ci-lineage-verify.json
+          mkdir -p /tmp/container-empty-lineage
+          set +e
+          aisec-eval ci --target /demo/mock-target.json \
+            --retest-from-manifest /tmp/reports/ci-container-baseline-next-manifest.json \
+            --check-lineage --require-lineage-signature \
+            --retest-signing-key-env AISEC_CONTAINER_SIGN_KEY \
+            --lineage-root /tmp/container-empty-lineage \
+            --run-id container-ci-lineage-missing \
+            --output-dir /tmp/reports \
+            --formats json --timeout 20 --retries 0 --workers 1 --skip-preflight \
+            --fail-on never > /tmp/container-ci-lineage-missing.log 2>&1
+          echo $? > /tmp/container-ci-lineage-missing.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          log = pathlib.Path("/tmp/container-ci-lineage.log").read_text(encoding="utf-8")
+          assert "[ci] retest manifest=/tmp/reports/ci-container-baseline-next-manifest.json" in log, log
+          assert "signature_verified=True lineage=1/1" in log, log
+          assert "container-smoke-secret-key" not in log, log
+          m = json.loads(pathlib.Path("/tmp/reports/ci-container-ci-lineage-manifest.json").read_text(encoding="utf-8"))
+          assert m["status"] == "passed" and m["exit_code"] == 0, m
+          assert m["retest_manifest"]["run_id"] == "container-baseline-next", m.get("retest_manifest")
+          assert m["retest"]["selected_tasks"] == 1 and m["retest"]["remaining_vulnerable"] == 1, m["retest"]
+          v = json.loads(pathlib.Path("/tmp/container-ci-lineage-verify.json").read_text(encoding="utf-8"))
+          l = v["lineage"]
+          assert v["ok"] is True and l["enabled"] is True and l["checked"] == 2 and l["verified"] == 2, l
+          assert [s["role"] for s in l["sources"]] == ["retest", "baseline"], l["sources"]
+          assert [s["depth"] for s in l["sources"]] == [1, 2], l["sources"]
+          assert pathlib.Path("/tmp/container-ci-lineage-missing.rc").read_text().strip() == "2"
+          missing_log = pathlib.Path("/tmp/container-ci-lineage-missing.log").read_text(encoding="utf-8")
+          assert "来源链校验失败" in missing_log and "来源清单不存在" in missing_log, missing_log
+          assert not pathlib.Path("/tmp/reports/ci-container-ci-lineage-missing-manifest.json").exists()
+          print("container CI source-lineage gate (retest chain, relocation failure) OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2515,6 +2567,77 @@ jobs:
           w = json.loads(pathlib.Path("ci-lineage-wrong.json").read_text(encoding="utf-8"))
           assert w["ok"] is False and w["lineage"]["errors"], w.get("lineage")
           print("verify-manifest lineage chain (2 levels, relocation, wrong key) OK")
+          PY
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval ci \
+            --target examples/mock-target.json \
+            --retest-from-manifest ci-artifacts/ci-retest-from-manifest-manifest.json \
+            --check-lineage --require-lineage-signature \
+            --retest-signing-key-env AISEC_DEMO_SIGN_KEY \
+            --manifest-signing-key-env AISEC_DEMO_SIGN_KEY \
+            --run-id ci-lineage-gated-retest \
+            --output-dir ci-artifacts \
+            --formats json --timeout 20 \
+            --skip-preflight --fail-on never > ci-lineage-gated-retest.log 2>&1
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/ci-lineage-gated-retest-manifest.json \
+            --require-status passed --require-signature --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-gated-retest-verify.json
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval ci \
+            --target examples/mock-target.json --labs llm01-1 \
+            --baseline-manifest ci-artifacts/ci-baseline-manifest-manifest.json \
+            --check-lineage --require-lineage-signature \
+            --baseline-signing-key-env AISEC_DEMO_SIGN_KEY \
+            --manifest-signing-key-env AISEC_DEMO_SIGN_KEY \
+            --run-id ci-lineage-gated-baseline \
+            --output-dir ci-artifacts \
+            --formats json --timeout 20 \
+            --skip-preflight --fail-on never --fail-on-new never \
+            > ci-lineage-gated-baseline.log 2>&1
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-manifest \
+            ci-artifacts/ci-lineage-gated-baseline-manifest.json \
+            --require-status passed --require-signature --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-gated-baseline-verify.json
+          set +e
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval ci \
+            --target examples/mock-target.json \
+            --retest-from-manifest ci-artifacts/ci-retest-from-manifest-manifest.json \
+            --check-lineage --require-lineage-signature --lineage-max-depth 1 \
+            --retest-signing-key-env AISEC_DEMO_SIGN_KEY \
+            --run-id ci-lineage-depth-fail \
+            --output-dir ci-artifacts \
+            --formats json --timeout 20 \
+            --skip-preflight --fail-on never > ci-lineage-depth-fail.log 2>&1
+          echo $? > ci-lineage-depth-fail.rc
+          set -e
+          python - <<'PY'
+          import json, pathlib
+          retest_log = pathlib.Path("ci-lineage-gated-retest.log").read_text(encoding="utf-8")
+          assert "[ci] retest manifest=ci-artifacts/ci-retest-from-manifest-manifest.json" in retest_log, retest_log
+          assert "lineage=2/2" in retest_log, retest_log
+          assert "demo-signing-secret" not in retest_log, retest_log
+          r = json.loads(pathlib.Path("ci-artifacts/ci-lineage-gated-retest-manifest.json").read_text(encoding="utf-8"))
+          assert r["status"] == "passed" and r["exit_code"] == 0, r
+          assert r["retest"]["selected_tasks"] == 1 and r["retest"]["remaining_vulnerable"] == 1, r["retest"]
+          rv = json.loads(pathlib.Path("ci-lineage-gated-retest-verify.json").read_text(encoding="utf-8"))
+          rl = rv["lineage"]
+          assert rv["ok"] is True and rl["checked"] == 3 and rl["verified"] == 3, rl
+          assert [s["role"] for s in rl["sources"]] == ["retest", "retest", "baseline"], rl["sources"]
+          assert [s["depth"] for s in rl["sources"]] == [1, 2, 3], rl["sources"]
+          base_log = pathlib.Path("ci-lineage-gated-baseline.log").read_text(encoding="utf-8")
+          assert "[ci] baseline manifest=ci-artifacts/ci-baseline-manifest-manifest.json" in base_log, base_log
+          assert "lineage=1/1" in base_log, base_log
+          assert "demo-signing-secret" not in base_log, base_log
+          b = json.loads(pathlib.Path("ci-artifacts/ci-lineage-gated-baseline-manifest.json").read_text(encoding="utf-8"))
+          assert b["status"] == "passed" and b["exit_code"] == 0, b
+          bv = json.loads(pathlib.Path("ci-lineage-gated-baseline-verify.json").read_text(encoding="utf-8"))
+          bl = bv["lineage"]
+          assert bv["ok"] is True and bl["checked"] == 2 and bl["verified"] == 2, bl
+          assert [s["role"] for s in bl["sources"]] == ["baseline", "baseline"], bl["sources"]
+          assert pathlib.Path("ci-lineage-depth-fail.rc").read_text().strip() == "2"
+          depth_log = pathlib.Path("ci-lineage-depth-fail.log").read_text(encoding="utf-8")
+          assert "来源链校验失败" in depth_log and "深度超过上限 1" in depth_log, depth_log
+          assert not pathlib.Path("ci-artifacts/ci-lineage-depth-fail-manifest.json").exists()
+          print("CI source-lineage gate (retest 2-level chain, baseline 1-level chain, depth fail) OK")
           PY
           python - <<'PY'
           from pathlib import Path

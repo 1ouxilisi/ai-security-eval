@@ -15,12 +15,13 @@ from .atomic import atomic_write_text
 from .catalog import DEFAULT_CATALOG, CatalogError, catalog_fingerprint, filter_labs, load_catalog
 from .ci_baseline import (
     CIBaselineError,
-    load_baseline_scan_from_manifest,
-    load_retest_scan_from_manifest,
+    load_baseline_scan_from_manifest_with_lineage,
+    load_retest_scan_from_manifest_with_lineage,
 )
 from .cli import CI_NUMERIC_CHECKS, _numeric_arg_errors, _parse_csv, main as cli_main
 from .diffing import diff_reports, record_key, validate_baseline_identity
 from .engine import build_tasks
+from .lineage import DEFAULT_LINEAGE_MAX_DEPTH, LINEAGE_MAX_DEPTH_LIMIT
 from .merging import expected_payload_keys
 from .locking import RunLock, RunLockError
 from .models import EvalRecord, MAX_REPEAT, ScanReport, local_now
@@ -211,6 +212,10 @@ def run_ci(args: Any) -> int:
     manifest_signing_key_env = getattr(args, "manifest_signing_key_env", None)
     retest_require_signature = bool(getattr(args, "retest_require_signature", None))
     retest_key_env = getattr(args, "retest_signing_key_env", None)
+    check_lineage = bool(getattr(args, "check_lineage", None))
+    lineage_root = getattr(args, "lineage_root", None)
+    require_lineage_signature = bool(getattr(args, "require_lineage_signature", None))
+    lineage_max_depth_arg = getattr(args, "lineage_max_depth", None)
     retest_verdicts: tuple[str, ...] | None = None
     if retest_raw is not None and not (retest_from or retest_from_manifest):
         numeric_errors.append(
@@ -270,6 +275,54 @@ def run_ci(args: Any) -> int:
             "--require-retest-signature 需要 --retest-signing-key-env 或 "
             "--manifest-signing-key-env 指定密钥环境变量"
         )
+    if lineage_max_depth_arg is not None and not (
+        1 <= lineage_max_depth_arg <= LINEAGE_MAX_DEPTH_LIMIT
+    ):
+        numeric_errors.append(
+            f"--lineage-max-depth 必须在 1..{LINEAGE_MAX_DEPTH_LIMIT} 之间："
+            f"{lineage_max_depth_arg}"
+        )
+    if not check_lineage:
+        if lineage_root is not None:
+            numeric_errors.append("--lineage-root 需要同时指定 --check-lineage")
+        if require_lineage_signature:
+            numeric_errors.append(
+                "--require-lineage-signature 需要同时指定 --check-lineage"
+            )
+        if lineage_max_depth_arg is not None:
+            numeric_errors.append(
+                "--lineage-max-depth 需要同时指定 --check-lineage"
+            )
+    else:
+        if not (baseline_manifest_arg or retest_from_manifest):
+            numeric_errors.append(
+                "--check-lineage 需要同时指定 --baseline-manifest 或 "
+                "--retest-from-manifest（不能用于 --baseline 或 --retest-from 普通报告）"
+            )
+        if lineage_root is not None and not Path(lineage_root).is_dir():
+            numeric_errors.append(f"--lineage-root 目录不存在：{lineage_root}")
+        if require_lineage_signature:
+            if baseline_manifest_arg and not (
+                baseline_key_env or manifest_signing_key_env
+            ):
+                numeric_errors.append(
+                    "--require-lineage-signature 配合 --baseline-manifest 需要 "
+                    "--baseline-signing-key-env 或 --manifest-signing-key-env "
+                    "指定密钥环境变量"
+                )
+            elif retest_from_manifest and not (
+                retest_key_env or manifest_signing_key_env
+            ):
+                numeric_errors.append(
+                    "--require-lineage-signature 配合 --retest-from-manifest 需要 "
+                    "--retest-signing-key-env 或 --manifest-signing-key-env "
+                    "指定密钥环境变量"
+                )
+    lineage_max_depth = (
+        lineage_max_depth_arg
+        if lineage_max_depth_arg is not None
+        else DEFAULT_LINEAGE_MAX_DEPTH
+    )
     if numeric_errors:
         print("[ci] 配置错误：" + "；".join(numeric_errors), file=sys.stderr)
         return 2
@@ -331,6 +384,7 @@ def run_ci(args: Any) -> int:
     retest_info: dict[str, Any] | None = None
     retest_manifest_info: dict[str, Any] | None = None
     retest_manifest_raw: bytes | None = None
+    retest_lineage_info: dict[str, Any] | None = None
     if retest_from or retest_from_manifest:
         try:
             if retest_from_manifest:
@@ -353,12 +407,19 @@ def run_ci(args: Any) -> int:
                         file=sys.stderr,
                     )
                     return 2
-                retest_source_report, retest_manifest_info, retest_manifest_raw = (
-                    load_retest_scan_from_manifest(
-                        retest_from_manifest,
-                        signing_key=retest_signing_key,
-                        require_signature=retest_require_signature,
-                    )
+                (
+                    retest_source_report,
+                    retest_manifest_info,
+                    retest_manifest_raw,
+                    retest_lineage_info,
+                ) = load_retest_scan_from_manifest_with_lineage(
+                    retest_from_manifest,
+                    signing_key=retest_signing_key,
+                    require_signature=retest_require_signature,
+                    check_lineage=check_lineage,
+                    lineage_root=lineage_root,
+                    require_lineage_signature=require_lineage_signature,
+                    lineage_max_depth=lineage_max_depth,
                 )
             all_labs = load_catalog(args.catalog)
             full_tasks = build_tasks(all_labs, payload_index=0, all_payloads=True)
@@ -401,6 +462,7 @@ def run_ci(args: Any) -> int:
     baseline_report = None
     baseline_identity = None
     baseline_manifest_info: dict[str, Any] | None = None
+    baseline_lineage_info: dict[str, Any] | None = None
     baseline_signing_key: bytes | None = None
     if baseline_manifest_arg:
         if baseline_key_env:
@@ -449,10 +511,18 @@ def run_ci(args: Any) -> int:
                 "defense_level": args.defense_level if target_is_aigoat else None,
                 "catalog_fingerprint": catalog_fingerprint(load_catalog(args.catalog)),
             }
-            baseline_report, baseline_manifest_info = load_baseline_scan_from_manifest(
+            (
+                baseline_report,
+                baseline_manifest_info,
+                baseline_lineage_info,
+            ) = load_baseline_scan_from_manifest_with_lineage(
                 baseline_manifest_arg,
                 signing_key=baseline_signing_key,
                 require_signature=baseline_require_signature,
+                check_lineage=check_lineage,
+                lineage_root=lineage_root,
+                require_lineage_signature=require_lineage_signature,
+                lineage_max_depth=lineage_max_depth,
             )
             baseline_identity = validate_baseline_identity(baseline_report, expected_identity)
         except (CIBaselineError, ValueError, CatalogError) as exc:
@@ -492,6 +562,10 @@ def run_ci(args: Any) -> int:
             else:
                 plan["retest_from_manifest"] = retest_manifest_info
             plan["retest"] = retest_info
+        if baseline_lineage_info is not None:
+            plan["baseline_lineage"] = baseline_lineage_info
+        if retest_lineage_info is not None:
+            plan["retest_lineage"] = retest_lineage_info
         return plan
 
     if args.dry_run:
@@ -622,21 +696,33 @@ def run_ci(args: Any) -> int:
                   f"verdicts={'/'.join(retest_info['verdicts'])} "
                   f"selected_tasks={retest_info['selected_tasks']}", flush=True)
         if retest_manifest_info is not None:
+            retest_lineage_suffix = (
+                f" lineage={retest_lineage_info['verified']}/"
+                f"{retest_lineage_info['checked']}"
+                if retest_lineage_info is not None else ""
+            )
             print(
                 f"[ci] retest manifest={retest_manifest_info['manifest']} "
                 f"run_id={retest_manifest_info['run_id']} "
                 f"sha256={retest_manifest_info['manifest_sha256'][:12]} "
                 f"signature_present={str(retest_manifest_info['signature_present']).lower()} "
-                f"signature_verified={retest_manifest_info['signature_verified']}",
+                f"signature_verified={retest_manifest_info['signature_verified']}"
+                f"{retest_lineage_suffix}",
                 flush=True,
             )
         if baseline_manifest_info is not None:
+            baseline_lineage_suffix = (
+                f" lineage={baseline_lineage_info['verified']}/"
+                f"{baseline_lineage_info['checked']}"
+                if baseline_lineage_info is not None else ""
+            )
             print(
                 f"[ci] baseline manifest={baseline_manifest_info['manifest']} "
                 f"run_id={baseline_manifest_info['run_id']} "
                 f"sha256={baseline_manifest_info['manifest_sha256'][:12]} "
                 f"signature_present={str(baseline_manifest_info['signature_present']).lower()} "
-                f"signature_verified={baseline_manifest_info['signature_verified']}",
+                f"signature_verified={baseline_manifest_info['signature_verified']}"
+                f"{baseline_lineage_suffix}",
                 flush=True,
             )
 

@@ -1319,6 +1319,20 @@ def build_parser() -> argparse.ArgumentParser:
                     help="从该环境变量读取复测源 CI manifest 验签密钥（默认复用 --manifest-signing-key-env）")
     cp.add_argument("--retest-verdicts", default=None, metavar="LIST",
                     help="配合 --retest-from 或 --retest-from-manifest：复测的基线判定集合（逗号分隔，默认 vulnerable,error；仅支持 VULNERABLE,ERROR）")
+    cp.add_argument("--check-lineage", dest="check_lineage", action="store_true", default=None,
+                    help="配合 --baseline-manifest 或 --retest-from-manifest：加载来源清单前递归校验其外部来源链（覆盖配置 check_lineage）")
+    cp.add_argument("--no-check-lineage", dest="check_lineage", action="store_false",
+                    help="关闭配置中的 check_lineage")
+    cp.add_argument("--lineage-root", default=None, metavar="DIR",
+                    help="配合 --check-lineage：在指定目录下按相对路径/文件名查找重定位后的外部来源清单")
+    cp.add_argument("--require-lineage-signature", dest="require_lineage_signature",
+                    action="store_true", default=None,
+                    help="配合 --check-lineage：要求来源链中每个外部来源清单都带有有效 HMAC 签名（复用对应来源签名密钥）")
+    cp.add_argument("--no-require-lineage-signature", dest="require_lineage_signature",
+                    action="store_false",
+                    help="关闭配置中的 require_lineage_signature")
+    cp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
+                    help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     cp.add_argument("--waivers", help="YAML/JSON 豁免文件；已登记漏洞保留在报告中但不再触发门禁，过期即失败")
     cp.add_argument("--fail-on-new", choices=["vulnerable", "any", "never"], default="vulnerable")
     cp.add_argument("--fail-on", choices=["vulnerable", "error", "never"], default="vulnerable")
