@@ -520,6 +520,7 @@ def verify_manifest(
     _lineage_ctx: dict[str, Any] | None = None,
     _lineage_depth: int = 0,
     _lineage_location_prefix: str = "",
+    _lineage_source_index: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Verify a CI manifest and every artifact it references.
 
@@ -541,7 +542,11 @@ def verify_manifest(
     lineage_owner = False
     if check_lineage and lineage_ctx is None:
         ctx_root = Path(lineage_root).resolve() if lineage_root is not None else None
-        lineage_ctx = new_lineage_context(ctx_root, int(lineage_max_depth))
+        lineage_ctx = new_lineage_context(
+            ctx_root,
+            int(lineage_max_depth),
+            source_index=_lineage_source_index,
+        )
         lineage_owner = True
     lineage_local_err_start = len(lineage_ctx["errors"]) if lineage_ctx is not None else 0
     lineage_depth = int(_lineage_depth)

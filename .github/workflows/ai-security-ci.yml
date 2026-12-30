@@ -57,7 +57,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.43.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.44.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -223,6 +223,7 @@ jobs:
           aisec-eval bundle --help | grep -q -- "--lineage-root"
           aisec-eval bundle --help | grep -q -- "--require-lineage-signature"
           aisec-eval bundle --help | grep -q -- "--lineage-max-depth"
+          aisec-eval bundle --help | grep -q -- "--embed-lineage"
           aisec-eval verify-bundle --help | grep -q -- "--check-lineage"
           aisec-eval verify-bundle --help | grep -q -- "--lineage-root"
           aisec-eval verify-bundle --help | grep -q -- "--require-lineage-signature"
@@ -1408,6 +1409,42 @@ jobs:
           bvm = json.loads(pathlib.Path("/tmp/container-lineage-bundle-verify-missing.json").read_text(encoding="utf-8"))
           assert bvm["ok"] is False and bvm["lineage"]["errors"], bvm.get("lineage")
           print("container bundle/verify-bundle source-lineage gate OK")
+          PY
+          aisec-eval bundle /tmp/reports/ci-container-ci-lineage-manifest.json \
+            --output /tmp/reports/container-embedded-lineage-bundle.zip \
+            --check-lineage --embed-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-embedded-lineage-bundle.json
+          mv /tmp/reports/ci-container-baseline-next-manifest.json /tmp/reports/ci-container-baseline-next-manifest.json.offline
+          mv /tmp/reports/ci-container-base-manifest.json /tmp/reports/ci-container-base-manifest.json.offline
+          set +e
+          aisec-eval verify-bundle /tmp/reports/container-embedded-lineage-bundle.zip \
+            --require-status passed --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_CONTAINER_SIGN_KEY --json \
+            > /tmp/container-embedded-lineage-bundle-verify.json
+          echo $? > /tmp/container-embedded-lineage-bundle-verify.rc
+          set -e
+          mv /tmp/reports/ci-container-baseline-next-manifest.json.offline /tmp/reports/ci-container-baseline-next-manifest.json
+          mv /tmp/reports/ci-container-base-manifest.json.offline /tmp/reports/ci-container-base-manifest.json
+          python - <<'PY'
+          import json, pathlib
+          eb = json.loads(pathlib.Path("/tmp/container-embedded-lineage-bundle.json").read_text(encoding="utf-8"))
+          es = eb["lineage_snapshot"]
+          assert eb["ok"] is True and es["embedded"] is True, es
+          assert es["schema_version"] == "aisec-lineage-snapshot/1" and es["source_count"] == 2, es
+          assert es["file_count"] >= 4, es
+          assert eb["lineage"]["checked"] == 2 and eb["lineage"]["verified"] == 2, eb["lineage"]
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-embedded-lineage-bundle.json").read_text(encoding="utf-8")
+          assert pathlib.Path("/tmp/container-embedded-lineage-bundle-verify.rc").read_text().strip() == "0"
+          ev = json.loads(pathlib.Path("/tmp/container-embedded-lineage-bundle-verify.json").read_text(encoding="utf-8"))
+          evs = ev["lineage_snapshot"]
+          assert ev["ok"] is True and evs["present"] is True and evs["used"] is True, evs
+          assert evs["source_count"] == 2 and evs["file_count"] == es["file_count"], evs
+          assert ev["lineage"]["checked"] == 2 and ev["lineage"]["verified"] == 2, ev["lineage"]
+          assert all("!lineage/sources/" in s["resolved_manifest"] for s in ev["lineage"]["sources"]), ev["lineage"]["sources"]
+          assert any("!lineage/sources/0001/manifest.json" in s["resolved_manifest"] for s in ev["lineage"]["sources"]), ev["lineage"]["sources"]
+          assert "container-smoke-secret-key" not in pathlib.Path("/tmp/container-embedded-lineage-bundle-verify.json").read_text(encoding="utf-8")
+          print("container embedded lineage snapshot offline verify gate OK")
           PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
@@ -2737,6 +2774,54 @@ jobs:
           bvd = json.loads(pathlib.Path("ci-lineage-bundle-verify-depth.json").read_text(encoding="utf-8"))
           assert bvd["ok"] is False and bvd["lineage"]["errors"], bvd.get("lineage")
           print("bundle/verify-bundle source-lineage gate (3-level chain, depth fail) OK")
+          PY
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval bundle \
+            ci-artifacts/ci-lineage-gated-retest-manifest.json \
+            --output ci-artifacts/ci-lineage-embedded-bundle.zip \
+            --check-lineage --embed-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-embedded-bundle.json
+          mv ci-artifacts/ci-retest-from-manifest-manifest.json ci-artifacts/ci-retest-from-manifest-manifest.json.offline
+          mv ci-artifacts/ci-baseline-manifest-manifest.json ci-artifacts/ci-baseline-manifest-manifest.json.offline
+          set +e
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-bundle \
+            ci-artifacts/ci-lineage-embedded-bundle.zip --require-status passed \
+            --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --json > ci-lineage-embedded-bundle-verify.json
+          echo $? > ci-lineage-embedded-bundle-verify.rc
+          set -e
+          mv ci-artifacts/ci-retest-from-manifest-manifest.json.offline ci-artifacts/ci-retest-from-manifest-manifest.json
+          mv ci-artifacts/ci-baseline-manifest-manifest.json.offline ci-artifacts/ci-baseline-manifest-manifest.json
+          AISEC_DEMO_SIGN_KEY='demo-signing-secret' aisec-eval verify-bundle \
+            ci-artifacts/ci-lineage-embedded-bundle.zip --require-status passed \
+            --check-lineage --require-lineage-signature \
+            --signing-key-env AISEC_DEMO_SIGN_KEY --lineage-root ci-artifacts --json > ci-lineage-embedded-bundle-override.json
+          python - <<'PY'
+          import json, pathlib
+          eb = json.loads(pathlib.Path("ci-lineage-embedded-bundle.json").read_text(encoding="utf-8"))
+          es = eb["lineage_snapshot"]
+          assert eb["ok"] is True and es["embedded"] is True, es
+          assert es["schema_version"] == "aisec-lineage-snapshot/1" and es["source_count"] == 2, es
+          assert es["file_count"] >= 4, es
+          assert eb["lineage"]["checked"] == 3 and eb["lineage"]["verified"] == 3, eb["lineage"]
+          assert [s["role"] for s in eb["lineage"]["sources"]] == ["retest", "retest", "baseline"], eb["lineage"]["sources"]
+          assert "demo-signing-secret" not in pathlib.Path("ci-lineage-embedded-bundle.json").read_text(encoding="utf-8")
+          assert pathlib.Path("ci-lineage-embedded-bundle-verify.rc").read_text().strip() == "0"
+          ev = json.loads(pathlib.Path("ci-lineage-embedded-bundle-verify.json").read_text(encoding="utf-8"))
+          evs = ev["lineage_snapshot"]
+          assert ev["ok"] is True and evs["present"] is True and evs["used"] is True, evs
+          assert evs["source_count"] == 2 and evs["file_count"] == es["file_count"], evs
+          assert ev["bundle_errors"] == [] and ev["manifest"]["ok"] is True, ev
+          assert ev["lineage"]["checked"] == 3 and ev["lineage"]["verified"] == 3, ev["lineage"]
+          assert [s["role"] for s in ev["lineage"]["sources"]] == ["retest", "retest", "baseline"], ev["lineage"]["sources"]
+          assert all("!lineage/sources/" in s["resolved_manifest"] for s in ev["lineage"]["sources"]), ev["lineage"]["sources"]
+          assert any("!lineage/sources/0001/manifest.json" in s["resolved_manifest"] for s in ev["lineage"]["sources"]), ev["lineage"]["sources"]
+          assert "demo-signing-secret" not in pathlib.Path("ci-lineage-embedded-bundle-verify.json").read_text(encoding="utf-8")
+          ov = json.loads(pathlib.Path("ci-lineage-embedded-bundle-override.json").read_text(encoding="utf-8"))
+          assert ov["ok"] is True and ov["lineage_snapshot"]["used"] is False, ov["lineage_snapshot"]
+          assert ov["lineage"]["root"] == str(pathlib.Path("ci-artifacts").resolve()), ov["lineage"]
+          assert ov["lineage"]["checked"] == 3 and ov["lineage"]["verified"] == 3, ov["lineage"]
+          assert all("!lineage/sources/" not in s["resolved_manifest"] for s in ov["lineage"]["sources"]), ov["lineage"]["sources"]
+          print("embedded lineage snapshot offline/override gate (3-level chain) OK")
           PY
           python - <<'PY'
           from pathlib import Path

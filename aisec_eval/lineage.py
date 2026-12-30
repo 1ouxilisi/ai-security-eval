@@ -21,8 +21,18 @@ LINEAGE_MAX_DEPTH_LIMIT = 32
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def new_lineage_context(root: Path | None, max_depth: int) -> dict[str, Any]:
-    """Create the mutable state shared by one verification invocation."""
+def new_lineage_context(
+    root: Path | None,
+    max_depth: int,
+    *,
+    source_index: dict[str, Path] | None = None,
+) -> dict[str, Any]:
+    """Create the mutable state shared by one verification invocation.
+
+    ``source_index`` maps a provenance ``manifest_sha256`` to a verified local
+    manifest path.  Bundles with an embedded lineage snapshot use it to resolve
+    source manifests whose original external paths are unavailable.
+    """
     return {
         "root": root,
         "root_display": str(root) if root is not None else None,
@@ -31,6 +41,7 @@ def new_lineage_context(root: Path | None, max_depth: int) -> dict[str, Any]:
         "errors": [],
         "warnings": [],
         "stack": [],
+        "source_index": dict(source_index) if source_index is not None else None,
     }
 
 
@@ -230,8 +241,26 @@ def _check_source(
         )
         return
 
-    candidates = _candidate_paths(stored, manifest_dir, ctx.get("root"))
-    resolved = next((path for path in candidates if path.is_file()), None)
+    source_index = ctx.get("source_index")
+    if source_index is not None:
+        indexed = source_index.get(expected_sha)
+        if indexed is None:
+            _record_entry(
+                ctx,
+                entry,
+                location=location,
+                entry_errors=[
+                    "内嵌来源链快照缺少来源清单"
+                    f"（manifest_sha256={expected_sha}）"
+                ],
+            )
+            return
+        indexed_path = Path(indexed).resolve()
+        resolved = indexed_path if indexed_path.is_file() else None
+        candidates = [indexed_path]
+    else:
+        candidates = _candidate_paths(stored, manifest_dir, ctx.get("root"))
+        resolved = next((path for path in candidates if path.is_file()), None)
     if resolved is None:
         tried = "、".join(str(path) for path in candidates) or str(manifest_dir)
         _record_entry(

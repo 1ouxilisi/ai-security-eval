@@ -1870,7 +1870,7 @@ def test_suite_parallel_real_subprocess_with_signed_targets(
         suite_dir = tmp_path / "out" / "suite-real-par"
         manifest_path = suite_dir / "suite-real-par-manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert manifest["tool_version"] == "0.43.0"
+        assert manifest["tool_version"] == "0.44.0"
         assert manifest["max_parallel"] == 2
         assert [t["id"] for t in manifest["targets"]] == ["alpha", "beta"]
         assert [t["status"] for t in manifest["targets"]] == ["passed", "passed"]
@@ -1934,7 +1934,7 @@ def test_suite_target_timeout_config_cli_manifest_and_legacy(
     out_dir = tmp_path / "out" / "suite-to-default"
     manifest_path = out_dir / "suite-to-default-manifest.json"
     original = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert original["tool_version"] == "0.43.0"
+    assert original["tool_version"] == "0.44.0"
     assert original["target_timeout_sec"] == 0
     md = (out_dir / "suite-to-default.md").read_text(encoding="utf-8")
     assert "单目标超时：target_timeout_sec=0（0 表示不限制）" in md
@@ -2251,7 +2251,7 @@ def test_suite_timeout_config_cli_manifest_and_legacy(
     out_dir = tmp_path / "out" / "suite-sto-default"
     manifest_path = out_dir / "suite-sto-default-manifest.json"
     original = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert original["tool_version"] == "0.43.0"
+    assert original["tool_version"] == "0.44.0"
     assert original["suite_timeout_sec"] == 0
     md = (out_dir / "suite-sto-default.md").read_text(encoding="utf-8")
     assert "套件总超时：suite_timeout_sec=0（0 表示不限制）" in md
@@ -3220,7 +3220,7 @@ def test_suite_gate_config_cli_dry_run_and_manifest_verification(
     manifest_path = suite_dir / "suite-gate-pass-manifest.json"
     raw = manifest_path.read_bytes()
     data = json.loads(raw.decode("utf-8"))
-    assert data["tool_version"] == "0.43.0"
+    assert data["tool_version"] == "0.44.0"
     assert data["status"] == "passed" and data["exit_code"] == 0
     assert data["suite_gate"] == {
         "max_vulnerable": 0,
@@ -3579,7 +3579,7 @@ def test_suite_gate_legacy_027_resume_recomputes_policy(
     assert "复用=['alpha']；重跑=['beta']" in output
     assert len(fake.actual_calls) == 3
     second = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert second["tool_version"] == "0.43.0"
+    assert second["tool_version"] == "0.44.0"
     assert second["status"] == "failed" and second["exit_code"] == 1
     assert second["suite_gate"] == {
         "max_vulnerable": 1,
@@ -3792,7 +3792,7 @@ def test_suite_formats_config_cli_dry_run_reports_bundle_and_legacy_verify(
     ) == 0, capsys.readouterr().err
     resumed = json.loads(legacy_manifest_path.read_text(encoding="utf-8"))
     assert resumed["formats"] == "md,junit,sarif"
-    assert resumed["tool_version"] == "0.43.0"
+    assert resumed["tool_version"] == "0.44.0"
     assert (legacy_dir / "suite-legacy-fmt-junit.xml").is_file()
     assert (legacy_dir / "suite-legacy-fmt.sarif").is_file()
     assert verify_manifest(legacy_manifest_path, require_status="passed")["ok"] is True

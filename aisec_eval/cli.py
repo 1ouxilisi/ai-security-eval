@@ -1040,6 +1040,9 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     lineage_options, error_code = _parse_lineage_options(args)
     if error_code is not None:
         return error_code
+    if args.embed_lineage and not args.check_lineage:
+        print("错误：--embed-lineage 需要同时指定 --check-lineage", file=sys.stderr)
+        return 2
     signing_key, error_code = _load_signing_key(args)
     if error_code is not None:
         return error_code
@@ -1053,6 +1056,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             artifact_root=artifact_root,
             signing_key=signing_key,
             require_signature=bool(args.require_signature),
+            embed_lineage=bool(args.embed_lineage),
             max_uncompressed_bytes=args.max_bundle_bytes,
             **lineage_options,
         )
@@ -1080,10 +1084,14 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             lineage_text = (
                 f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
             )
+        snapshot = report.get("lineage_snapshot")
+        snapshot_text = ""
+        if isinstance(snapshot, dict) and snapshot.get("embedded") is True:
+            snapshot_text = f" 内嵌来源链={snapshot.get('source_count', 0)}"
         print(
             f"bundle 已生成：{report['bundle']} 条目={report['entry_count']} "
             f"大小={report['bundle_size']} sha256={report['bundle_sha256']} "
-            f"run_id={report['run_id']} status={report['status']}{sig_text}{lineage_text}"
+            f"run_id={report['run_id']} status={report['status']}{sig_text}{lineage_text}{snapshot_text}"
         )
         return 0
     print(
@@ -1162,10 +1170,16 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
             lineage_text = (
                 f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
             )
+        snapshot = report.get("lineage_snapshot")
+        snapshot_text = ""
+        if isinstance(snapshot, dict) and snapshot.get("present") is True:
+            snapshot_text = (
+                " 来源链快照=已使用" if snapshot.get("used") is True else " 来源链快照=未使用"
+            )
         print(
             f"bundle 校验通过：run_id={report['run_id']} status={report['status']} "
             f"条目={report['entry_count']} 产物={report['passed']}/{report['checked']}"
-            f"{sig_text}{lineage_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
+            f"{sig_text}{lineage_text}{snapshot_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
         )
         return 0
     manifest_report = report.get("manifest") or {}
@@ -1509,6 +1523,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="要求 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
     bp.add_argument("--check-lineage", action="store_true",
                     help="打包前递归校验 manifest 的 baseline_manifest/retest_manifest 外部来源链")
+    bp.add_argument("--embed-lineage", action="store_true",
+                    help="配合 --check-lineage：把外部来源清单及其全部产物内嵌到 bundle，支持离线来源链验真")
     bp.add_argument("--lineage-root", default=None, metavar="DIR",
                     help="配合 --check-lineage：在指定目录下按相对路径/文件名查找重定位后的外部来源清单")
     bp.add_argument("--require-lineage-signature", action="store_true",
@@ -1536,9 +1552,9 @@ def build_parser() -> argparse.ArgumentParser:
     vbp.add_argument("--require-signature", action="store_true",
                      help="要求内嵌 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
     vbp.add_argument("--check-lineage", action="store_true",
-                     help="递归校验内嵌 manifest 的 baseline_manifest/retest_manifest 外部来源链")
+                     help="递归校验内嵌 manifest 的 baseline_manifest/retest_manifest 外部来源链（bundle 内嵌快照时无需外部来源目录；显式 --lineage-root 优先覆盖内嵌快照）")
     vbp.add_argument("--lineage-root", default=None, metavar="DIR",
-                     help="配合 --check-lineage：在指定目录下按相对路径/文件名查找外部来源清单")
+                     help="配合 --check-lineage：在指定目录下按相对路径/文件名查找外部来源清单（覆盖内嵌来源链快照）")
     vbp.add_argument("--require-lineage-signature", action="store_true",
                      help="配合 --check-lineage：要求每个外部来源清单都带有有效 HMAC 签名（复用 --signing-key-env）")
     vbp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
