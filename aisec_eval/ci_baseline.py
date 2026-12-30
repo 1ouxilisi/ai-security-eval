@@ -19,7 +19,12 @@ from typing import Any
 
 from .lineage import DEFAULT_LINEAGE_MAX_DEPTH
 from .models import ScanReport
-from .verification import verify_manifest
+from .verification import (
+    ManifestPinError,
+    normalize_expected_manifest_key_id,
+    normalize_expected_manifest_sha256,
+    verify_manifest,
+)
 
 
 class CIBaselineError(ValueError):
@@ -73,9 +78,27 @@ def _load_manifest_scan(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    expected_manifest_sha256: str | None = None,
+    expected_manifest_key_id: str | None = None,
 ) -> tuple[ScanReport, dict[str, Any], bytes, dict[str, Any] | None]:
     noun = "基线" if role == "baseline" else "复测源"
     manifest_path = Path(path)
+    pinned_sha256 = None
+    if expected_manifest_sha256 is not None:
+        try:
+            pinned_sha256 = normalize_expected_manifest_sha256(expected_manifest_sha256)
+        except ManifestPinError as exc:
+            raise CIBaselineError(
+                f"{noun} CI manifest 的 expected_manifest_sha256 无效：{exc}"
+            ) from exc
+    pinned_key_id = None
+    if expected_manifest_key_id is not None:
+        try:
+            pinned_key_id = normalize_expected_manifest_key_id(expected_manifest_key_id)
+        except ManifestPinError as exc:
+            raise CIBaselineError(
+                f"{noun} CI manifest 的 expected_manifest_key_id 无效：{exc}"
+            ) from exc
     if require_lineage_signature and not check_lineage:
         raise CIBaselineError("require_lineage_signature 需要同时启用 check_lineage")
     if require_signature and signing_key is None:
@@ -108,12 +131,20 @@ def _load_manifest_scan(
             lineage_root=lineage_root,
             require_lineage_signature=require_lineage_signature,
             lineage_max_depth=lineage_max_depth,
+            expected_manifest_sha256=pinned_sha256,
+            expected_manifest_key_id=pinned_key_id,
         )
     except OSError as exc:
         raise CIBaselineError(f"{noun} manifest 无法读取：{manifest_path}: {exc}") from exc
 
     errors = list(report.get("manifest_errors") or [])
     errors.extend(_artifact_error_messages(report))
+    pinning = report.get("manifest_pinning")
+    if not isinstance(pinning, dict):
+        pinning = None
+    if pinning is not None:
+        for line in pinning.get("errors") or []:
+            errors.append(f"清单固定校验失败：{line}")
     lineage = report.get("lineage") if isinstance(report.get("lineage"), dict) else None
     if isinstance(lineage, dict):
         for line in lineage.get("errors") or []:
@@ -251,10 +282,17 @@ def _load_manifest_scan(
         "merged_report": merged_rel,
         "merged_sha256": merged_record["sha256"],
         "signature_present": signature_present,
-        "signature_required": bool(require_signature),
+        "signature_required": bool(require_signature or pinned_key_id is not None),
         "signature_verified": signature_verified,
         "signature_key_id": signature_key_id,
     }
+    if pinning is not None:
+        provenance["manifest_pinning"] = {
+            "expected_manifest_sha256": pinning.get("expected_manifest_sha256"),
+            "expected_manifest_key_id": pinning.get("expected_key_id"),
+            "sha256_matches": pinning.get("sha256_matches"),
+            "key_id_matches": pinning.get("key_id_matches"),
+        }
     return merged_report, provenance, merged_raw, lineage
 
 
@@ -267,6 +305,8 @@ def load_baseline_scan_from_manifest(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    expected_manifest_sha256: str | None = None,
+    expected_manifest_key_id: str | None = None,
 ) -> tuple[ScanReport, dict[str, Any]]:
     """Verify *path* as a full CI run manifest and load its merged report.
 
@@ -284,6 +324,8 @@ def load_baseline_scan_from_manifest(
         lineage_root=lineage_root,
         require_lineage_signature=require_lineage_signature,
         lineage_max_depth=lineage_max_depth,
+        expected_manifest_sha256=expected_manifest_sha256,
+        expected_manifest_key_id=expected_manifest_key_id,
     )
     return merged_report, provenance
 
@@ -297,6 +339,8 @@ def load_baseline_scan_from_manifest_with_lineage(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    expected_manifest_sha256: str | None = None,
+    expected_manifest_key_id: str | None = None,
 ) -> tuple[ScanReport, dict[str, Any], dict[str, Any] | None]:
     """Same as :func:`load_baseline_scan_from_manifest` plus the lineage report."""
     merged_report, provenance, _raw, lineage = _load_manifest_scan(
@@ -308,6 +352,8 @@ def load_baseline_scan_from_manifest_with_lineage(
         lineage_root=lineage_root,
         require_lineage_signature=require_lineage_signature,
         lineage_max_depth=lineage_max_depth,
+        expected_manifest_sha256=expected_manifest_sha256,
+        expected_manifest_key_id=expected_manifest_key_id,
     )
     return merged_report, provenance, lineage
 
@@ -321,6 +367,8 @@ def load_retest_scan_from_manifest(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    expected_manifest_sha256: str | None = None,
+    expected_manifest_key_id: str | None = None,
 ) -> tuple[ScanReport, dict[str, Any], bytes]:
     """Verify *path* as a completed CI manifest (full or partial retest) for retesting.
 
@@ -337,6 +385,8 @@ def load_retest_scan_from_manifest(
         lineage_root=lineage_root,
         require_lineage_signature=require_lineage_signature,
         lineage_max_depth=lineage_max_depth,
+        expected_manifest_sha256=expected_manifest_sha256,
+        expected_manifest_key_id=expected_manifest_key_id,
     )
     return merged_report, provenance, merged_raw
 
@@ -350,6 +400,8 @@ def load_retest_scan_from_manifest_with_lineage(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    expected_manifest_sha256: str | None = None,
+    expected_manifest_key_id: str | None = None,
 ) -> tuple[ScanReport, dict[str, Any], bytes, dict[str, Any] | None]:
     """Same as :func:`load_retest_scan_from_manifest` plus the lineage report."""
     merged_report, provenance, merged_raw, lineage = _load_manifest_scan(
@@ -361,5 +413,7 @@ def load_retest_scan_from_manifest_with_lineage(
         lineage_root=lineage_root,
         require_lineage_signature=require_lineage_signature,
         lineage_max_depth=lineage_max_depth,
+        expected_manifest_sha256=expected_manifest_sha256,
+        expected_manifest_key_id=expected_manifest_key_id,
     )
     return merged_report, provenance, merged_raw, lineage

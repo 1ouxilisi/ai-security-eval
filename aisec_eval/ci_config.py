@@ -12,6 +12,11 @@ import yaml
 from .lineage import LINEAGE_MAX_DEPTH_LIMIT
 from .models import MAX_REPEAT
 from .retesting import RetestError, parse_retest_verdicts
+from .verification import (
+    ManifestPinError,
+    normalize_expected_manifest_key_id,
+    normalize_expected_manifest_sha256,
+)
 
 CONFIG_VERSION = 1
 VALID_FORMATS = {"json", "md", "html", "junit", "sarif"}
@@ -23,8 +28,10 @@ STRING_KEYS = {
     "target", "base_url", "user", "admin_user", "alice_user", "catalog",
     "owasp", "surface", "search", "split_by", "output_dir", "run_id",
     "baseline", "baseline_manifest", "baseline_signing_key_env",
+    "baseline_manifest_sha256", "baseline_manifest_key_id",
     "waivers", "fail_on_new", "fail_on", "cases_dir",
     "retest_from", "retest_from_manifest", "retest_signing_key_env",
+    "retest_manifest_sha256", "retest_manifest_key_id",
     "retest_verdicts", "lineage_root",
 }
 BOOL_KEYS = {
@@ -236,6 +243,26 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
                     raise CIConfigError(
                         "retest_signing_key_env 必须是合法的环境变量名（字母/数字/下划线）"
                     )
+            elif key == "baseline_manifest_sha256":
+                try:
+                    text = normalize_expected_manifest_sha256(text)
+                except ManifestPinError as exc:
+                    raise CIConfigError(f"{key} 无效：{exc}") from exc
+            elif key == "baseline_manifest_key_id":
+                try:
+                    text = normalize_expected_manifest_key_id(text)
+                except ManifestPinError as exc:
+                    raise CIConfigError(f"{key} 无效：{exc}") from exc
+            elif key == "retest_manifest_sha256":
+                try:
+                    text = normalize_expected_manifest_sha256(text)
+                except ManifestPinError as exc:
+                    raise CIConfigError(f"{key} 无效：{exc}") from exc
+            elif key == "retest_manifest_key_id":
+                try:
+                    text = normalize_expected_manifest_key_id(text)
+                except ManifestPinError as exc:
+                    raise CIConfigError(f"{key} 无效：{exc}") from exc
             values[key] = text
         elif key == "labs":
             values[key] = _validate_labs(value)
@@ -312,6 +339,18 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
         raise CIConfigError(
             "retest_signing_key_env 需要同时设置 retest_from_manifest"
         )
+    if values.get("baseline_manifest_sha256") and not values.get("baseline_manifest"):
+        raise CIConfigError("baseline_manifest_sha256 需要同时设置 baseline_manifest")
+    if values.get("baseline_manifest_key_id") and not values.get("baseline_manifest"):
+        raise CIConfigError("baseline_manifest_key_id 需要同时设置 baseline_manifest")
+    if values.get("retest_manifest_sha256") and not values.get("retest_from_manifest"):
+        raise CIConfigError(
+            "retest_manifest_sha256 需要同时设置 retest_from_manifest"
+        )
+    if values.get("retest_manifest_key_id") and not values.get("retest_from_manifest"):
+        raise CIConfigError(
+            "retest_manifest_key_id 需要同时设置 retest_from_manifest"
+        )
     if values.get("check_lineage") is True and not (
         values.get("baseline_manifest") or values.get("retest_from_manifest")
     ):
@@ -368,9 +407,13 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         "baseline": "--baseline",
         "baseline_manifest": "--baseline-manifest",
         "baseline_signing_key_env": "--baseline-signing-key-env",
+        "baseline_manifest_sha256": "--expected-baseline-manifest-sha256",
+        "baseline_manifest_key_id": "--expected-baseline-manifest-key-id",
         "retest_from": "--retest-from",
         "retest_from_manifest": "--retest-from-manifest",
         "retest_signing_key_env": "--retest-signing-key-env",
+        "retest_manifest_sha256": "--expected-retest-manifest-sha256",
+        "retest_manifest_key_id": "--expected-retest-manifest-key-id",
         "retest_verdicts": "--retest-verdicts",
         "waivers": "--waivers",
         "fail_on_new": "--fail-on-new",
@@ -468,6 +511,8 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         "--baseline-manifest",
         "--require-baseline-signature",
         "--baseline-signing-key-env",
+        "--expected-baseline-manifest-sha256",
+        "--expected-baseline-manifest-key-id",
     }
     retest_series = {
         "--retest-from",
@@ -475,6 +520,8 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         "--require-retest-signature",
         "--retest-signing-key-env",
         "--retest-verdicts",
+        "--expected-retest-manifest-sha256",
+        "--expected-retest-manifest-key-id",
     }
     retest_scope_series = {"--labs", "--owasp", "--surface", "--search"}
     lineage_series = {
@@ -500,6 +547,8 @@ def apply_ci_config(argv: list[str]) -> list[str]:
                 "--retest-from-manifest",
                 "--require-retest-signature",
                 "--retest-signing-key-env",
+                "--expected-retest-manifest-sha256",
+                "--expected-retest-manifest-key-id",
             } | lineage_series,
         )
     elif _has_flag(user_args, "--retest-from-manifest"):

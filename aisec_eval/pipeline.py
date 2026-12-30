@@ -34,7 +34,12 @@ from .retesting import (
     validate_retest_report,
 )
 from .targets import ConfigError, load_generic_config, run_generic_preflight, validate_config
-from .verification import sign_manifest
+from .verification import (
+    ManifestPinError,
+    normalize_expected_manifest_key_id,
+    normalize_expected_manifest_sha256,
+    sign_manifest,
+)
 from .waivers import WaiverError, apply_waivers, load_waivers
 
 REPORT_FORMATS = ("json", "md", "html", "junit", "sarif")
@@ -42,6 +47,18 @@ REPORT_FORMATS = ("json", "md", "html", "junit", "sarif")
 
 def _slug(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip("-") or "all"
+
+
+def _manifest_pin_suffix(manifest_info: dict[str, Any]) -> str:
+    pinning = manifest_info.get("manifest_pinning")
+    if not isinstance(pinning, dict):
+        return ""
+    parts: list[str] = []
+    if pinning.get("expected_manifest_sha256"):
+        parts.append("sha256")
+    if pinning.get("expected_manifest_key_id"):
+        parts.append(f"key_id={pinning['expected_manifest_key_id']}")
+    return f" pin={','.join(parts)}" if parts else ""
 
 
 def _run_file(out_dir: Path, run_id: str, suffix: str) -> Path:
@@ -212,6 +229,39 @@ def run_ci(args: Any) -> int:
     manifest_signing_key_env = getattr(args, "manifest_signing_key_env", None)
     retest_require_signature = bool(getattr(args, "retest_require_signature", None))
     retest_key_env = getattr(args, "retest_signing_key_env", None)
+    baseline_pin_sha_raw = getattr(args, "expected_baseline_manifest_sha256", None)
+    baseline_pin_key_raw = getattr(args, "expected_baseline_manifest_key_id", None)
+    retest_pin_sha_raw = getattr(args, "expected_retest_manifest_sha256", None)
+    retest_pin_key_raw = getattr(args, "expected_retest_manifest_key_id", None)
+    baseline_pin_sha: str | None = None
+    baseline_pin_key: str | None = None
+    retest_pin_sha: str | None = None
+    retest_pin_key: str | None = None
+    for raw, flag, normalizer, target in (
+        (baseline_pin_sha_raw, "--expected-baseline-manifest-sha256",
+         normalize_expected_manifest_sha256, "baseline_pin_sha"),
+        (baseline_pin_key_raw, "--expected-baseline-manifest-key-id",
+         normalize_expected_manifest_key_id, "baseline_pin_key"),
+        (retest_pin_sha_raw, "--expected-retest-manifest-sha256",
+         normalize_expected_manifest_sha256, "retest_pin_sha"),
+        (retest_pin_key_raw, "--expected-retest-manifest-key-id",
+         normalize_expected_manifest_key_id, "retest_pin_key"),
+    ):
+        if raw is None:
+            continue
+        try:
+            normalized_pin = normalizer(raw)
+        except ManifestPinError as exc:
+            numeric_errors.append(f"{flag} 无效：{exc}")
+            continue
+        if target == "baseline_pin_sha":
+            baseline_pin_sha = normalized_pin
+        elif target == "baseline_pin_key":
+            baseline_pin_key = normalized_pin
+        elif target == "retest_pin_sha":
+            retest_pin_sha = normalized_pin
+        else:
+            retest_pin_key = normalized_pin
     check_lineage = bool(getattr(args, "check_lineage", None))
     lineage_root = getattr(args, "lineage_root", None)
     require_lineage_signature = bool(getattr(args, "require_lineage_signature", None))
@@ -273,6 +323,40 @@ def run_ci(args: Any) -> int:
     ):
         numeric_errors.append(
             "--require-retest-signature 需要 --retest-signing-key-env 或 "
+            "--manifest-signing-key-env 指定密钥环境变量"
+        )
+    if (
+        (baseline_pin_sha_raw is not None or baseline_pin_key_raw is not None)
+        and not baseline_manifest_arg
+    ):
+        numeric_errors.append(
+            "--expected-baseline-manifest-sha256 / --expected-baseline-manifest-key-id "
+            "需要同时指定 --baseline-manifest"
+        )
+    if (
+        (retest_pin_sha_raw is not None or retest_pin_key_raw is not None)
+        and not retest_from_manifest
+    ):
+        numeric_errors.append(
+            "--expected-retest-manifest-sha256 / --expected-retest-manifest-key-id "
+            "需要同时指定 --retest-from-manifest"
+        )
+    if (
+        baseline_manifest_arg
+        and baseline_pin_key is not None
+        and not (baseline_key_env or manifest_signing_key_env)
+    ):
+        numeric_errors.append(
+            "--expected-baseline-manifest-key-id 需要 --baseline-signing-key-env 或 "
+            "--manifest-signing-key-env 指定密钥环境变量"
+        )
+    if (
+        retest_from_manifest
+        and retest_pin_key is not None
+        and not (retest_key_env or manifest_signing_key_env)
+    ):
+        numeric_errors.append(
+            "--expected-retest-manifest-key-id 需要 --retest-signing-key-env 或 "
             "--manifest-signing-key-env 指定密钥环境变量"
         )
     if lineage_max_depth_arg is not None and not (
@@ -420,6 +504,8 @@ def run_ci(args: Any) -> int:
                     lineage_root=lineage_root,
                     require_lineage_signature=require_lineage_signature,
                     lineage_max_depth=lineage_max_depth,
+                    expected_manifest_sha256=retest_pin_sha,
+                    expected_manifest_key_id=retest_pin_key,
                 )
             all_labs = load_catalog(args.catalog)
             full_tasks = build_tasks(all_labs, payload_index=0, all_payloads=True)
@@ -523,6 +609,8 @@ def run_ci(args: Any) -> int:
                 lineage_root=lineage_root,
                 require_lineage_signature=require_lineage_signature,
                 lineage_max_depth=lineage_max_depth,
+                expected_manifest_sha256=baseline_pin_sha,
+                expected_manifest_key_id=baseline_pin_key,
             )
             baseline_identity = validate_baseline_identity(baseline_report, expected_identity)
         except (CIBaselineError, ValueError, CatalogError) as exc:
@@ -707,6 +795,7 @@ def run_ci(args: Any) -> int:
                 f"sha256={retest_manifest_info['manifest_sha256'][:12]} "
                 f"signature_present={str(retest_manifest_info['signature_present']).lower()} "
                 f"signature_verified={retest_manifest_info['signature_verified']}"
+                f"{_manifest_pin_suffix(retest_manifest_info)}"
                 f"{retest_lineage_suffix}",
                 flush=True,
             )
@@ -722,6 +811,7 @@ def run_ci(args: Any) -> int:
                 f"sha256={baseline_manifest_info['manifest_sha256'][:12]} "
                 f"signature_present={str(baseline_manifest_info['signature_present']).lower()} "
                 f"signature_verified={baseline_manifest_info['signature_verified']}"
+                f"{_manifest_pin_suffix(baseline_manifest_info)}"
                 f"{baseline_lineage_suffix}",
                 flush=True,
             )

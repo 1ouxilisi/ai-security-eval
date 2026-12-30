@@ -393,6 +393,15 @@ _BASELINE_MANIFEST_KEYS = {
     "signature_key_id",
 }
 
+_BASELINE_MANIFEST_PIN_KEYS = {
+    "expected_manifest_sha256",
+    "expected_manifest_key_id",
+    "sha256_matches",
+    "key_id_matches",
+}
+
+_BASELINE_MANIFEST_OPTIONAL_KEYS = {"manifest_pinning"}
+
 
 def _validate_baseline_manifest(manifest: dict[str, Any], manifest_errors: list[str]) -> None:
     """Validate the optional provenance of a manifest-backed diff baseline."""
@@ -405,7 +414,7 @@ def _validate_baseline_manifest(manifest: dict[str, Any], manifest_errors: list[
     if manifest.get("baseline"):
         manifest_errors.append("manifest.baseline 与 manifest.baseline_manifest 不能同时设置")
     missing = sorted(_BASELINE_MANIFEST_KEYS - set(raw))
-    extra = sorted(set(raw) - _BASELINE_MANIFEST_KEYS)
+    extra = sorted(set(raw) - (_BASELINE_MANIFEST_KEYS | _BASELINE_MANIFEST_OPTIONAL_KEYS))
     if missing:
         manifest_errors.append(
             "manifest.baseline_manifest 缺少字段：" + ", ".join(missing)
@@ -510,6 +519,80 @@ def _validate_baseline_manifest(manifest: dict[str, Any], manifest_errors: list[
             manifest_errors.append(
                 "manifest.baseline_manifest 要求签名时必须 signature_verified=true"
             )
+
+    pin = raw.get("manifest_pinning")
+    if pin is not None:
+        if not isinstance(pin, dict):
+            manifest_errors.append(
+                "manifest.baseline_manifest.manifest_pinning 必须是对象或 null"
+            )
+        else:
+            pin_missing = sorted(_BASELINE_MANIFEST_PIN_KEYS - set(pin))
+            pin_extra = sorted(set(pin) - _BASELINE_MANIFEST_PIN_KEYS)
+            if pin_missing:
+                manifest_errors.append(
+                    "manifest.baseline_manifest.manifest_pinning 缺少字段："
+                    + ", ".join(pin_missing)
+                )
+            if pin_extra:
+                manifest_errors.append(
+                    "manifest.baseline_manifest.manifest_pinning 包含未知字段："
+                    + ", ".join(pin_extra)
+                )
+            expected_sha = pin.get("expected_manifest_sha256")
+            expected_key_id = pin.get("expected_manifest_key_id")
+            sha_matches = pin.get("sha256_matches")
+            key_id_matches = pin.get("key_id_matches")
+            if expected_sha is None and expected_key_id is None:
+                manifest_errors.append(
+                    "manifest.baseline_manifest.manifest_pinning 至少需要固定 "
+                    "expected_manifest_sha256 或 expected_manifest_key_id"
+                )
+            if expected_sha is not None:
+                if not isinstance(expected_sha, str) or not _SHA256_RE.match(expected_sha):
+                    manifest_errors.append(
+                        "manifest.baseline_manifest.manifest_pinning."
+                        "expected_manifest_sha256 必须是 64 位小写十六进制字符串"
+                    )
+                if sha_matches is not True:
+                    manifest_errors.append(
+                        "manifest.baseline_manifest.manifest_pinning 固定 SHA-256 时 "
+                        "sha256_matches 必须为 true"
+                    )
+            elif sha_matches is not None:
+                manifest_errors.append(
+                    "manifest.baseline_manifest.manifest_pinning 未固定 SHA-256 时 "
+                    "sha256_matches 必须为 null"
+                )
+            if expected_key_id is not None:
+                if (
+                    not isinstance(expected_key_id, str)
+                    or not _MANIFEST_KEY_ID_RE.match(expected_key_id)
+                ):
+                    manifest_errors.append(
+                        "manifest.baseline_manifest.manifest_pinning."
+                        "expected_manifest_key_id 必须是 16 位小写十六进制字符串"
+                    )
+                if key_id_matches is not True:
+                    manifest_errors.append(
+                        "manifest.baseline_manifest.manifest_pinning 固定 key_id 时 "
+                        "key_id_matches 必须为 true"
+                    )
+                if sig_present is not True or sig_verified is not True:
+                    manifest_errors.append(
+                        "manifest.baseline_manifest.manifest_pinning 固定 key_id 时"
+                        "来源清单必须带已验真签名"
+                    )
+                if sig_required is not True:
+                    manifest_errors.append(
+                        "manifest.baseline_manifest.manifest_pinning 固定 key_id 时 "
+                        "signature_required 必须为 true"
+                    )
+            elif key_id_matches is not None:
+                manifest_errors.append(
+                    "manifest.baseline_manifest.manifest_pinning 未固定 key_id 时 "
+                    "key_id_matches 必须为 null"
+                )
 
 
 def _validate_retest_source_manifest(

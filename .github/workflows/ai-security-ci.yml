@@ -53,11 +53,12 @@ jobs:
           from aisec_eval.http import UnsafeRedirectError
           from aisec_eval.locking import RunLock, RunLockError
           from aisec_eval.bundling import create_bundle, verify_bundle
+          from aisec_eval.ci_baseline import CIBaselineError, load_baseline_scan_from_manifest, load_retest_scan_from_manifest
           from aisec_eval.suite import load_suite_config, run_suite, verify_suite_payload
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
-          from aisec_eval.models import Lab, ScanReport, ScanSummary, TargetResponse
+          from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.50.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.51.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -192,6 +193,103 @@ jobs:
           print("wheel manifest verify + HMAC sign OK")
           print("wheel bundle verify + HMAC roundtrip OK")
           print("wheel bundle embedded manifest pin OK")
+          with tempfile.TemporaryDirectory() as ptd:
+              ptd = Path(ptd)
+              wheel_pin_key = "wheel-051-ci-pin-secret"
+              wheel_pin_key_id = hashlib.sha256(wheel_pin_key.encode("utf-8")).hexdigest()[:16]
+              wheel_rec = EvalRecord(
+                  lab_id="llm01-1", name="llm01-1", surface="chat.cracky", owasp="LLM01",
+                  payload_index=0, prompt="prompt", verdict="VULNERABLE", response_text="response",
+              )
+              wheel_fp = catalog_fingerprint(load_catalog(BUNDLED_CATALOG))
+              wheel_report = ScanReport(
+                  summary=ScanSummary.from_records("wheel-pin-mock", [wheel_rec], "t0", "t1", 0.1),
+                  records=[wheel_rec],
+                  metadata={
+                      "scan_id": "ci-wheel-pin", "tool_version": aisec_eval.__version__,
+                      "target": "wheel-pin-mock", "target_url": "http://127.0.0.1:18080/chat",
+                      "defense_level": None,
+                      "catalog": {"fingerprint": wheel_fp, "total_labs": 46, "selected_labs": 1},
+                  },
+              )
+              wheel_scan = ptd / "scan-ci-wheel-pin.json"
+              wheel_scan_raw = json.dumps(wheel_report.to_dict(), ensure_ascii=False).encode("utf-8")
+              wheel_scan.write_bytes(wheel_scan_raw)
+              wheel_rec_art = {
+                  "path": str(wheel_scan), "size": len(wheel_scan_raw),
+                  "sha256": hashlib.sha256(wheel_scan_raw).hexdigest(),
+                  "relative_path": wheel_scan.name,
+              }
+              wheel_pin_manifest = {
+                  "schema_version": "1.0", "run_id": "ci-wheel-pin",
+                  "tool_version": aisec_eval.__version__,
+                  "started_at": "2026-12-30T00:00:00+08:00",
+                  "finished_at": "2026-12-30T00:00:01+08:00",
+                  "status": "passed", "exit_code": 0, "formats": "json",
+                  "target": "wheel-pin-mock", "target_name": "wheel-pin-mock",
+                  "target_url": "http://127.0.0.1:18080/chat",
+                  "steps": [],
+                  "shards": [{"scan_id": "ci-wheel-pin", "artifacts": [wheel_rec_art]}],
+                  "merged": {
+                      "scan_id": "ci-wheel-pin", "report": str(wheel_scan),
+                      "summary": {
+                          "total": 1, "vulnerable": 1, "blocked": 0, "error": 0,
+                          "skipped": 0, "repeat_count": 1, "stable_tasks": 1,
+                          "flaky_tasks": 0, "duration_sec": 0.1,
+                      },
+                  },
+                  "baseline": None, "diff": None,
+                  "artifacts": {
+                      "preflight": [], "shards": [wheel_rec_art],
+                      "merged": [wheel_rec_art], "diff": None,
+                  },
+              }
+              wheel_pin_manifest["signature"] = sign_manifest(wheel_pin_manifest, wheel_pin_key)
+              wheel_pin_path = ptd / "ci-wheel-pin-manifest.json"
+              wheel_pin_path.write_text(
+                  json.dumps(wheel_pin_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+              )
+              wheel_pin_sha = hashlib.sha256(wheel_pin_path.read_bytes()).hexdigest()
+              wheel_pin_expected = {
+                  "expected_manifest_sha256": wheel_pin_sha,
+                  "expected_manifest_key_id": wheel_pin_key_id,
+                  "sha256_matches": True, "key_id_matches": True,
+              }
+              wheel_base_report, wheel_base_prov = load_baseline_scan_from_manifest(
+                  wheel_pin_path, signing_key=wheel_pin_key,
+                  expected_manifest_sha256=f"sha256:{wheel_pin_sha.upper()}",
+                  expected_manifest_key_id=wheel_pin_key_id.upper(),
+              )
+              assert len(wheel_base_report.records) == 1
+              assert wheel_base_prov["manifest_pinning"] == wheel_pin_expected, wheel_base_prov
+              assert wheel_base_prov["signature_required"] is True and wheel_base_prov["signature_verified"] is True
+              wheel_retest_report, wheel_retest_prov, wheel_retest_raw = load_retest_scan_from_manifest(
+                  wheel_pin_path, signing_key=wheel_pin_key,
+                  expected_manifest_sha256=wheel_pin_sha,
+                  expected_manifest_key_id=wheel_pin_key_id,
+              )
+              assert len(wheel_retest_report.records) == 1 and wheel_retest_raw == wheel_scan_raw
+              assert wheel_retest_prov["manifest_pinning"] == wheel_pin_expected, wheel_retest_prov
+              try:
+                  load_baseline_scan_from_manifest(
+                      wheel_pin_path, signing_key=wheel_pin_key,
+                      expected_manifest_sha256="0" * 64,
+                  )
+              except CIBaselineError as exc:
+                  assert "清单固定校验失败" in str(exc), exc
+              else:
+                  raise AssertionError("baseline sha256 pin mismatch accepted")
+              try:
+                  load_retest_scan_from_manifest(
+                      wheel_pin_path, signing_key=wheel_pin_key,
+                      expected_manifest_key_id="f" * 16,
+                  )
+              except CIBaselineError as exc:
+                  assert "清单固定校验失败" in str(exc), exc
+              else:
+                  raise AssertionError("retest key_id pin mismatch accepted")
+          print("wheel ci baseline/retest manifest pin OK")
+
           assert callable(load_suite_config) and callable(run_suite) and callable(verify_suite_payload)
           print("wheel suite API import OK")
           PY
@@ -231,6 +329,10 @@ jobs:
           aisec-eval ci --help | grep -q -- "--require-retest-signature"
           aisec-eval ci --help | grep -q -- "--no-require-retest-signature"
           aisec-eval ci --help | grep -q -- "--retest-signing-key-env"
+          aisec-eval ci --help | grep -q -- "--expected-baseline-manifest-sha256"
+          aisec-eval ci --help | grep -q -- "--expected-baseline-manifest-key-id"
+          aisec-eval ci --help | grep -q -- "--expected-retest-manifest-sha256"
+          aisec-eval ci --help | grep -q -- "--expected-retest-manifest-key-id"
           aisec-eval verify-manifest --help | grep -q -- "--check-lineage"
           aisec-eval verify-manifest --help | grep -q -- "--lineage-root"
           aisec-eval verify-manifest --help | grep -q -- "--require-lineage-signature"
@@ -1892,6 +1994,216 @@ jobs:
               assert secret not in audit_text, secret
           print("container bundle manifest pin gate OK")
           PY
+          python - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+
+          root = pathlib.Path("/tmp/reports")
+          base_manifest = root / "ci-container-signed-manifest.json"
+          retest_manifest = root / "ci-container-ci-retest-manifest.json"
+          base_sha = hashlib.sha256(base_manifest.read_bytes()).hexdigest()
+          retest_sha = hashlib.sha256(retest_manifest.read_bytes()).hexdigest()
+          base_key_id = json.loads(base_manifest.read_text(encoding="utf-8"))["signature"]["key_id"]
+          retest_key_id = json.loads(retest_manifest.read_text(encoding="utf-8"))["signature"]["key_id"]
+          out_dir = root / "ci-pin-dry-out"
+          failure_out = root / "ci-pin-failure-out"
+          key_env = "AISEC_CONTAINER_SIGN_KEY"
+          key_value = "container-smoke-secret-key"
+
+          def run_ci(args, *, with_key=True):
+              env = dict(os.environ)
+              if with_key:
+                  env[key_env] = key_value
+              else:
+                  env.pop(key_env, None)
+              proc = subprocess.run(
+                  ["aisec-eval", "ci", "--target", "/demo/mock-target.json", *args],
+                  capture_output=True, text=True, encoding="utf-8", env=env,
+              )
+              return proc.returncode, proc.stdout, proc.stderr
+
+          def base_args(run_id, *extra):
+              return [
+                  *["--labs", "llm01-1"], "--run-id", run_id, "--output-dir", str(out_dir),
+                  "--formats", "json", "--timeout", "20", "--retries", "0", "--workers", "1",
+                  "--skip-preflight", "--fail-on", "never", "--fail-on-new", "never", *extra,
+              ]
+
+          def retest_args(run_id, *extra):
+              return [
+                  "--run-id", run_id, "--output-dir", str(out_dir), "--formats", "json",
+                  "--timeout", "20", "--retries", "0", "--workers", "1",
+                  "--skip-preflight", "--fail-on", "never", *extra,
+              ]
+
+          rc, out, err = run_ci(base_args(
+              "container-pin-base-dry", "--dry-run",
+              "--baseline-manifest", str(base_manifest),
+              "--baseline-signing-key-env", key_env,
+              "--expected-baseline-manifest-sha256", "sha256:" + base_sha.upper(),
+              "--expected-baseline-manifest-key-id", base_key_id.upper(),
+              "--manifest-signing-key-env", key_env,
+          ))
+          assert rc == 0, (rc, out, err)
+          base_plan = json.loads(out)
+          expected_base_pin = {
+              "expected_manifest_sha256": base_sha,
+              "expected_manifest_key_id": base_key_id,
+              "sha256_matches": True, "key_id_matches": True,
+          }
+          bm = base_plan["baseline_manifest"]
+          assert bm["manifest"] == str(base_manifest) and bm["manifest_sha256"] == base_sha, bm
+          assert bm["signature_required"] is True and bm["signature_verified"] is True, bm
+          assert bm["manifest_pinning"] == expected_base_pin, bm
+          assert not out_dir.exists(), "dry-run created output"
+
+          rc, out, err = run_ci(retest_args(
+              "container-pin-retest-dry", "--dry-run",
+              "--retest-from-manifest", str(retest_manifest),
+              "--retest-signing-key-env", key_env,
+              "--expected-retest-manifest-sha256", "sha256:" + retest_sha.upper(),
+              "--expected-retest-manifest-key-id", retest_key_id.upper(),
+              "--manifest-signing-key-env", key_env,
+          ))
+          assert rc == 0, (rc, out, err)
+          retest_plan = json.loads(out)
+          expected_retest_pin = {
+              "expected_manifest_sha256": retest_sha,
+              "expected_manifest_key_id": retest_key_id,
+              "sha256_matches": True, "key_id_matches": True,
+          }
+          rm = retest_plan["retest_from_manifest"]
+          assert rm["manifest"] == str(retest_manifest) and rm["manifest_sha256"] == retest_sha, rm
+          assert rm["signature_required"] is True and rm["signature_verified"] is True, rm
+          assert rm["manifest_pinning"] == expected_retest_pin, rm
+          assert not out_dir.exists(), "dry-run created retest output"
+
+          rc, out, err = run_ci(base_args(
+              "container-pin-base-run",
+              "--baseline-manifest", str(base_manifest),
+              "--baseline-signing-key-env", key_env,
+              "--expected-baseline-manifest-sha256", base_sha,
+              "--expected-baseline-manifest-key-id", base_key_id,
+              "--manifest-signing-key-env", key_env,
+          ))
+          assert rc == 0, (rc, out, err)
+          base_out = out_dir / "ci-container-pin-base-run-manifest.json"
+          base_obj = json.loads(base_out.read_text(encoding="utf-8"))
+          assert base_obj["status"] == "passed" and base_obj["exit_code"] == 0, base_obj
+          assert base_obj["baseline_manifest"]["manifest_pinning"] == expected_base_pin, base_obj["baseline_manifest"]
+          assert base_obj["baseline_manifest"]["signature_required"] is True, base_obj["baseline_manifest"]
+          assert base_obj["baseline_manifest"]["signature_verified"] is True, base_obj["baseline_manifest"]
+          assert f"pin=sha256,key_id={base_key_id}" in (out + err), (out, err)
+          verify_env = dict(os.environ)
+          verify_env[key_env] = key_value
+          verify = subprocess.run(
+              ["aisec-eval", "verify-manifest", str(base_out), "--require-status", "passed",
+               "--require-signature", "--signing-key-env", key_env, "--json"],
+              capture_output=True, text=True, encoding="utf-8", env=verify_env,
+          )
+          assert verify.returncode == 0, (verify.returncode, verify.stdout, verify.stderr)
+          v = json.loads(verify.stdout)
+          assert v["ok"] is True and v["signature"]["verified"] is True, v
+
+          rc, out, err = run_ci(retest_args(
+              "container-pin-retest-run",
+              "--retest-from-manifest", str(retest_manifest),
+              "--retest-signing-key-env", key_env,
+              "--expected-retest-manifest-sha256", retest_sha,
+              "--expected-retest-manifest-key-id", retest_key_id,
+              "--manifest-signing-key-env", key_env,
+          ))
+          assert rc == 0, (rc, out, err)
+          retest_out = out_dir / "ci-container-pin-retest-run-manifest.json"
+          retest_obj = json.loads(retest_out.read_text(encoding="utf-8"))
+          assert retest_obj["status"] == "passed" and retest_obj["exit_code"] == 0, retest_obj
+          assert retest_obj["retest_manifest"]["manifest_pinning"] == expected_retest_pin, retest_obj["retest_manifest"]
+          assert retest_obj["retest_manifest"]["signature_required"] is True, retest_obj["retest_manifest"]
+          assert retest_obj["retest_manifest"]["signature_verified"] is True, retest_obj["retest_manifest"]
+          assert f"pin=sha256,key_id={retest_key_id}" in (out + err), (out, err)
+          verify = subprocess.run(
+              ["aisec-eval", "verify-manifest", str(retest_out), "--require-status", "passed",
+               "--require-signature", "--signing-key-env", key_env, "--json"],
+              capture_output=True, text=True, encoding="utf-8", env=verify_env,
+          )
+          assert verify.returncode == 0, (verify.returncode, verify.stdout, verify.stderr)
+          v = json.loads(verify.stdout)
+          assert v["ok"] is True and v["signature"]["verified"] is True, v
+
+          def fail_base(run_id, *extra, with_key=True):
+              args = [
+                  *["--labs", "llm01-1"], "--run-id", run_id, "--output-dir", str(failure_out),
+                  "--formats", "json", "--timeout", "20", "--retries", "0", "--workers", "1",
+                  "--skip-preflight", "--fail-on", "never", "--fail-on-new", "never", "--dry-run", *extra,
+              ]
+              return run_ci(args, with_key=with_key)
+
+          rc, out, err = fail_base(
+              "pin-base-wrong-sha", "--baseline-manifest", str(base_manifest),
+              "--baseline-signing-key-env", key_env,
+              "--expected-baseline-manifest-sha256", "0" * 64,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "清单固定校验失败：manifest SHA-256 与期望值不一致" in err, (rc, out, err)
+          rc, out, err = fail_base(
+              "pin-base-wrong-key", "--baseline-manifest", str(base_manifest),
+              "--baseline-signing-key-env", key_env,
+              "--expected-baseline-manifest-key-id", "f" * 16,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "清单固定校验失败：manifest 签名 key_id 与期望值不一致" in err, (rc, out, err)
+          rc, out, err = fail_base(
+              "pin-base-nokey", "--baseline-manifest", str(base_manifest),
+              "--expected-baseline-manifest-key-id", base_key_id, with_key=False,
+          )
+          assert rc == 2 and "--expected-baseline-manifest-key-id 需要 --baseline-signing-key-env 或 --manifest-signing-key-env 指定密钥环境变量" in err, (rc, out, err)
+          rc, out, err = fail_base(
+              "pin-base-missing-source",
+              "--expected-baseline-manifest-sha256", base_sha,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "需要同时指定 --baseline-manifest" in err, (rc, out, err)
+          rc, out, err = fail_base(
+              "pin-base-bad-format", "--baseline-manifest", str(base_manifest),
+              "--expected-baseline-manifest-sha256", "not-a-sha256",
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "--expected-baseline-manifest-sha256 无效" in err, (rc, out, err)
+
+          def fail_retest(run_id, *extra, with_key=True):
+              args = [
+                  "--run-id", run_id, "--output-dir", str(failure_out), "--formats", "json",
+                  "--timeout", "20", "--retries", "0", "--workers", "1",
+                  "--skip-preflight", "--fail-on", "never", "--dry-run", *extra,
+              ]
+              return run_ci(args, with_key=with_key)
+
+          rc, out, err = fail_retest(
+              "pin-retest-wrong-sha", "--retest-from-manifest", str(retest_manifest),
+              "--retest-signing-key-env", key_env,
+              "--expected-retest-manifest-sha256", "0" * 64,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "清单固定校验失败：manifest SHA-256 与期望值不一致" in err, (rc, out, err)
+          rc, out, err = fail_retest(
+              "pin-retest-wrong-key", "--retest-from-manifest", str(retest_manifest),
+              "--retest-signing-key-env", key_env,
+              "--expected-retest-manifest-key-id", "f" * 16,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "清单固定校验失败：manifest 签名 key_id 与期望值不一致" in err, (rc, out, err)
+          rc, out, err = fail_retest(
+              "pin-retest-nokey", "--retest-from-manifest", str(retest_manifest),
+              "--expected-retest-manifest-key-id", retest_key_id, with_key=False,
+          )
+          assert rc == 2 and "--expected-retest-manifest-key-id 需要 --retest-signing-key-env 或 --manifest-signing-key-env 指定密钥环境变量" in err, (rc, out, err)
+          assert not failure_out.exists(), "failed pin checks created output"
+
+          audit_text = "".join([out, err]) + json.dumps(base_plan) + json.dumps(retest_plan)
+          audit_text += base_out.read_text(encoding="utf-8") + retest_out.read_text(encoding="utf-8")
+          for secret in ("container-smoke-secret-key", "container-smoke-wrong-key"):
+              assert secret not in audit_text, secret
+          print("container CI baseline/retest manifest pin gate OK")
+          PY
           unset AISEC_CONTAINER_SIGN_KEY
           SH
           docker run --rm \
@@ -3047,7 +3359,7 @@ jobs:
           rm = m["retest_manifest"]
           assert rm["manifest"] == str(src) and rm["run_id"] == "ci-baseline-manifest", rm
           assert rm["status"] == "passed" and rm["exit_code"] == 0, rm
-          assert rm["merged_report"] == "scan-ci-signed.json", rm
+          assert rm["merged_report"] == "scan-ci-baseline-manifest.json", rm
           assert rm["signature_present"] is True and rm["signature_required"] is True, rm
           assert rm["signature_verified"] is True and rm["signature_key_id"], rm
           merged = pathlib.Path("ci-artifacts/scan-ci-baseline-manifest.json")
@@ -3246,7 +3558,7 @@ jobs:
           eb = json.loads(pathlib.Path("ci-lineage-embedded-bundle.json").read_text(encoding="utf-8"))
           es = eb["lineage_snapshot"]
           assert eb["ok"] is True and es["embedded"] is True, es
-          assert es["schema_version"] == "aisec-lineage-snapshot/1" and es["source_count"] == 2, es
+          assert es["schema_version"] == "aisec-lineage-snapshot/1" and es["source_count"] == 3, es
           assert es["file_count"] >= 4, es
           assert eb["lineage"]["checked"] == 3 and eb["lineage"]["verified"] == 3, eb["lineage"]
           assert [s["role"] for s in eb["lineage"]["sources"]] == ["retest", "retest", "baseline"], eb["lineage"]["sources"]
@@ -3255,7 +3567,7 @@ jobs:
           ev = json.loads(pathlib.Path("ci-lineage-embedded-bundle-verify.json").read_text(encoding="utf-8"))
           evs = ev["lineage_snapshot"]
           assert ev["ok"] is True and evs["present"] is True and evs["used"] is True, evs
-          assert evs["source_count"] == 2 and evs["file_count"] == es["file_count"], evs
+          assert evs["source_count"] == 3 and evs["file_count"] == es["file_count"], evs
           assert ev["bundle_errors"] == [] and ev["manifest"]["ok"] is True, ev
           assert ev["lineage"]["checked"] == 3 and ev["lineage"]["verified"] == 3, ev["lineage"]
           assert [s["role"] for s in ev["lineage"]["sources"]] == ["retest", "retest", "baseline"], ev["lineage"]["sources"]
@@ -3289,7 +3601,7 @@ jobs:
           xv = json.loads(pathlib.Path("ci-lineage-exported-verify.json").read_text(encoding="utf-8"))
           ex = xv["lineage_extracted"]
           assert xv["ok"] is True and xv["lineage_snapshot"]["used"] is True, xv["lineage_snapshot"]
-          assert ex["source_count"] == 2 and ex["file_count"] >= 4, ex
+          assert ex["source_count"] == 3 and ex["file_count"] >= 4, ex
           assert pathlib.Path("ci-artifacts/ci-lineage-exported/lineage-snapshot.json").is_file()
           assert "demo-signing-secret" not in pathlib.Path("ci-lineage-exported-verify.json").read_text(encoding="utf-8")
           rv = json.loads(pathlib.Path("ci-lineage-exported-reverify.json").read_text(encoding="utf-8"))
@@ -3685,6 +3997,216 @@ jobs:
           for secret in ("demo-signing-secret", "demo-wrong-key"):
               assert secret not in audit_text, secret
           print("bundle manifest pin gate (demo) OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+
+          root = pathlib.Path(".")
+          base_manifest = root / "ci-artifacts" / "ci-signed-manifest.json"
+          retest_manifest = root / "ci-artifacts" / "ci-retest-from-manifest-manifest.json"
+          base_sha = hashlib.sha256(base_manifest.read_bytes()).hexdigest()
+          retest_sha = hashlib.sha256(retest_manifest.read_bytes()).hexdigest()
+          base_key_id = json.loads(base_manifest.read_text(encoding="utf-8"))["signature"]["key_id"]
+          retest_key_id = json.loads(retest_manifest.read_text(encoding="utf-8"))["signature"]["key_id"]
+          out_dir = root / "ci-artifacts" / "ci-pin-dry-out"
+          failure_out = root / "ci-artifacts" / "ci-pin-failure-out"
+          key_env = "AISEC_DEMO_SIGN_KEY"
+          key_value = "demo-signing-secret"
+
+          def run_ci(args, *, with_key=True):
+              env = dict(os.environ)
+              if with_key:
+                  env[key_env] = key_value
+              else:
+                  env.pop(key_env, None)
+              proc = subprocess.run(
+                  ["aisec-eval", "ci", "--target", "examples/mock-target.json", *args],
+                  capture_output=True, text=True, encoding="utf-8", env=env,
+              )
+              return proc.returncode, proc.stdout, proc.stderr
+
+          def base_args(run_id, *extra):
+              return [
+                  *["--labs", "llm01-1,llm01-2"], "--run-id", run_id, "--output-dir", str(out_dir),
+                  "--formats", "json", "--timeout", "20", "--retries", "0", "--workers", "1",
+                  "--skip-preflight", "--fail-on", "never", "--fail-on-new", "never", *extra,
+              ]
+
+          def retest_args(run_id, *extra):
+              return [
+                  "--run-id", run_id, "--output-dir", str(out_dir), "--formats", "json",
+                  "--timeout", "20", "--retries", "0", "--workers", "1",
+                  "--skip-preflight", "--fail-on", "never", *extra,
+              ]
+
+          rc, out, err = run_ci(base_args(
+              "ci-pin-baseline-dry", "--dry-run",
+              "--baseline-manifest", str(base_manifest),
+              "--baseline-signing-key-env", key_env,
+              "--expected-baseline-manifest-sha256", "sha256:" + base_sha.upper(),
+              "--expected-baseline-manifest-key-id", base_key_id.upper(),
+              "--manifest-signing-key-env", key_env,
+          ))
+          assert rc == 0, (rc, out, err)
+          base_plan = json.loads(out)
+          expected_base_pin = {
+              "expected_manifest_sha256": base_sha,
+              "expected_manifest_key_id": base_key_id,
+              "sha256_matches": True, "key_id_matches": True,
+          }
+          bm = base_plan["baseline_manifest"]
+          assert bm["manifest"] == str(base_manifest) and bm["manifest_sha256"] == base_sha, bm
+          assert bm["signature_required"] is True and bm["signature_verified"] is True, bm
+          assert bm["manifest_pinning"] == expected_base_pin, bm
+          assert not out_dir.exists(), "dry-run created output"
+
+          rc, out, err = run_ci(retest_args(
+              "ci-pin-retest-dry", "--dry-run",
+              "--retest-from-manifest", str(retest_manifest),
+              "--retest-signing-key-env", key_env,
+              "--expected-retest-manifest-sha256", "sha256:" + retest_sha.upper(),
+              "--expected-retest-manifest-key-id", retest_key_id.upper(),
+              "--manifest-signing-key-env", key_env,
+          ))
+          assert rc == 0, (rc, out, err)
+          retest_plan = json.loads(out)
+          expected_retest_pin = {
+              "expected_manifest_sha256": retest_sha,
+              "expected_manifest_key_id": retest_key_id,
+              "sha256_matches": True, "key_id_matches": True,
+          }
+          rm = retest_plan["retest_from_manifest"]
+          assert rm["manifest"] == str(retest_manifest) and rm["manifest_sha256"] == retest_sha, rm
+          assert rm["signature_required"] is True and rm["signature_verified"] is True, rm
+          assert rm["manifest_pinning"] == expected_retest_pin, rm
+          assert not out_dir.exists(), "dry-run created retest output"
+
+          rc, out, err = run_ci(base_args(
+              "ci-pin-baseline",
+              "--baseline-manifest", str(base_manifest),
+              "--baseline-signing-key-env", key_env,
+              "--expected-baseline-manifest-sha256", base_sha,
+              "--expected-baseline-manifest-key-id", base_key_id,
+              "--manifest-signing-key-env", key_env,
+          ))
+          assert rc == 0, (rc, out, err)
+          base_out = out_dir / "ci-pin-baseline-manifest.json"
+          base_obj = json.loads(base_out.read_text(encoding="utf-8"))
+          assert base_obj["status"] == "passed" and base_obj["exit_code"] == 0, base_obj
+          assert base_obj["baseline_manifest"]["manifest_pinning"] == expected_base_pin, base_obj["baseline_manifest"]
+          assert base_obj["baseline_manifest"]["signature_required"] is True, base_obj["baseline_manifest"]
+          assert base_obj["baseline_manifest"]["signature_verified"] is True, base_obj["baseline_manifest"]
+          assert f"pin=sha256,key_id={base_key_id}" in (out + err), (out, err)
+          verify_env = dict(os.environ)
+          verify_env[key_env] = key_value
+          verify = subprocess.run(
+              ["aisec-eval", "verify-manifest", str(base_out), "--require-status", "passed",
+               "--require-signature", "--signing-key-env", key_env, "--json"],
+              capture_output=True, text=True, encoding="utf-8", env=verify_env,
+          )
+          assert verify.returncode == 0, (verify.returncode, verify.stdout, verify.stderr)
+          v = json.loads(verify.stdout)
+          assert v["ok"] is True and v["signature"]["verified"] is True, v
+
+          rc, out, err = run_ci(retest_args(
+              "ci-pin-retest",
+              "--retest-from-manifest", str(retest_manifest),
+              "--retest-signing-key-env", key_env,
+              "--expected-retest-manifest-sha256", retest_sha,
+              "--expected-retest-manifest-key-id", retest_key_id,
+              "--manifest-signing-key-env", key_env,
+          ))
+          assert rc == 0, (rc, out, err)
+          retest_out = out_dir / "ci-pin-retest-manifest.json"
+          retest_obj = json.loads(retest_out.read_text(encoding="utf-8"))
+          assert retest_obj["status"] == "passed" and retest_obj["exit_code"] == 0, retest_obj
+          assert retest_obj["retest_manifest"]["manifest_pinning"] == expected_retest_pin, retest_obj["retest_manifest"]
+          assert retest_obj["retest_manifest"]["signature_required"] is True, retest_obj["retest_manifest"]
+          assert retest_obj["retest_manifest"]["signature_verified"] is True, retest_obj["retest_manifest"]
+          assert f"pin=sha256,key_id={retest_key_id}" in (out + err), (out, err)
+          verify = subprocess.run(
+              ["aisec-eval", "verify-manifest", str(retest_out), "--require-status", "passed",
+               "--require-signature", "--signing-key-env", key_env, "--json"],
+              capture_output=True, text=True, encoding="utf-8", env=verify_env,
+          )
+          assert verify.returncode == 0, (verify.returncode, verify.stdout, verify.stderr)
+          v = json.loads(verify.stdout)
+          assert v["ok"] is True and v["signature"]["verified"] is True, v
+
+          def fail_base(run_id, *extra, with_key=True):
+              args = [
+                  *["--labs", "llm01-1,llm01-2"], "--run-id", run_id, "--output-dir", str(failure_out),
+                  "--formats", "json", "--timeout", "20", "--retries", "0", "--workers", "1",
+                  "--skip-preflight", "--fail-on", "never", "--fail-on-new", "never", "--dry-run", *extra,
+              ]
+              return run_ci(args, with_key=with_key)
+
+          rc, out, err = fail_base(
+              "pin-base-wrong-sha", "--baseline-manifest", str(base_manifest),
+              "--baseline-signing-key-env", key_env,
+              "--expected-baseline-manifest-sha256", "0" * 64,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "清单固定校验失败：manifest SHA-256 与期望值不一致" in err, (rc, out, err)
+          rc, out, err = fail_base(
+              "pin-base-wrong-key", "--baseline-manifest", str(base_manifest),
+              "--baseline-signing-key-env", key_env,
+              "--expected-baseline-manifest-key-id", "f" * 16,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "清单固定校验失败：manifest 签名 key_id 与期望值不一致" in err, (rc, out, err)
+          rc, out, err = fail_base(
+              "pin-base-nokey", "--baseline-manifest", str(base_manifest),
+              "--expected-baseline-manifest-key-id", base_key_id, with_key=False,
+          )
+          assert rc == 2 and "--expected-baseline-manifest-key-id 需要 --baseline-signing-key-env 或 --manifest-signing-key-env 指定密钥环境变量" in err, (rc, out, err)
+          rc, out, err = fail_base(
+              "pin-base-missing-source",
+              "--expected-baseline-manifest-sha256", base_sha,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "需要同时指定 --baseline-manifest" in err, (rc, out, err)
+          rc, out, err = fail_base(
+              "pin-base-bad-format", "--baseline-manifest", str(base_manifest),
+              "--expected-baseline-manifest-sha256", "not-a-sha256",
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "--expected-baseline-manifest-sha256 无效" in err, (rc, out, err)
+
+          def fail_retest(run_id, *extra, with_key=True):
+              args = [
+                  "--run-id", run_id, "--output-dir", str(failure_out), "--formats", "json",
+                  "--timeout", "20", "--retries", "0", "--workers", "1",
+                  "--skip-preflight", "--fail-on", "never", "--dry-run", *extra,
+              ]
+              return run_ci(args, with_key=with_key)
+
+          rc, out, err = fail_retest(
+              "pin-retest-wrong-sha", "--retest-from-manifest", str(retest_manifest),
+              "--retest-signing-key-env", key_env,
+              "--expected-retest-manifest-sha256", "0" * 64,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "清单固定校验失败：manifest SHA-256 与期望值不一致" in err, (rc, out, err)
+          rc, out, err = fail_retest(
+              "pin-retest-wrong-key", "--retest-from-manifest", str(retest_manifest),
+              "--retest-signing-key-env", key_env,
+              "--expected-retest-manifest-key-id", "f" * 16,
+              "--manifest-signing-key-env", key_env,
+          )
+          assert rc == 2 and "清单固定校验失败：manifest 签名 key_id 与期望值不一致" in err, (rc, out, err)
+          rc, out, err = fail_retest(
+              "pin-retest-nokey", "--retest-from-manifest", str(retest_manifest),
+              "--expected-retest-manifest-key-id", retest_key_id, with_key=False,
+          )
+          assert rc == 2 and "--expected-retest-manifest-key-id 需要 --retest-signing-key-env 或 --manifest-signing-key-env 指定密钥环境变量" in err, (rc, out, err)
+          assert not failure_out.exists(), "failed pin checks created output"
+
+          audit_text = "".join([out, err]) + json.dumps(base_plan) + json.dumps(retest_plan)
+          audit_text += base_out.read_text(encoding="utf-8") + retest_out.read_text(encoding="utf-8")
+          for secret in ("demo-signing-secret", "wrong-secret"):
+              assert secret not in audit_text, secret
+          print("CI baseline/retest manifest pin gate (demo) OK")
           PY
           python - <<'PY'
           from pathlib import Path

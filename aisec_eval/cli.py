@@ -1651,6 +1651,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="关闭配置中的 baseline_require_signature")
     cp.add_argument("--baseline-signing-key-env", default=None, metavar="VAR",
                     help="从该环境变量读取基线 CI manifest 验签密钥（默认复用 --manifest-signing-key-env）")
+    cp.add_argument("--expected-baseline-manifest-sha256", default=None, metavar="SHA256",
+                    help="基线 CI manifest 外部固定：期望的文件 SHA-256（支持 sha256: 前缀；覆盖配置 baseline_manifest_sha256）")
+    cp.add_argument("--expected-baseline-manifest-key-id", default=None, metavar="KEY_ID",
+                    help="基线 CI manifest 外部固定：期望的签名 key_id（16 位十六进制；隐含要求有效签名，需配合 --baseline-signing-key-env 或 --manifest-signing-key-env）")
     cp.add_argument("--retest-from", default=None, metavar="BASELINE_JSON",
                     help="选择性复测：以基线 scan JSON 中 VULNERABLE/ERROR 任务为范围，单报告执行并写入 manifest.retest（不能与 --retest-from-manifest/--labs/--owasp/--surface/--search/--baseline/--baseline-manifest 同时使用）")
     cp.add_argument("--retest-from-manifest", default=None, metavar="CI_MANIFEST",
@@ -1663,6 +1667,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="关闭配置中的 retest_require_signature")
     cp.add_argument("--retest-signing-key-env", default=None, metavar="VAR",
                     help="从该环境变量读取复测源 CI manifest 验签密钥（默认复用 --manifest-signing-key-env）")
+    cp.add_argument("--expected-retest-manifest-sha256", default=None, metavar="SHA256",
+                    help="复测源 CI manifest 外部固定：期望的文件 SHA-256（支持 sha256: 前缀；覆盖配置 retest_manifest_sha256）")
+    cp.add_argument("--expected-retest-manifest-key-id", default=None, metavar="KEY_ID",
+                    help="复测源 CI manifest 外部固定：期望的签名 key_id（16 位十六进制；隐含要求有效签名，需配合 --retest-signing-key-env 或 --manifest-signing-key-env）")
     cp.add_argument("--retest-verdicts", default=None, metavar="LIST",
                     help="配合 --retest-from 或 --retest-from-manifest：复测的基线判定集合（逗号分隔，默认 vulnerable,error；仅支持 VULNERABLE,ERROR）")
     cp.add_argument("--check-lineage", dest="check_lineage", action="store_true", default=None,

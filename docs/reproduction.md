@@ -1,4 +1,4 @@
-# 外部复现指南（0.50.0）
+# 外部复现指南（0.51.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.50.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.50.0
+pip install ai_security_eval-0.51.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.51.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-050 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-050\Scripts\python.exe dist\ai_security_eval-0.50.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-051 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-051\Scripts\python.exe dist\ai_security_eval-0.51.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-050\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-051\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.50.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.51.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定与 0.50 的 bundle 内嵌根 manifest 外部固定
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定与 0.51 的 CI 基线/复测 manifest 外部固定
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -477,19 +477,43 @@ aisec-eval verify-bundle reports/ci-retest-embedded-bundle.zip \
 
 期望结果：第 26 步顶层与内嵌 `manifest` 均返回 `manifest_pinning={expected_manifest_sha256,actual_manifest_sha256,sha256_matches,expected_key_id,actual_key_id,key_id_matches,errors}`，`ok=true`、`signature.present/required/verified=true`、`expected_manifest_sha256==actual_manifest_sha256==manifest.manifest_sha256`、`sha256_matches=true`、`expected_key_id==actual_key_id==signature.key_id`、`key_id_matches=true`、`errors=[]`，文本成功输出追加 `签名=verified` 与 `清单固定=sha256,key_id=<key_id>`；`--expected-manifest-sha256` 可带 `sha256:` 前缀并忽略大小写，`--expected-manifest-key-id` 忽略大小写。第 27 步 `ok=true`、`signature.required=false`、`manifest_pinning.key_id_matches=null`；带签名内嵌 manifest 未提供密钥时 `signature.verified=null` 且产生「manifest 含签名但未提供 --signing-key-env，签名未验证」warning。固定 SHA-256 错误（即使 key_id 与签名仍有效）或 key_id 错误（即使 SHA-256 与签名仍有效）均 `ok=false` 退出 1，stderr 追加 `- [manifest-pin] ...` 并计入错误统计；把 bundle 内嵌 manifest 替换为同一签名密钥签名的另一份合法 manifest 时 `signature.verified=true` 但 `manifest_pinning.sha256_matches=false`，仍退出 1。把同一 manifest/产物重新打包（ZIP 时间戳或压缩字节变化）后，整包 `--expected-sha256` 会不匹配，但逻辑 manifest 的 `--expected-manifest-sha256` 仍通过。`--expected-manifest-key-id` 未配 `--signing-key-env`、两个固定参数格式非法退出 2；对未签名内嵌 manifest 使用 key_id 固定（即使提供密钥）退出 1 且 `signature.required=true`。未传任何固定参数时顶层与内嵌报告都不包含 `manifest_pinning`，输出与退出码与 0.49 完全一致；该固定只作用于内嵌顶层 manifest，不递归固定来源链中的外部 source manifest，也不替代整包 `--expected-sha256` 或 `--require-signature`。
 
+### CI 基线/复测 manifest 外部固定（0.51.0）
+
+接前面步骤生成的已签名 CI manifest（例如 `reports/ci-base-manifest.json` 与 `reports/ci-retest-manifest.json`），把 `ci --baseline-manifest` / `ci --retest-from-manifest` 本次消费的顶层来源 manifest 原始文件字节 SHA-256 与签名 `key_id` 固定为带外可信值（例如从构建票据复制）：
+
+```bash
+# 28) 基线 pin：同时固定基线 manifest SHA-256 与签名 key_id（dry-run 零请求）
+AISEC_MANIFEST_KEY='<hmac-key>' aisec-eval ci \
+  --target examples/mock-target.json --base-url http://127.0.0.1:18080 \
+  --baseline-manifest reports/ci-base-manifest.json \
+  --baseline-signing-key-env AISEC_MANIFEST_KEY \
+  --expected-baseline-manifest-sha256 sha256:<64位基线manifest SHA-256> \
+  --expected-baseline-manifest-key-id <16位key_id> --dry-run
+
+# 29) 复测 pin：同时固定复测源 manifest SHA-256 与签名 key_id（dry-run 零请求）
+AISEC_MANIFEST_KEY='<hmac-key>' aisec-eval ci \
+  --target examples/mock-target.json --base-url http://127.0.0.1:18080 \
+  --retest-from-manifest reports/ci-retest-manifest.json \
+  --retest-signing-key-env AISEC_MANIFEST_KEY \
+  --expected-retest-manifest-sha256 sha256:<64位复测源manifest SHA-256> \
+  --expected-retest-manifest-key-id <16位key_id> --dry-run
+```
+
+期望结果：第 28、29 步退出 0 且零请求，`--dry-run` 计划中 `baseline_manifest` / `retest_manifest` 溯源对象新增 `manifest_pinning={expected_manifest_sha256, expected_manifest_key_id, sha256_matches: true, key_id_matches: true}`；`--expected-...` 支持 `sha256:` 前缀并忽略大小写；key_id 固定隐含要求来源 manifest 带有效且已验证的 HMAC 签名（`signature_required=true`），必须由对应 `--baseline-signing-key-env` / `--retest-signing-key-env` 或回退 `--manifest-signing-key-env` 提供密钥。实际运行（不带 `--dry-run`）时当前 manifest 的 `baseline_manifest`/`retest_manifest` 溯源记录同一 `manifest_pinning`，日志来源行追加 ` pin=sha256,key_id=<id>`，生成的 manifest 可被 0.51 的 `verify-manifest` 校验（可选 `manifest_pinning` 字段白名单/类型/与签名记录一致性）。把来源 manifest 替换为另一份自身一致甚至同密钥签名合法的 manifest 时 `sha256_matches=false`（在创建输出/写 manifest/加锁/请求前退出 2）；把签名者换成另一把密钥时 `key_id_matches=false` 或签名校验失败而退出 2。非法 SHA-256/key_id 格式、只固定 key_id 但缺签名密钥环境变量、缺少 `--baseline-manifest`/`--retest-from-manifest`、配置 pin 无对应来源均退出 2；CI 配置可用 `baseline_manifest_sha256`/`baseline_manifest_key_id`/`retest_manifest_sha256`/`retest_manifest_key_id`（校验归一化、CLI 覆盖，切换为裸 `--baseline`/`--retest-from` 时自动剥离对应 pin）。未传任何 pin 时输出、manifest 字段与 0.50 完全一致；固定只约束本次消费的顶层来源 manifest，不递归固定其 lineage 祖先；仍属共享 HMAC + 带外固定值信任模型。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.50.0 .
-docker run --rm ai-security-eval:0.50.0 --version
-docker run --rm ai-security-eval:0.50.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.50.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.51.0 .
+docker run --rm ai-security-eval:0.51.0 --version
+docker run --rm ai-security-eval:0.51.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.51.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.50.0-py3-none-any.whl ai_security_eval-0.50.0.tar.gz
+sha256sum ai_security_eval-0.51.0-py3-none-any.whl ai_security_eval-0.51.0.tar.gz
 ```
 
-本版本（0.50.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.54 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.51.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.55 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
