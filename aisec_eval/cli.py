@@ -816,6 +816,8 @@ def cmd_suite(args: argparse.Namespace) -> int:
         fail_on_new=args.fail_on_new,
         baseline_require_signature=args.baseline_require_signature,
         baseline_signing_key_env=args.baseline_signing_key_env,
+        expected_baseline_manifest_sha256=args.expected_baseline_manifest_sha256,
+        expected_baseline_manifest_key_id=args.expected_baseline_manifest_key_id,
     ))
 
 
@@ -1744,6 +1746,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="关闭配置中的 baseline_require_signature")
     sp.add_argument("--baseline-signing-key-env", default=None, metavar="VAR",
                     help="从该环境变量读取基线 manifest 验签密钥（默认复用 --manifest-signing-key-env）")
+    sp.add_argument("--expected-baseline-manifest-sha256", default=None, metavar="HEX",
+                    help="外部固定的基线 suite manifest 文件原始字节 SHA-256（64 位十六进制，可带 sha256: 前缀）；不一致则以配置错误退出 2")
+    sp.add_argument("--expected-baseline-manifest-key-id", default=None, metavar="KEYID",
+                    help="外部固定的基线 suite manifest 签名 key_id（16 位十六进制），隐含要求有效且已验证的基线 HMAC 签名（需提供基线验签密钥）")
     sp.add_argument("--manifest-signing-key-env", default=None, metavar="VAR",
                     help="从该环境变量读取 HMAC-SHA256 密钥，同时签名 suite manifest 与各目标 manifest")
     sp.add_argument("--dry-run", action="store_true",

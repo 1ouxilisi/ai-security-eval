@@ -19,7 +19,12 @@ from typing import Any
 from .diffing import diff_reports, record_key, report_identity
 from .models import EvalRecord, ScanReport
 from .suite_reporting import load_suite_target_data
-from .verification import verify_manifest
+from .verification import (
+    ManifestPinError,
+    normalize_expected_manifest_key_id,
+    normalize_expected_manifest_sha256,
+    verify_manifest,
+)
 
 BASELINE_SNAPSHOT_SCHEMA = "1.0"
 BASELINE_SNAPSHOT_TYPE = "suite-baseline-snapshot"
@@ -28,10 +33,18 @@ DEFAULT_FAIL_ON_NEW = "vulnerable"
 MAX_BASELINE_TARGETS = 32
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _VERDICTS = {"VULNERABLE", "BLOCKED", "ERROR", "SKIPPED"}
 _SNAPSHOT_KEYS = {
     "schema_version", "manifest_type", "source_run_id",
     "source_manifest_sha256", "targets",
+}
+_SNAPSHOT_OPTIONAL_KEYS = {"manifest_pinning"}
+_MANIFEST_PIN_KEYS = {
+    "expected_manifest_sha256",
+    "expected_manifest_key_id",
+    "sha256_matches",
+    "key_id_matches",
 }
 _SNAPSHOT_TARGET_KEYS = {"id", "identity", "records"}
 _IDENTITY_KEYS = {"target", "target_url", "defense_level", "catalog_fingerprint"}
@@ -62,6 +75,7 @@ SUITE_BASELINE_KEYS = {
     "passed",
     "failures",
 }
+SUITE_BASELINE_OPTIONAL_KEYS = {"manifest_pinning"}
 
 
 def validate_fail_on_new(value: Any, *, where: str = "fail_on_new") -> str:
@@ -72,12 +86,19 @@ def validate_fail_on_new(value: Any, *, where: str = "fail_on_new") -> str:
     return value
 
 
-def _exact_keys(obj: Any, expected: set[str], where: str) -> None:
+def _exact_keys(
+    obj: Any,
+    expected: set[str],
+    where: str,
+    *,
+    optional: set[str] | None = None,
+) -> None:
     if not isinstance(obj, dict):
         raise ValueError(f"{where} 必须是对象")
+    allowed = expected | (optional or set())
     keys = set(obj)
     missing = sorted(expected - keys)
-    extra = sorted(keys - expected)
+    extra = sorted(keys - allowed)
     if missing:
         raise ValueError(f"{where} 缺少字段：{', '.join(missing)}")
     if extra:
@@ -166,9 +187,51 @@ def _compact_record(rec: EvalRecord, where: str) -> dict[str, Any]:
     }
 
 
+def _validate_manifest_pinning(
+    pin: Any,
+    where: str,
+    *,
+    source_manifest_sha256: str | None = None,
+) -> None:
+    _exact_keys(pin, _MANIFEST_PIN_KEYS, where)
+    expected_sha = pin.get("expected_manifest_sha256")
+    expected_key_id = pin.get("expected_manifest_key_id")
+    sha_matches = pin.get("sha256_matches")
+    key_id_matches = pin.get("key_id_matches")
+    if expected_sha is None and expected_key_id is None:
+        raise ValueError(
+            f"{where} 至少需要固定 expected_manifest_sha256 或 expected_manifest_key_id"
+        )
+    if expected_sha is not None:
+        if not isinstance(expected_sha, str) or not _SHA256_RE.match(expected_sha):
+            raise ValueError(
+                f"{where}.expected_manifest_sha256 必须是 64 位小写十六进制字符串"
+            )
+        if source_manifest_sha256 is not None and expected_sha != source_manifest_sha256:
+            raise ValueError(
+                f"{where}.expected_manifest_sha256 与 source_manifest_sha256 不一致"
+            )
+        if sha_matches is not True:
+            raise ValueError(f"{where} 固定 SHA-256 时 sha256_matches 必须为 true")
+    elif sha_matches is not None:
+        raise ValueError(f"{where} 未固定 SHA-256 时 sha256_matches 必须为 null")
+    if expected_key_id is not None:
+        if not isinstance(expected_key_id, str) or not _KEY_ID_RE.match(expected_key_id):
+            raise ValueError(
+                f"{where}.expected_manifest_key_id 必须是 16 位小写十六进制字符串"
+            )
+        if key_id_matches is not True:
+            raise ValueError(f"{where} 固定 key_id 时 key_id_matches 必须为 true")
+    elif key_id_matches is not None:
+        raise ValueError(f"{where} 未固定 key_id 时 key_id_matches 必须为 null")
+
+
 def validate_snapshot_payload(snapshot: Any) -> None:
     """Strictly validate a baseline snapshot JSON object."""
-    _exact_keys(snapshot, _SNAPSHOT_KEYS, "baseline snapshot")
+    _exact_keys(
+        snapshot, _SNAPSHOT_KEYS, "baseline snapshot",
+        optional=_SNAPSHOT_OPTIONAL_KEYS,
+    )
     if snapshot.get("schema_version") != BASELINE_SNAPSHOT_SCHEMA:
         raise ValueError(
             f"baseline snapshot schema_version 必须为 {BASELINE_SNAPSHOT_SCHEMA!r}"
@@ -216,6 +279,12 @@ def validate_snapshot_payload(snapshot: Any) -> None:
             if expected_key in seen_keys:
                 raise ValueError(f"{where} 存在重复记录 key：{expected_key}")
             seen_keys.add(expected_key)
+    if "manifest_pinning" in snapshot:
+        _validate_manifest_pinning(
+            snapshot["manifest_pinning"],
+            "baseline snapshot.manifest_pinning",
+            source_manifest_sha256=source_sha,
+        )
 
 
 def snapshot_to_text(snapshot: dict[str, Any]) -> str:
@@ -225,6 +294,12 @@ def snapshot_to_text(snapshot: dict[str, Any]) -> str:
 
 def _format_verify_errors(report: dict[str, Any]) -> str:
     reasons = [str(item) for item in report.get("manifest_errors", [])[:6]]
+    pinning = report.get("manifest_pinning")
+    if isinstance(pinning, dict):
+        reasons += [
+            f"清单固定校验失败：{item}"
+            for item in pinning.get("errors", [])[:6]
+        ]
     reasons += [
         str(err.get("message", err))
         for err in report.get("artifact_errors", [])[:6]
@@ -238,6 +313,8 @@ def load_baseline_snapshot_from_manifest(
     *,
     signing_key: bytes | str | None = None,
     require_signature: bool = False,
+    expected_manifest_sha256: str | None = None,
+    expected_manifest_key_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify a completed baseline suite and freeze its comparable verdicts.
 
@@ -245,10 +322,29 @@ def load_baseline_snapshot_from_manifest(
     ``verify_manifest`` so signed baselines and their nested target manifests
     can be authenticated before any comparison; without a key an embedded
     baseline signature is only reported as a warning (backward compatible).
+    ``expected_manifest_sha256``/``expected_manifest_key_id`` are optional
+    out-of-band pins for the top-level baseline suite manifest; pinning a
+    key_id implies a required, verifiable signature.
     """
     path = Path(baseline_manifest)
     if not path.is_file():
         raise ValueError(f"基线 suite manifest 不存在：{path}")
+    pinned_sha256: str | None = None
+    if expected_manifest_sha256 is not None:
+        try:
+            pinned_sha256 = normalize_expected_manifest_sha256(expected_manifest_sha256)
+        except ManifestPinError as exc:
+            raise ValueError(
+                f"基线 suite manifest 的 expected_manifest_sha256 无效：{exc}"
+            ) from exc
+    pinned_key_id: str | None = None
+    if expected_manifest_key_id is not None:
+        try:
+            pinned_key_id = normalize_expected_manifest_key_id(expected_manifest_key_id)
+        except ManifestPinError as exc:
+            raise ValueError(
+                f"基线 suite manifest 的 expected_manifest_key_id 无效：{exc}"
+            ) from exc
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -264,6 +360,8 @@ def load_baseline_snapshot_from_manifest(
             path,
             signing_key=signing_key,
             require_signature=require_signature,
+            expected_manifest_sha256=pinned_sha256,
+            expected_manifest_key_id=pinned_key_id,
         )
     except OSError as exc:
         raise ValueError(f"无法校验基线 suite manifest：{exc}") from exc
@@ -345,6 +443,16 @@ def load_baseline_snapshot_from_manifest(
         "source_manifest_sha256": hashlib.sha256(raw).hexdigest(),
         "targets": [by_id[tid] for tid in expected_target_ids],
     }
+    if pinned_sha256 is not None or pinned_key_id is not None:
+        pin_report = report.get("manifest_pinning")
+        if not isinstance(pin_report, dict):
+            raise ValueError("基线 suite manifest 外部固定校验结果缺失")
+        snapshot["manifest_pinning"] = {
+            "expected_manifest_sha256": pin_report.get("expected_manifest_sha256"),
+            "expected_manifest_key_id": pin_report.get("expected_key_id"),
+            "sha256_matches": pin_report.get("sha256_matches"),
+            "key_id_matches": pin_report.get("key_id_matches"),
+        }
     validate_snapshot_payload(snapshot)
     return snapshot
 
@@ -461,7 +569,7 @@ def evaluate_suite_baseline(
     failures = _evaluate_failures(
         fail_on_new, totals["new_vulnerabilities"], totals["new_findings_total"]
     )
-    return {
+    result = {
         "baseline_run_id": snapshot["source_run_id"],
         "source_manifest_sha256": snapshot["source_manifest_sha256"],
         "snapshot_file": snapshot_file,
@@ -477,11 +585,17 @@ def evaluate_suite_baseline(
         "passed": not failures,
         "failures": failures,
     }
+    if "manifest_pinning" in snapshot:
+        result["manifest_pinning"] = dict(snapshot["manifest_pinning"])
+    return result
 
 
 def validate_suite_baseline_manifest_object(value: Any, where: str = "suite_baseline") -> None:
     """Strictly validate the structure of manifest.suite_baseline."""
-    _exact_keys(value, SUITE_BASELINE_KEYS, where)
+    _exact_keys(
+        value, SUITE_BASELINE_KEYS, where,
+        optional=SUITE_BASELINE_OPTIONAL_KEYS,
+    )
     _require_nonempty_str(value.get("baseline_run_id"), f"{where}.baseline_run_id")
     source_sha = value.get("source_manifest_sha256")
     if not isinstance(source_sha, str) or not _SHA256_RE.match(source_sha):
@@ -538,3 +652,9 @@ def validate_suite_baseline_manifest_object(value: Any, where: str = "suite_base
         raise ValueError(f"{where}.passed=true 时 failures 必须为空")
     if value["passed"] is False and not failures:
         raise ValueError(f"{where}.passed=false 时 failures 必须非空")
+    if "manifest_pinning" in value:
+        _validate_manifest_pinning(
+            value["manifest_pinning"],
+            f"{where}.manifest_pinning",
+            source_manifest_sha256=source_sha,
+        )

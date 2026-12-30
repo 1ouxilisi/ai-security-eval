@@ -46,7 +46,10 @@ from .suite_baseline import (
 from .suite_reporting import render_suite_html, render_suite_junit, render_suite_sarif
 from .verification import (
     MANIFEST_SCHEMA_VERSION,
+    ManifestPinError,
     _sha256_file,
+    normalize_expected_manifest_key_id,
+    normalize_expected_manifest_sha256,
     sign_manifest,
     verify_manifest,
 )
@@ -82,7 +85,8 @@ _FINAL_TARGET_STATUSES = ("passed", "failed", "interrupted", "error", "skipped")
 _SUITE_TOP_KEYS = {
     "version", "run_id", "output_dir", "fail_fast", "formats", "max_parallel",
     "target_timeout_sec", "suite_timeout_sec", "baseline", "fail_on_new",
-    "baseline_require_signature", "repeat",
+    "baseline_require_signature", "baseline_manifest_sha256",
+    "baseline_manifest_key_id", "repeat",
     "max_vulnerable", "min_pass_rate", "max_allowed_failures", "max_flaky", "targets",
 }
 _SUITE_TARGET_KEYS = {"id", "config", "allow_failure"}
@@ -361,6 +365,28 @@ def load_suite_config(path: str | Path) -> dict[str, Any]:
         raise SuiteConfigError("baseline_require_signature 必须是布尔值 true/false")
     if baseline_require_signature and not baseline:
         raise SuiteConfigError("baseline_require_signature 仅在启用 baseline 时允许")
+    baseline_manifest_sha256: str | None = None
+    if "baseline_manifest_sha256" in top and top["baseline_manifest_sha256"] is not None:
+        raw_sha = top["baseline_manifest_sha256"]
+        if not isinstance(raw_sha, str) or not raw_sha.strip():
+            raise SuiteConfigError("baseline_manifest_sha256 必须是非空字符串")
+        try:
+            baseline_manifest_sha256 = normalize_expected_manifest_sha256(raw_sha)
+        except ManifestPinError as exc:
+            raise SuiteConfigError(f"baseline_manifest_sha256 无效：{exc}") from exc
+    baseline_manifest_key_id: str | None = None
+    if "baseline_manifest_key_id" in top and top["baseline_manifest_key_id"] is not None:
+        raw_key_id = top["baseline_manifest_key_id"]
+        if not isinstance(raw_key_id, str) or not raw_key_id.strip():
+            raise SuiteConfigError("baseline_manifest_key_id 必须是非空字符串")
+        try:
+            baseline_manifest_key_id = normalize_expected_manifest_key_id(raw_key_id)
+        except ManifestPinError as exc:
+            raise SuiteConfigError(f"baseline_manifest_key_id 无效：{exc}") from exc
+    if baseline_manifest_sha256 is not None and not baseline:
+        raise SuiteConfigError("baseline_manifest_sha256 需要同时设置 baseline")
+    if baseline_manifest_key_id is not None and not baseline:
+        raise SuiteConfigError("baseline_manifest_key_id 需要同时设置 baseline")
 
     raw_targets = top.get("targets")
     if not isinstance(raw_targets, list) or not raw_targets:
@@ -430,6 +456,8 @@ def load_suite_config(path: str | Path) -> dict[str, Any]:
         "baseline": baseline,
         "fail_on_new": fail_on_new,
         "baseline_require_signature": baseline_require_signature,
+        "baseline_manifest_sha256": baseline_manifest_sha256,
+        "baseline_manifest_key_id": baseline_manifest_key_id,
         "repeat": repeat,
         "max_vulnerable": max_vulnerable,
         "min_pass_rate": min_pass_rate,
@@ -2279,6 +2307,8 @@ def run_suite(
     fail_on_new: str | None = None,
     baseline_require_signature: bool | None = None,
     baseline_signing_key_env: str | None = None,
+    expected_baseline_manifest_sha256: str | None = None,
+    expected_baseline_manifest_key_id: str | None = None,
     repeat: int | None = None,
 ) -> int:
     """Load a suite config, pre-validate all targets, then execute (or resume) targets."""
@@ -2420,11 +2450,44 @@ def run_suite(
             print("[suite] 配置错误：--require-baseline-signature 必须是布尔值", file=sys.stderr)
             return 2
         effective_baseline_require_signature = baseline_require_signature
+    effective_baseline_sha_pin: str | None = None
+    if expected_baseline_manifest_sha256 is None:
+        effective_baseline_sha_pin = cfg.get("baseline_manifest_sha256")
+    else:
+        try:
+            effective_baseline_sha_pin = normalize_expected_manifest_sha256(
+                expected_baseline_manifest_sha256
+            )
+        except ManifestPinError as exc:
+            print(
+                f"[suite] 配置错误：--expected-baseline-manifest-sha256 无效：{exc}",
+                file=sys.stderr,
+            )
+            return 2
+    effective_baseline_key_pin: str | None = None
+    if expected_baseline_manifest_key_id is None:
+        effective_baseline_key_pin = cfg.get("baseline_manifest_key_id")
+    else:
+        try:
+            effective_baseline_key_pin = normalize_expected_manifest_key_id(
+                expected_baseline_manifest_key_id
+            )
+        except ManifestPinError as exc:
+            print(
+                f"[suite] 配置错误：--expected-baseline-manifest-key-id 无效：{exc}",
+                file=sys.stderr,
+            )
+            return 2
     if baseline_signing_key_env is not None:
         if not isinstance(baseline_signing_key_env, str) or not baseline_signing_key_env.strip():
             print("[suite] 配置错误：--baseline-signing-key-env 必须是非空环境变量名", file=sys.stderr)
             return 2
         baseline_signing_key_env = baseline_signing_key_env.strip()
+    if not effective_baseline and (
+        effective_baseline_sha_pin is not None or effective_baseline_key_pin is not None
+    ):
+        print("[suite] 配置错误：未启用 baseline 时不能使用基线 manifest 外部固定选项", file=sys.stderr)
+        return 2
     if not effective_baseline and (effective_baseline_require_signature or baseline_signing_key_env):
         print("[suite] 配置错误：未启用 baseline 时不能使用基线签名校验选项", file=sys.stderr)
         return 2
@@ -2451,6 +2514,16 @@ def run_suite(
         baseline_signing_key = raw_baseline_key.encode("utf-8")
     elif manifest_signing_key_env:
         baseline_signing_key = signing_key
+    if effective_baseline and effective_baseline_key_pin is not None and baseline_signing_key is None:
+        print(
+            "[suite] 配置错误：启用 --expected-baseline-manifest-key-id 时必须提供 "
+            "--baseline-signing-key-env 或 --manifest-signing-key-env",
+            file=sys.stderr,
+        )
+        return 2
+    effective_baseline_require_signature = bool(
+        effective_baseline_require_signature or effective_baseline_key_pin is not None
+    )
     if effective_baseline and effective_baseline_require_signature and baseline_signing_key is None:
         print(
             "[suite] 配置错误：启用 baseline_require_signature 时必须提供 "
@@ -2467,6 +2540,8 @@ def run_suite(
                 [target["id"] for target in cfg["targets"]],
                 signing_key=baseline_signing_key,
                 require_signature=effective_baseline_require_signature,
+                expected_manifest_sha256=effective_baseline_sha_pin,
+                expected_manifest_key_id=effective_baseline_key_pin,
             )
         except ValueError as exc:
             print(f"[suite] 配置错误：基线不可用：{exc}", file=sys.stderr)
@@ -2628,6 +2703,16 @@ def run_suite(
         if dry_resume_state is not None:
             payload["resume_count"] = dry_resume_state["resume_count"]
             payload["previous_status"] = dry_resume_state["previous_status"]
+        if effective_baseline_sha_pin is not None:
+            payload["expected_baseline_manifest_sha256"] = effective_baseline_sha_pin
+        if effective_baseline_key_pin is not None:
+            payload["expected_baseline_manifest_key_id"] = effective_baseline_key_pin
+        if effective_baseline_sha_pin is not None or effective_baseline_key_pin is not None:
+            if baseline_snapshot is None or "manifest_pinning" not in baseline_snapshot:
+                raise RuntimeError("基线 manifest 外部固定结果缺失")
+            payload["baseline_manifest_pinning"] = dict(
+                baseline_snapshot["manifest_pinning"]
+            )
         for index, (target, plan) in enumerate(
             zip(targets_work, prevalidated_plans, strict=True)
         ):

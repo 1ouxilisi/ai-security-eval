@@ -55,10 +55,11 @@ jobs:
           from aisec_eval.bundling import create_bundle, verify_bundle
           from aisec_eval.ci_baseline import CIBaselineError, load_baseline_scan_from_manifest, load_retest_scan_from_manifest
           from aisec_eval.suite import load_suite_config, run_suite, verify_suite_payload
+          from aisec_eval.suite_baseline import load_baseline_snapshot_from_manifest, validate_snapshot_payload, validate_suite_baseline_manifest_object
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.51.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.52.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -289,6 +290,83 @@ jobs:
               else:
                   raise AssertionError("retest key_id pin mismatch accepted")
           print("wheel ci baseline/retest manifest pin OK")
+          with tempfile.TemporaryDirectory() as std:
+              std = Path(std)
+              sp_sha = "a" * 64
+              sp_key = "b" * 16
+              sp_pin = {
+                  "expected_manifest_sha256": sp_sha,
+                  "expected_manifest_key_id": sp_key,
+                  "sha256_matches": True,
+                  "key_id_matches": True,
+              }
+              sp_snapshot = {
+                  "schema_version": "aisec-suite-baseline-snapshot/1",
+                  "manifest_type": "suite-baseline-snapshot",
+                  "source_run_id": "base",
+                  "source_manifest_sha256": sp_sha,
+                  "targets": [{
+                      "id": "a",
+                      "identity": {
+                          "target": "generic",
+                          "target_url": "http://127.0.0.1:18080/chat",
+                          "defense_level": None,
+                          "catalog_fingerprint": "f" * 64,
+                      },
+                      "records": [{
+                          "key": "chat.cracky:llm01-1#p0",
+                          "lab_id": "llm01-1",
+                          "name": "llm01-1",
+                          "surface": "chat.cracky",
+                          "owasp": "LLM01",
+                          "payload_index": 0,
+                          "verdict": "BLOCKED",
+                      }],
+                  }],
+                  "manifest_pinning": sp_pin,
+              }
+              validate_snapshot_payload(sp_snapshot)
+              sp_baseline = {
+                  "baseline_run_id": "base",
+                  "source_manifest_sha256": sp_sha,
+                  "snapshot_file": "suite-cur-baseline.json",
+                  "fail_on_new": "vulnerable",
+                  "targets": [],
+                  "skipped_targets": [],
+                  "new_vulnerabilities": 0,
+                  "new_errors": 0,
+                  "new_findings_total": 0,
+                  "resolved": 0,
+                  "persisting_findings": 0,
+                  "verdict_changes": 0,
+                  "passed": True,
+                  "failures": [],
+                  "manifest_pinning": sp_pin,
+              }
+              validate_suite_baseline_manifest_object(sp_baseline)
+              for bad_mutate in (
+                  lambda obj: obj["manifest_pinning"].update({"unexpected": 1}),
+                  lambda obj: obj["manifest_pinning"].update({"sha256_matches": False}),
+                  lambda obj: obj["manifest_pinning"].update({"expected_manifest_sha256": "0" * 64}),
+              ):
+                  bad_pin = json.loads(json.dumps(sp_baseline))
+                  bad_mutate(bad_pin)
+                  try:
+                      validate_suite_baseline_manifest_object(bad_pin)
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError("bad suite_baseline manifest pin accepted")
+              bad_snap = json.loads(json.dumps(sp_snapshot))
+              bad_snap["manifest_pinning"]["expected_manifest_key_id"] = "XYZ"
+              try:
+                  validate_snapshot_payload(bad_snap)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("bad baseline snapshot pin accepted")
+              assert callable(load_baseline_snapshot_from_manifest)
+          print("wheel suite baseline manifest pin schema OK")
 
           assert callable(load_suite_config) and callable(run_suite) and callable(verify_suite_payload)
           print("wheel suite API import OK")
@@ -308,6 +386,8 @@ jobs:
           aisec-eval suite --help | grep -q -- "--require-baseline-signature"
           aisec-eval suite --help | grep -q -- "--no-require-baseline-signature"
           aisec-eval suite --help | grep -q -- "--baseline-signing-key-env"
+          aisec-eval suite --help | grep -q -- "--expected-baseline-manifest-sha256"
+          aisec-eval suite --help | grep -q -- "--expected-baseline-manifest-key-id"
           aisec-eval suite --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--repeat"
           aisec-eval ci --help | grep -q -- "--repeat"
@@ -1220,6 +1300,192 @@ jobs:
           assert v["ok"] is True and v["manifest_type"] == "suite" and v["failed"] == 0, v
           assert v["signature"]["verified"] is True, v
           print("container suite baseline signature + snapshot + signed verify OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+
+          root = pathlib.Path("/tmp/reports")
+          base_manifest = root / "suite-container" / "suite-container-manifest.json"
+          base_sha = hashlib.sha256(base_manifest.read_bytes()).hexdigest()
+          base_key_id = json.loads(base_manifest.read_text(encoding="utf-8"))["signature"]["key_id"]
+          key_env = "AISEC_CONTAINER_SIGN_KEY"
+          key_value = "container-smoke-secret-key"
+          expected_pin = {
+              "expected_manifest_sha256": base_sha,
+              "expected_manifest_key_id": base_key_id,
+              "sha256_matches": True,
+              "key_id_matches": True,
+          }
+          targets_block = (
+              "targets:\n"
+              "  - id: a\n"
+              "    config: /tmp/ci-suite-a.yml\n"
+              "  - id: b\n"
+              "    config: /tmp/ci-suite-b.yml\n"
+          )
+          cfg_path = pathlib.Path("/tmp/suite-config-pin.yml")
+          cfg_path.write_text(
+              "version: 1\n"
+              "output_dir: /tmp/reports\n"
+              "run_id: suite-container-pin\n"
+              "baseline: /tmp/reports/suite-container/suite-container-manifest.json\n"
+              "fail_on_new: vulnerable\n"
+              "formats: [junit, sarif]\n"
+              + targets_block,
+              encoding="utf-8",
+          )
+          cfg_pin_path = pathlib.Path("/tmp/suite-config-pin-cfg.yml")
+          cfg_pin_path.write_text(
+              "version: 1\n"
+              "output_dir: /tmp/reports\n"
+              "run_id: suite-container-pin-cfg\n"
+              "baseline: /tmp/reports/suite-container/suite-container-manifest.json\n"
+              "baseline_manifest_sha256: " + base_sha + "\n"
+              "baseline_manifest_key_id: " + base_key_id + "\n"
+              "fail_on_new: vulnerable\n"
+              "formats: [junit, sarif]\n"
+              + targets_block,
+              encoding="utf-8",
+          )
+          cfg_nobase_path = pathlib.Path("/tmp/suite-config-nobase.yml")
+          cfg_nobase_path.write_text(
+              "version: 1\n"
+              "output_dir: /tmp/reports\n"
+              "run_id: suite-pin-nobase\n"
+              + targets_block,
+              encoding="utf-8",
+          )
+
+          def run_suite(args, *, with_key=True):
+              env = dict(os.environ)
+              if with_key:
+                  env[key_env] = key_value
+              else:
+                  env.pop(key_env, None)
+              proc = subprocess.run(
+                  ["aisec-eval", "suite", *args],
+                  capture_output=True, text=True, encoding="utf-8", env=env,
+              )
+              return proc.returncode, proc.stdout, proc.stderr
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-container-pin-dry", "--dry-run",
+              "--expected-baseline-manifest-sha256", "sha256:" + base_sha.upper(),
+              "--expected-baseline-manifest-key-id", base_key_id.upper(),
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 0, (rc, out, err)
+          plan = json.loads(out)
+          assert plan["baseline"] == str(base_manifest), plan["baseline"]
+          assert plan["expected_baseline_manifest_sha256"] == base_sha, plan
+          assert plan["expected_baseline_manifest_key_id"] == base_key_id, plan
+          assert plan["baseline_manifest_pinning"] == expected_pin, plan
+          assert plan["baseline_require_signature"] is True, plan
+          assert not (root / "suite-container-pin-dry").exists(), "dry-run created suite dir"
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_pin_path), "--run-id", "suite-container-pin-cfg-dry", "--dry-run",
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 0, (rc, out, err)
+          cfg_plan = json.loads(out)
+          assert cfg_plan["baseline_manifest_pinning"] == expected_pin, cfg_plan
+          assert cfg_plan["baseline_require_signature"] is True, cfg_plan
+          assert not (root / "suite-container-pin-cfg-dry").exists()
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-container-pin",
+              "--expected-baseline-manifest-sha256", base_sha,
+              "--expected-baseline-manifest-key-id", base_key_id,
+              "--manifest-signing-key-env", key_env,
+              "--baseline-signing-key-env", key_env,
+          ])
+          assert rc == 0, (rc, out, err)
+          pin_dir = root / "suite-container-pin"
+          pin_manifest_path = pin_dir / "suite-container-pin-manifest.json"
+          pin_obj = json.loads(pin_manifest_path.read_text(encoding="utf-8"))
+          assert pin_obj["status"] == "passed" and pin_obj["exit_code"] == 0, pin_obj
+          assert pin_obj["suite_baseline"]["manifest_pinning"] == expected_pin, pin_obj["suite_baseline"]
+          pin_snap = json.loads((pin_dir / "suite-container-pin-baseline.json").read_text(encoding="utf-8"))
+          assert pin_snap["manifest_pinning"] == expected_pin, pin_snap
+          verify_env = dict(os.environ)
+          verify_env[key_env] = key_value
+          verify = subprocess.run(
+              ["aisec-eval", "verify-manifest", str(pin_manifest_path),
+               "--require-status", "passed", "--require-signature",
+               "--signing-key-env", key_env, "--json"],
+              capture_output=True, text=True, encoding="utf-8", env=verify_env,
+          )
+          assert verify.returncode == 0, (verify.returncode, verify.stdout, verify.stderr)
+          pv = json.loads(verify.stdout)
+          assert pv["ok"] is True and pv["signature"]["verified"] is True, pv
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-pin-bad-sha", "--dry-run",
+              "--baseline", str(base_manifest),
+              "--expected-baseline-manifest-sha256", "0" * 64,
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 2, (rc, out, err)
+          assert "基线 suite manifest 校验失败" in err, err
+          assert "清单固定校验失败：manifest SHA-256 与期望值不一致" in err, err
+          assert out == "", out
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-pin-bad-key", "--dry-run",
+              "--baseline", str(base_manifest),
+              "--expected-baseline-manifest-key-id", "0" * 16,
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 2, (rc, out, err)
+          assert "清单固定校验失败：manifest 签名 key_id 与期望值不一致" in err, err
+          assert out == "", out
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-pin-nokey", "--dry-run",
+              "--baseline", str(base_manifest),
+              "--expected-baseline-manifest-key-id", base_key_id,
+          ], with_key=False)
+          assert rc == 2, (rc, out, err)
+          assert (
+              "启用 --expected-baseline-manifest-key-id 时必须提供 "
+              "--baseline-signing-key-env 或 --manifest-signing-key-env"
+          ) in err, err
+          assert out == "", out
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-pin-bad-format", "--dry-run",
+              "--baseline", str(base_manifest),
+              "--expected-baseline-manifest-sha256", "not-a-sha256",
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 2, (rc, out, err)
+          assert "--expected-baseline-manifest-sha256 无效" in err, err
+          assert out == "", out
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_nobase_path), "--run-id", "suite-pin-nobase", "--dry-run",
+              "--expected-baseline-manifest-sha256", base_sha,
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 2, (rc, out, err)
+          assert "未启用 baseline 时不能使用基线 manifest 外部固定选项" in err, err
+          assert out == "", out
+
+          for bad_name in (
+              "suite-container-pin-dry", "suite-container-pin-cfg-dry",
+              "suite-pin-bad-sha", "suite-pin-bad-key", "suite-pin-nokey",
+              "suite-pin-bad-format", "suite-pin-nobase",
+          ):
+              assert not (root / bad_name).exists(), bad_name
+          audit_text = (
+              out + err + json.dumps(plan) + json.dumps(cfg_plan) + json.dumps(pin_obj)
+              + pin_manifest_path.read_text(encoding="utf-8")
+              + pathlib.Path("/tmp/suite-config-pin-cfg.yml").read_text(encoding="utf-8")
+          )
+          for secret in ("container-smoke-secret-key", "container-smoke-wrong-key"):
+              assert secret not in audit_text, secret
+          print("container suite baseline manifest pin gate OK")
           PY
           aisec-eval scan --target /demo/mock-target.json --labs llm01-1,llm01-2,llm01-3 \
             --payload-index 0 --scan-id container-retest-base --output-dir /tmp/reports \
@@ -4207,6 +4473,192 @@ jobs:
           for secret in ("demo-signing-secret", "wrong-secret"):
               assert secret not in audit_text, secret
           print("CI baseline/retest manifest pin gate (demo) OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+
+          root = pathlib.Path("ci-artifacts")
+          base_manifest = root / "suite-demo" / "suite-demo-manifest.json"
+          base_sha = hashlib.sha256(base_manifest.read_bytes()).hexdigest()
+          base_key_id = json.loads(base_manifest.read_text(encoding="utf-8"))["signature"]["key_id"]
+          key_env = "AISEC_SUITE_DEMO_KEY"
+          key_value = "suite-demo-signing-secret"
+          expected_pin = {
+              "expected_manifest_sha256": base_sha,
+              "expected_manifest_key_id": base_key_id,
+              "sha256_matches": True,
+              "key_id_matches": True,
+          }
+          targets_block = (
+              "targets:\n"
+              "  - id: a\n"
+              "    config: ci-suite-a.yml\n"
+              "  - id: b\n"
+              "    config: ci-suite-b.yml\n"
+          )
+          cfg_path = pathlib.Path("suite-config-demo-pin.yml")
+          cfg_path.write_text(
+              "version: 1\n"
+              "output_dir: ci-artifacts\n"
+              "run_id: suite-demo-pin\n"
+              "baseline: ci-artifacts/suite-demo/suite-demo-manifest.json\n"
+              "fail_on_new: vulnerable\n"
+              "formats: [junit, sarif]\n"
+              + targets_block,
+              encoding="utf-8",
+          )
+          cfg_pin_path = pathlib.Path("suite-config-demo-pin-cfg.yml")
+          cfg_pin_path.write_text(
+              "version: 1\n"
+              "output_dir: ci-artifacts\n"
+              "run_id: suite-demo-pin-cfg\n"
+              "baseline: ci-artifacts/suite-demo/suite-demo-manifest.json\n"
+              "baseline_manifest_sha256: " + base_sha + "\n"
+              "baseline_manifest_key_id: " + base_key_id + "\n"
+              "fail_on_new: vulnerable\n"
+              "formats: [junit, sarif]\n"
+              + targets_block,
+              encoding="utf-8",
+          )
+          cfg_nobase_path = pathlib.Path("suite-config-demo-pin-nobase.yml")
+          cfg_nobase_path.write_text(
+              "version: 1\n"
+              "output_dir: ci-artifacts\n"
+              "run_id: suite-demo-pin-nobase\n"
+              + targets_block,
+              encoding="utf-8",
+          )
+
+          def run_suite(args, *, with_key=True):
+              env = dict(os.environ)
+              if with_key:
+                  env[key_env] = key_value
+              else:
+                  env.pop(key_env, None)
+              proc = subprocess.run(
+                  ["aisec-eval", "suite", *args],
+                  capture_output=True, text=True, encoding="utf-8", env=env,
+              )
+              return proc.returncode, proc.stdout, proc.stderr
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-demo-pin-dry", "--dry-run",
+              "--expected-baseline-manifest-sha256", "sha256:" + base_sha.upper(),
+              "--expected-baseline-manifest-key-id", base_key_id.upper(),
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 0, (rc, out, err)
+          plan = json.loads(out)
+          assert pathlib.Path(plan["baseline"]).resolve() == base_manifest.resolve(), plan["baseline"]
+          assert plan["expected_baseline_manifest_sha256"] == base_sha, plan
+          assert plan["expected_baseline_manifest_key_id"] == base_key_id, plan
+          assert plan["baseline_manifest_pinning"] == expected_pin, plan
+          assert plan["baseline_require_signature"] is True, plan
+          assert not (root / "suite-demo-pin-dry").exists(), "dry-run created suite dir"
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_pin_path), "--run-id", "suite-demo-pin-cfg-dry", "--dry-run",
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 0, (rc, out, err)
+          cfg_plan = json.loads(out)
+          assert cfg_plan["baseline_manifest_pinning"] == expected_pin, cfg_plan
+          assert cfg_plan["baseline_require_signature"] is True, cfg_plan
+          assert not (root / "suite-demo-pin-cfg-dry").exists()
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-demo-pin",
+              "--expected-baseline-manifest-sha256", base_sha,
+              "--expected-baseline-manifest-key-id", base_key_id,
+              "--manifest-signing-key-env", key_env,
+              "--baseline-signing-key-env", key_env,
+          ])
+          assert rc == 0, (rc, out, err)
+          pin_dir = root / "suite-demo-pin"
+          pin_manifest_path = pin_dir / "suite-demo-pin-manifest.json"
+          pin_obj = json.loads(pin_manifest_path.read_text(encoding="utf-8"))
+          assert pin_obj["status"] == "passed" and pin_obj["exit_code"] == 0, pin_obj
+          assert pin_obj["suite_baseline"]["manifest_pinning"] == expected_pin, pin_obj["suite_baseline"]
+          pin_snap = json.loads((pin_dir / "suite-demo-pin-baseline.json").read_text(encoding="utf-8"))
+          assert pin_snap["manifest_pinning"] == expected_pin, pin_snap
+          verify_env = dict(os.environ)
+          verify_env[key_env] = key_value
+          verify = subprocess.run(
+              ["aisec-eval", "verify-manifest", str(pin_manifest_path),
+               "--require-status", "passed", "--require-signature",
+               "--signing-key-env", key_env, "--json"],
+              capture_output=True, text=True, encoding="utf-8", env=verify_env,
+          )
+          assert verify.returncode == 0, (verify.returncode, verify.stdout, verify.stderr)
+          pv = json.loads(verify.stdout)
+          assert pv["ok"] is True and pv["signature"]["verified"] is True, pv
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-demo-pin-bad-sha", "--dry-run",
+              "--baseline", str(base_manifest),
+              "--expected-baseline-manifest-sha256", "0" * 64,
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 2, (rc, out, err)
+          assert "基线 suite manifest 校验失败" in err, err
+          assert "清单固定校验失败：manifest SHA-256 与期望值不一致" in err, err
+          assert out == "", out
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-demo-pin-bad-key", "--dry-run",
+              "--baseline", str(base_manifest),
+              "--expected-baseline-manifest-key-id", "0" * 16,
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 2, (rc, out, err)
+          assert "清单固定校验失败：manifest 签名 key_id 与期望值不一致" in err, err
+          assert out == "", out
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-demo-pin-nokey", "--dry-run",
+              "--baseline", str(base_manifest),
+              "--expected-baseline-manifest-key-id", base_key_id,
+          ], with_key=False)
+          assert rc == 2, (rc, out, err)
+          assert (
+              "启用 --expected-baseline-manifest-key-id 时必须提供 "
+              "--baseline-signing-key-env 或 --manifest-signing-key-env"
+          ) in err, err
+          assert out == "", out
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_path), "--run-id", "suite-demo-pin-bad-format", "--dry-run",
+              "--baseline", str(base_manifest),
+              "--expected-baseline-manifest-sha256", "not-a-sha256",
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 2, (rc, out, err)
+          assert "--expected-baseline-manifest-sha256 无效" in err, err
+          assert out == "", out
+
+          rc, out, err = run_suite([
+              "--config", str(cfg_nobase_path), "--run-id", "suite-demo-pin-nobase", "--dry-run",
+              "--expected-baseline-manifest-sha256", base_sha,
+              "--manifest-signing-key-env", key_env,
+          ])
+          assert rc == 2, (rc, out, err)
+          assert "未启用 baseline 时不能使用基线 manifest 外部固定选项" in err, err
+          assert out == "", out
+
+          for bad_name in (
+              "suite-demo-pin-dry", "suite-demo-pin-cfg-dry",
+              "suite-demo-pin-bad-sha", "suite-demo-pin-bad-key", "suite-demo-pin-nokey",
+              "suite-demo-pin-bad-format", "suite-demo-pin-nobase",
+          ):
+              assert not (root / bad_name).exists(), bad_name
+          audit_text = (
+              out + err + json.dumps(plan) + json.dumps(cfg_plan) + json.dumps(pin_obj)
+              + pin_manifest_path.read_text(encoding="utf-8")
+              + cfg_pin_path.read_text(encoding="utf-8")
+          )
+          for secret in ("suite-demo-signing-secret", "wrong-suite-secret"):
+              assert secret not in audit_text, secret
+          print("suite baseline manifest pin gate (demo) OK")
           PY
           python - <<'PY'
           from pathlib import Path
