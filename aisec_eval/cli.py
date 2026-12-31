@@ -25,10 +25,13 @@ from .diffing import diff_reports
 from .lineage import (
     DEFAULT_LINEAGE_MAX_DEPTH,
     LINEAGE_MAX_DEPTH_LIMIT,
+    LineagePinError,
     LineageSnapshotPinError,
     LineageSnapshotSigningError,
+    format_expected_lineage_pin,
     normalize_expected_index_key_id,
     normalize_expected_index_sha256,
+    normalize_expected_lineage_pins,
     sign_lineage_snapshot,
     verify_lineage_snapshot,
 )
@@ -931,6 +934,15 @@ def _parse_lineage_options(
     if lineage_root is not None and not lineage_root.is_dir():
         print(f"错误：--lineage-root 不是目录：{lineage_root}", file=sys.stderr)
         return None, 2
+    raw_pins = getattr(args, "expected_lineage_pin", None) or []
+    if raw_pins and not args.check_lineage:
+        print("错误：--expected-lineage-pin 需要同时指定 --check-lineage", file=sys.stderr)
+        return None, 2
+    try:
+        expected_lineage_pins = normalize_expected_lineage_pins(raw_pins)
+    except LineagePinError as exc:
+        print(f"错误：--expected-lineage-pin 无效：{exc}", file=sys.stderr)
+        return None, 2
     lineage_max_depth = (
         args.lineage_max_depth
         if args.lineage_max_depth is not None
@@ -948,8 +960,24 @@ def _parse_lineage_options(
             "lineage_root": lineage_root,
             "require_lineage_signature": bool(args.require_lineage_signature),
             "lineage_max_depth": lineage_max_depth,
+            "expected_lineage_pins": [
+                format_expected_lineage_pin(pin) for pin in expected_lineage_pins
+            ]
+            or None,
         },
         None,
+    )
+
+
+def _lineage_pin_text(lineage: object) -> str:
+    if not isinstance(lineage, dict):
+        return ""
+    pinning = lineage.get("pinning")
+    if not isinstance(pinning, dict):
+        return ""
+    return (
+        f" 来源链固定={pinning.get('matched_sources', 0)}/"
+        f"{pinning.get('checked_sources', 0)}"
     )
 
 
@@ -959,6 +987,17 @@ def _require_lineage_signing_key(
     if args.require_lineage_signature and signing_key is None:
         print(
             "错误：--require-lineage-signature 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+            file=sys.stderr,
+        )
+        return 2
+    raw_pins = getattr(args, "expected_lineage_pin", None) or []
+    try:
+        pins = normalize_expected_lineage_pins(raw_pins)
+    except LineagePinError:
+        pins = []
+    if any(pin.get("key_id") for pin in pins) and signing_key is None:
+        print(
+            "错误：--expected-lineage-pin 含 key_id 时需要同时通过 --signing-key-env 指定签名密钥环境变量",
             file=sys.stderr,
         )
         return 2
@@ -1037,6 +1076,7 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
         if isinstance(lineage, dict):
             lineage_text = (
                 f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
+                f"{_lineage_pin_text(lineage)}"
             )
         pin_text = ""
         manifest_pinning = report.get("manifest_pinning")
@@ -1276,6 +1316,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         if isinstance(lineage, dict):
             lineage_text = (
                 f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
+                f"{_lineage_pin_text(lineage)}"
             )
         snapshot = report.get("lineage_snapshot")
         snapshot_text = ""
@@ -1410,6 +1451,7 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         if isinstance(lineage, dict):
             lineage_text = (
                 f" 来源链={lineage.get('verified', 0)}/{lineage.get('checked', 0)}"
+                f"{_lineage_pin_text(lineage)}"
             )
         pin_text = ""
         manifest_pinning = report.get("manifest_pinning")
@@ -1721,6 +1763,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="关闭配置中的 require_lineage_signature")
     cp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
                     help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
+    cp.add_argument("--expected-lineage-pin", action="append", default=None, metavar="PIN",
+                    help="配合 --check-lineage：外部固定一个来源清单祖先（格式 SHA256 或 SHA256:KEYID，可重复；必须覆盖全部祖先且每个固定值都被使用，key_id 固定需提供验签密钥）")
     cp.add_argument("--waivers", help="YAML/JSON 豁免文件；已登记漏洞保留在报告中但不再触发门禁，过期即失败")
     cp.add_argument("--fail-on-new", choices=["vulnerable", "any", "never"], default="vulnerable")
     cp.add_argument("--fail-on", choices=["vulnerable", "error", "never"], default="vulnerable")
@@ -1826,6 +1870,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="配合 --check-lineage：要求每个外部来源清单都带有有效签名（HMAC-SHA256 或 Ed25519）")
     mp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
                     help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
+    mp.add_argument("--expected-lineage-pin", action="append", default=None, metavar="PIN",
+                    help="配合 --check-lineage：外部固定一个来源清单祖先（格式 SHA256 或 SHA256:KEYID，可重复；必须覆盖全部祖先且每个固定值都被使用，key_id 固定需提供 --signing-key-env）")
     mp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
     mp.set_defaults(func=cmd_verify_manifest)
 
@@ -1880,6 +1926,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="配合 --check-lineage：要求每个外部来源清单都带有有效签名（HMAC-SHA256 或 Ed25519）（复用 --signing-key-env）")
     bp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
                     help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
+    bp.add_argument("--expected-lineage-pin", action="append", default=None, metavar="PIN",
+                    help="配合 --check-lineage：外部固定一个来源清单祖先（格式 SHA256 或 SHA256:KEYID，可重复；必须覆盖全部祖先且每个固定值都被使用，key_id 固定需提供 --signing-key-env）")
     bp.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES,
                     help=f"解压后内容大小上限字节数（默认 {DEFAULT_MAX_BUNDLE_BYTES}）")
     bp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
@@ -1912,6 +1960,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="配合 --check-lineage：要求每个外部来源清单都带有有效签名（HMAC-SHA256 或 Ed25519）（复用 --signing-key-env）")
     vbp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
                      help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
+    vbp.add_argument("--expected-lineage-pin", action="append", default=None, metavar="PIN",
+                     help="配合 --check-lineage：外部固定一个来源清单祖先（格式 SHA256 或 SHA256:KEYID，可重复；必须覆盖全部祖先且每个固定值都被使用，key_id 固定需提供 --signing-key-env）")
     vbp.add_argument("--extract-lineage", default=None, metavar="DIR",
                      help="配合 --check-lineage：验证通过后把内嵌来源链快照导出到新目录 DIR（需同时使用内嵌快照且不能指定 --lineage-root；该目录可直接作为 --lineage-root 快照根复用）")
     vbp.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES,

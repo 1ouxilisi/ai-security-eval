@@ -293,6 +293,66 @@ class LineageSnapshotPinError(ValueError):
     """Raised when an externally pinned snapshot index value is invalid."""
 
 
+class LineagePinError(ValueError):
+    """Raised when an externally pinned lineage ancestor value is invalid."""
+
+
+def normalize_expected_lineage_pin(value: str) -> dict[str, str | None]:
+    """Validate one ``SHA256[:KEYID]`` lineage ancestor pin.
+
+    The SHA-256 accepts an optional ``sha256:`` prefix and is normalized to
+    lowercase.  The optional key id (after ``:``) must be 16 lowercase hex
+    characters after normalization.
+    """
+    if not isinstance(value, str):
+        raise LineagePinError("expected_lineage_pin 必须是字符串")
+    raw = value.strip()
+    if not raw:
+        raise LineagePinError("来源链固定值不能为空")
+    if raw.lower().startswith("sha256:"):
+        raw = raw[7:].strip()
+    parts = raw.split(":")
+    if len(parts) > 2:
+        raise LineagePinError("来源链固定值格式非法：应为 SHA-256 或 SHA-256:KEYID")
+    sha = parts[0].strip().lower()
+    if not _SHA256_RE.match(sha):
+        raise LineagePinError("来源链固定值中的 SHA-256 必须是 64 位十六进制字符串")
+    key_id: str | None = None
+    if len(parts) == 2:
+        key_id = parts[1].strip().lower()
+        if not _SNAPSHOT_KEY_ID_RE.match(key_id):
+            raise LineagePinError("来源链固定值中的 key_id 必须是 16 位十六进制字符串")
+    return {"manifest_sha256": sha, "key_id": key_id}
+
+
+def normalize_expected_lineage_pins(
+    values: list[str] | tuple[str, ...] | None,
+) -> list[dict[str, str | None]]:
+    """Validate and normalize a list of lineage ancestor pins."""
+    if values is None:
+        return []
+    if isinstance(values, str) or not isinstance(values, (list, tuple)):
+        raise LineagePinError("expected_lineage_pins 必须是字符串列表")
+    pins: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    for raw in values:
+        pin = normalize_expected_lineage_pin(raw)  # type: ignore[arg-type]
+        digest = pin["manifest_sha256"]
+        assert digest is not None
+        if digest in seen:
+            raise LineagePinError(f"来源链固定值重复：{digest}")
+        seen.add(digest)
+        pins.append(pin)
+    return pins
+
+
+def format_expected_lineage_pin(pin: dict[str, str | None]) -> str:
+    """Render a normalized lineage pin back to its canonical CLI string."""
+    digest = pin["manifest_sha256"]
+    key_id = pin.get("key_id")
+    return f"{digest}:{key_id}" if key_id else str(digest)
+
+
 def normalize_expected_index_sha256(value: str) -> str:
     """Validate and normalize an expected snapshot index SHA-256 digest."""
     if not isinstance(value, str):
@@ -917,6 +977,7 @@ def new_lineage_context(
     max_depth: int,
     *,
     source_index: dict[str, Path] | None = None,
+    expected_lineage_pins: list[dict[str, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Create the mutable state shared by one verification invocation.
 
@@ -928,7 +989,12 @@ def new_lineage_context(
     directory is loaded as an offline snapshot root with the same indexed-only
     resolution semantics; a plain directory without the index keeps legacy
     relative/basename probing.
+
+    ``expected_lineage_pins`` is a normalized list from
+    :func:`normalize_expected_lineage_pins`; when non-empty every followed
+    ancestor manifest must match one pin and every pin must be used.
     """
+    pins = list(expected_lineage_pins or [])
     ctx: dict[str, Any] = {
         "root": root,
         "root_display": str(root) if root is not None else None,
@@ -940,7 +1006,24 @@ def new_lineage_context(
         "source_index": dict(source_index) if source_index is not None else None,
         "source_index_kind": "bundle" if source_index is not None else None,
         "root_snapshot": False,
+        "lineage_pin_states": None,
+        "lineage_pin_errors": [],
+        "lineage_pinning_finalized": False,
     }
+    if pins:
+        ctx["lineage_pin_states"] = [
+            {
+                "expected_manifest_sha256": pin["manifest_sha256"],
+                "expected_key_id": pin["key_id"],
+                "matched": False,
+                "locations": [],
+                "actual_key_id": None,
+                "sha256_matches": False,
+                "key_id_matches": None,
+                "errors": [],
+            }
+            for pin in pins
+        ]
     if root is not None and source_index is None:
         present, root_index, snapshot_errors = load_lineage_root_snapshot(root)
         if present:
@@ -952,8 +1035,82 @@ def new_lineage_context(
     return ctx
 
 
+def _finalize_lineage_pinning(ctx: dict[str, Any]) -> None:
+    """Record unused pins and pin states that never completed verification."""
+    states = ctx.get("lineage_pin_states")
+    if states is None or ctx.get("lineage_pinning_finalized"):
+        return
+    ctx["lineage_pinning_finalized"] = True
+    for state in states:
+        if state.get("matched"):
+            continue
+        if state.get("sha256_matches"):
+            if not state.get("errors"):
+                message = "来源清单固定校验未完成（来源清单校验失败）"
+                state["errors"].append(message)
+                ctx["lineage_pin_errors"].append(message)
+            continue
+        message = (
+            "来源链固定值未匹配任何来源清单"
+            f"（manifest_sha256={state['expected_manifest_sha256']}）"
+        )
+        state["errors"].append(message)
+        full = f"来源链固定失败：{message}"
+        if full not in ctx["lineage_pin_errors"]:
+            ctx["lineage_pin_errors"].append(full)
+        if full not in ctx["errors"]:
+            ctx["errors"].append(full)
+
+
+def _lineage_pinning_report(ctx: dict[str, Any]) -> dict[str, Any]:
+    states = ctx.get("lineage_pin_states") or []
+    matched_locations = {
+        location
+        for state in states
+        if state.get("matched")
+        for location in state.get("locations", [])
+    }
+    unmatched_sources: list[dict[str, Any]] = []
+    matched_sources = 0
+    for entry in ctx.get("sources", []):
+        if not isinstance(entry, dict):
+            continue
+        location = entry.get("location")
+        if location in matched_locations:
+            matched_sources += 1
+        else:
+            unmatched_sources.append(
+                {
+                    "location": location,
+                    "actual_manifest_sha256": entry.get("actual_manifest_sha256"),
+                }
+            )
+    pins = [
+        {
+            "expected_manifest_sha256": state["expected_manifest_sha256"],
+            "expected_key_id": state["expected_key_id"],
+            "matched": bool(state["matched"]),
+            "locations": list(state["locations"]),
+            "actual_key_id": state["actual_key_id"],
+            "sha256_matches": bool(state["sha256_matches"]),
+            "key_id_matches": state["key_id_matches"],
+            "errors": list(state["errors"]),
+        }
+        for state in states
+    ]
+    return {
+        "enabled": True,
+        "pins": pins,
+        "checked_sources": len(ctx.get("sources", [])),
+        "matched_sources": matched_sources,
+        "unmatched_sources": unmatched_sources,
+        "errors": list(ctx.get("lineage_pin_errors", [])),
+    }
+
+
 def lineage_report(ctx: dict[str, Any]) -> dict[str, Any]:
     """Return the JSON-serializable lineage section for the root report."""
+    _finalize_lineage_pinning(ctx)
     sources = ctx["sources"]
     report = {
         "enabled": True,
@@ -966,6 +1123,8 @@ def lineage_report(ctx: dict[str, Any]) -> dict[str, Any]:
     }
     if ctx.get("root_snapshot") is True:
         report["root_snapshot"] = True
+    if ctx.get("lineage_pin_states") is not None:
+        report["pinning"] = _lineage_pinning_report(ctx)
     return report
 
 
@@ -1211,6 +1370,28 @@ def _check_source(
         )
         return
 
+    pin_states = ctx.get("lineage_pin_states")
+    pin_state: dict[str, Any] | None = None
+    if pin_states is not None:
+        pin_state = next(
+            (
+                state
+                for state in pin_states
+                if state["expected_manifest_sha256"] == actual_sha
+            ),
+            None,
+        )
+        if pin_state is None:
+            message = f"来源清单未被外部固定（manifest_sha256={actual_sha}）"
+            entry_errors.append(message)
+            full = f"{location}：{message}"
+            if full not in ctx["lineage_pin_errors"]:
+                ctx["lineage_pin_errors"].append(full)
+        else:
+            pin_state["sha256_matches"] = True
+            if location not in pin_state["locations"]:
+                pin_state["locations"].append(location)
+
     stack_key = (str(resolved), expected_sha)
     if stack_key in ctx["stack"]:
         _record_entry(
@@ -1252,6 +1433,59 @@ def _check_source(
     entry["manifest_type"] = nested.get("manifest_type")
     entry["run_id"] = nested.get("run_id")
     entry["status"] = nested.get("status")
+
+    if pin_states is not None and pin_state is not None:
+        sig_info = nested.get("signature")
+        sig_info = sig_info if isinstance(sig_info, dict) else {}
+        actual_key = sig_info.get("key_id")
+        expected_key = pin_state["expected_key_id"]
+        if isinstance(actual_key, str) and actual_key.strip():
+            pin_state["actual_key_id"] = actual_key.strip()
+        if expected_key is None:
+            pin_state["matched"] = True
+        else:
+            key_message: str | None = None
+            if not sig_info.get("present"):
+                pin_state["key_id_matches"] = False
+                key_message = (
+                    "来源清单缺少签名，无法匹配固定的 key_id"
+                    f"（期望 {expected_key}）"
+                )
+            elif not isinstance(actual_key, str) or not actual_key.strip():
+                pin_state["key_id_matches"] = False
+                key_message = (
+                    "来源清单签名缺少可比较的 key_id"
+                    f"（期望 {expected_key}）"
+                )
+            elif sig_info.get("verified") is not True:
+                pin_state["key_id_matches"] = False
+                if sig_info.get("verified") is None:
+                    key_message = (
+                        "来源清单签名未验证，无法匹配固定的 key_id"
+                        f"（期望 {expected_key}）"
+                    )
+                else:
+                    key_message = (
+                        "来源清单签名校验失败，无法匹配固定的 key_id"
+                        f"（期望 {expected_key}）"
+                    )
+            elif actual_key.strip().lower() != expected_key:
+                pin_state["key_id_matches"] = False
+                key_message = (
+                    "来源清单签名 key_id 与固定值不一致"
+                    f"（期望 {expected_key}，实际 {actual_key.strip().lower()}）"
+                )
+            else:
+                pin_state["key_id_matches"] = True
+                pin_state["matched"] = True
+                pin_state["actual_key_id"] = actual_key.strip().lower()
+            if key_message is not None:
+                entry_errors.append(key_message)
+                if key_message not in pin_state["errors"]:
+                    pin_state["errors"].append(key_message)
+                full = f"{location}：{key_message}"
+                if full not in ctx["lineage_pin_errors"]:
+                    ctx["lineage_pin_errors"].append(full)
 
     if nested.get("manifest_type") != "ci":
         entry_errors.append(

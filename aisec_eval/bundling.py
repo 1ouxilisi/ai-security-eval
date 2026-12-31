@@ -31,7 +31,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .atomic import atomic_write_stream
-from .lineage import DEFAULT_LINEAGE_MAX_DEPTH, LINEAGE_MAX_DEPTH_LIMIT
+from .lineage import (
+    DEFAULT_LINEAGE_MAX_DEPTH,
+    LINEAGE_MAX_DEPTH_LIMIT,
+    normalize_expected_lineage_pins,
+)
 from .verification import (
     normalize_expected_manifest_key_id,
     normalize_expected_manifest_sha256,
@@ -363,6 +367,7 @@ def create_bundle(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    expected_lineage_pins: list[str] | tuple[str, ...] | None = None,
     max_uncompressed_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
     max_entries: int = DEFAULT_MAX_BUNDLE_ENTRIES,
 ) -> dict[str, Any]:
@@ -386,6 +391,9 @@ def create_bundle(
         raise BundleError("max_uncompressed_bytes 必须是正整数")
     if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
         raise BundleError("max_entries 必须是正整数")
+    normalized_lineage_pins = normalize_expected_lineage_pins(expected_lineage_pins)
+    if normalized_lineage_pins and not check_lineage:
+        raise BundleError("expected_lineage_pins 需要同时启用 check_lineage")
     lineage_root = _validate_lineage_options(
         check_lineage=bool(check_lineage),
         lineage_root=lineage_root,
@@ -406,6 +414,7 @@ def create_bundle(
         lineage_root=lineage_root,
         require_lineage_signature=bool(require_lineage_signature),
         lineage_max_depth=int(lineage_max_depth),
+        expected_lineage_pins=expected_lineage_pins,
     )
     if not manifest_report["ok"]:
         return _failed_creation_report(manifest_report, [])
@@ -846,6 +855,7 @@ def verify_bundle(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    expected_lineage_pins: list[str] | tuple[str, ...] | None = None,
     extract_lineage: str | Path | None = None,
     max_uncompressed_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
     max_entries: int = DEFAULT_MAX_BUNDLE_ENTRIES,
@@ -881,6 +891,9 @@ def verify_bundle(
         raise ValueError("max_uncompressed_bytes 必须是正整数")
     if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
         raise ValueError("max_entries 必须是正整数")
+    normalized_lineage_pins = normalize_expected_lineage_pins(expected_lineage_pins)
+    if normalized_lineage_pins and not check_lineage:
+        raise BundleError("expected_lineage_pins 需要同时启用 check_lineage")
     lineage_root = _validate_lineage_options(
         check_lineage=bool(check_lineage),
         lineage_root=lineage_root,
@@ -1047,6 +1060,7 @@ def verify_bundle(
                 lineage_root=lineage_root,
                 require_lineage_signature=bool(require_lineage_signature),
                 lineage_max_depth=int(lineage_max_depth),
+                expected_lineage_pins=expected_lineage_pins,
                 _lineage_source_index=snapshot_index if use_embedded else None,
             )
             archive_names = {info.filename for info in infos}

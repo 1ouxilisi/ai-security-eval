@@ -9,7 +9,12 @@ from urllib.parse import urlparse
 
 import yaml
 
-from .lineage import LINEAGE_MAX_DEPTH_LIMIT
+from .lineage import (
+    LINEAGE_MAX_DEPTH_LIMIT,
+    LineagePinError,
+    format_expected_lineage_pin,
+    normalize_expected_lineage_pins,
+)
 from .models import MAX_REPEAT
 from .retesting import RetestError, parse_retest_verdicts
 from .verification import (
@@ -43,7 +48,7 @@ ALLOWED_KEYS = (
     STRING_KEYS | BOOL_KEYS | {
         "version", "labs", "formats", "defense_level", "workers",
         "retries", "timeout", "rate_limit", "repeat", "max_flaky",
-        "lineage_max_depth",
+        "lineage_max_depth", "expected_lineage_pins",
     }
 )
 SECRET_KEY_FRAGMENTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "credential")
@@ -264,6 +269,16 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
                 except ManifestPinError as exc:
                     raise CIConfigError(f"{key} 无效：{exc}") from exc
             values[key] = text
+        elif key == "expected_lineage_pins":
+            if not isinstance(value, list) or not value:
+                raise CIConfigError("expected_lineage_pins 必须是非空字符串列表")
+            try:
+                normalized_pins = normalize_expected_lineage_pins(value)
+            except LineagePinError as exc:
+                raise CIConfigError(f"expected_lineage_pins 无效：{exc}") from exc
+            values[key] = [
+                format_expected_lineage_pin(pin) for pin in normalized_pins
+            ]
         elif key == "labs":
             values[key] = _validate_labs(value)
         elif key == "formats":
@@ -370,6 +385,17 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
         raise CIConfigError(
             "lineage_max_depth 需要同时设置 check_lineage: true"
         )
+    if values.get("expected_lineage_pins") and values.get("check_lineage") is not True:
+        raise CIConfigError(
+            "expected_lineage_pins 需要同时设置 check_lineage: true"
+        )
+    if values.get("expected_lineage_pins") and not (
+        values.get("baseline_manifest") or values.get("retest_from_manifest")
+    ):
+        raise CIConfigError(
+            "expected_lineage_pins 需要同时设置 baseline_manifest 或 "
+            "retest_from_manifest"
+        )
 
     return {"file": str(p.resolve()), "version": version, "values": values}
 
@@ -425,6 +451,8 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
     for key, flag in option_map.items():
         if key in values:
             argv += [flag, str(values[key])]
+    for pin in values.get("expected_lineage_pins") or []:
+        argv += ["--expected-lineage-pin", str(pin)]
 
     # Positive defaults are True; only emit the negative switch when configured false.
     if values.get("redact_evidence") is False:
@@ -529,6 +557,7 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         "--lineage-root",
         "--require-lineage-signature",
         "--lineage-max-depth",
+        "--expected-lineage-pin",
     }
     # CLI switches the baseline/retest source: drop the conflicting config
     # source so the user does not have to edit the config file just to
@@ -558,4 +587,6 @@ def apply_ci_config(argv: list[str]) -> list[str]:
         )
     if _has_flag(user_args, "--no-check-lineage"):
         injected = _strip_option(injected, lineage_series)
+    if _has_flag(user_args, "--expected-lineage-pin"):
+        injected = _strip_option(injected, {"--expected-lineage-pin"})
     return args[:sub_idx + 1] + injected + user_args

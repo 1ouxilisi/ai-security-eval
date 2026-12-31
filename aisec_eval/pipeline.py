@@ -22,7 +22,12 @@ from .cli import CI_NUMERIC_CHECKS, _numeric_arg_errors, _parse_csv, main as cli
 from .diffing import diff_reports, record_key, validate_baseline_identity
 from .engine import build_tasks
 from .keys import KeyMaterialError, validate_signing_key_material
-from .lineage import DEFAULT_LINEAGE_MAX_DEPTH, LINEAGE_MAX_DEPTH_LIMIT
+from .lineage import (
+    DEFAULT_LINEAGE_MAX_DEPTH,
+    LINEAGE_MAX_DEPTH_LIMIT,
+    LineagePinError,
+    normalize_expected_lineage_pins,
+)
 from .merging import expected_payload_keys
 from .locking import RunLock, RunLockError
 from .models import EvalRecord, MAX_REPEAT, ScanReport, local_now
@@ -267,6 +272,12 @@ def run_ci(args: Any) -> int:
     lineage_root = getattr(args, "lineage_root", None)
     require_lineage_signature = bool(getattr(args, "require_lineage_signature", None))
     lineage_max_depth_arg = getattr(args, "lineage_max_depth", None)
+    lineage_pin_args = list(getattr(args, "expected_lineage_pin", None) or [])
+    normalized_lineage_pins: list[dict[str, str | None]] = []
+    try:
+        normalized_lineage_pins = normalize_expected_lineage_pins(lineage_pin_args)
+    except LineagePinError as exc:
+        numeric_errors.append(f"--expected-lineage-pin 无效：{exc}")
     retest_verdicts: tuple[str, ...] | None = None
     if retest_raw is not None and not (retest_from or retest_from_manifest):
         numeric_errors.append(
@@ -378,6 +389,10 @@ def run_ci(args: Any) -> int:
             numeric_errors.append(
                 "--lineage-max-depth 需要同时指定 --check-lineage"
             )
+        if lineage_pin_args:
+            numeric_errors.append(
+                "--expected-lineage-pin 需要同时指定 --check-lineage"
+            )
     else:
         if not (baseline_manifest_arg or retest_from_manifest):
             numeric_errors.append(
@@ -400,6 +415,23 @@ def run_ci(args: Any) -> int:
             ):
                 numeric_errors.append(
                     "--require-lineage-signature 配合 --retest-from-manifest 需要 "
+                    "--retest-signing-key-env 或 --manifest-signing-key-env "
+                    "指定密钥环境变量"
+                )
+        if any(pin.get("key_id") for pin in normalized_lineage_pins):
+            if baseline_manifest_arg and not (
+                baseline_key_env or manifest_signing_key_env
+            ):
+                numeric_errors.append(
+                    "--expected-lineage-pin 含 key_id 且配合 --baseline-manifest 需要 "
+                    "--baseline-signing-key-env 或 --manifest-signing-key-env "
+                    "指定密钥环境变量"
+                )
+            if retest_from_manifest and not (
+                retest_key_env or manifest_signing_key_env
+            ):
+                numeric_errors.append(
+                    "--expected-lineage-pin 含 key_id 且配合 --retest-from-manifest 需要 "
                     "--retest-signing-key-env 或 --manifest-signing-key-env "
                     "指定密钥环境变量"
                 )
@@ -512,6 +544,7 @@ def run_ci(args: Any) -> int:
                     lineage_max_depth=lineage_max_depth,
                     expected_manifest_sha256=retest_pin_sha,
                     expected_manifest_key_id=retest_pin_key,
+                    expected_lineage_pins=lineage_pin_args,
                 )
             all_labs = load_catalog(args.catalog)
             full_tasks = build_tasks(all_labs, payload_index=0, all_payloads=True)
@@ -617,6 +650,7 @@ def run_ci(args: Any) -> int:
                 lineage_max_depth=lineage_max_depth,
                 expected_manifest_sha256=baseline_pin_sha,
                 expected_manifest_key_id=baseline_pin_key,
+                expected_lineage_pins=lineage_pin_args,
             )
             baseline_identity = validate_baseline_identity(baseline_report, expected_identity)
         except (CIBaselineError, ValueError, CatalogError) as exc:

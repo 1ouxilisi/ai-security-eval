@@ -31,9 +31,11 @@ from .keys import (
 )
 from .lineage import (
     DEFAULT_LINEAGE_MAX_DEPTH,
+    LineagePinError,
     check_manifest_lineage,
     lineage_report,
     new_lineage_context,
+    normalize_expected_lineage_pins,
 )
 
 MANIFEST_SCHEMA_VERSION = "1.0"
@@ -668,6 +670,7 @@ def verify_manifest(
     lineage_root: str | Path | None = None,
     require_lineage_signature: bool = False,
     lineage_max_depth: int = DEFAULT_LINEAGE_MAX_DEPTH,
+    expected_lineage_pins: list[str] | tuple[str, ...] | None = None,
     _lineage_ctx: dict[str, Any] | None = None,
     _lineage_depth: int = 0,
     _lineage_location_prefix: str = "",
@@ -690,6 +693,14 @@ def verify_manifest(
     manifests referenced by ``baseline_manifest`` / ``retest_manifest`` (and
     nested target manifests inside suite manifests), recursively validating
     their hashes, artifacts, provenance fields and signatures.
+
+    ``expected_lineage_pins`` accepts repeatable ``SHA256[:KEYID]`` strings
+    (also via a ``sha256:`` prefix).  When provided, every recursively followed
+    ancestor manifest must match one pin by exact file SHA-256, every pin must
+    be used at least once, and a pin carrying ``KEYID`` additionally requires
+    that source manifest's signature to verify and match that key id.  This
+    recursively extends external pinning beyond the root manifest; it requires
+    ``check_lineage=True`` and cannot be combined with ``_lineage_ctx``.
     """
     manifest_path = Path(manifest_path)
     manifest_dir = manifest_path.resolve().parent
@@ -706,6 +717,13 @@ def verify_manifest(
         else normalize_expected_manifest_key_id(expected_manifest_key_id)
     )
     effective_require_signature = bool(require_signature or pinned_key_id is not None)
+    normalized_lineage_pins = normalize_expected_lineage_pins(expected_lineage_pins)
+    if normalized_lineage_pins and not check_lineage:
+        raise LineagePinError("expected_lineage_pins 需要同时启用 check_lineage")
+    if normalized_lineage_pins and _lineage_ctx is not None:
+        raise LineagePinError(
+            "expected_lineage_pins 只能在根清单校验入口指定一次"
+        )
 
     lineage_ctx = _lineage_ctx
     lineage_owner = False
@@ -715,6 +733,7 @@ def verify_manifest(
             ctx_root,
             int(lineage_max_depth),
             source_index=_lineage_source_index,
+            expected_lineage_pins=normalized_lineage_pins or None,
         )
         lineage_owner = True
     lineage_local_err_start = len(lineage_ctx["errors"]) if lineage_ctx is not None else 0

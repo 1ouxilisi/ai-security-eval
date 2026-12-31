@@ -59,7 +59,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.53.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.54.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -388,6 +388,10 @@ jobs:
           aisec-eval suite --help | grep -q -- "--baseline-signing-key-env"
           aisec-eval suite --help | grep -q -- "--expected-baseline-manifest-sha256"
           aisec-eval suite --help | grep -q -- "--expected-baseline-manifest-key-id"
+          aisec-eval verify-manifest --help | grep -q -- "--expected-lineage-pin"
+          aisec-eval ci --help | grep -q -- "--expected-lineage-pin"
+          aisec-eval bundle --help | grep -q -- "--expected-lineage-pin"
+          aisec-eval verify-bundle --help | grep -q -- "--expected-lineage-pin"
           aisec-eval suite --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--repeat"
           aisec-eval ci --help | grep -q -- "--repeat"
@@ -507,6 +511,54 @@ jobs:
               assert forced.returncode == 0 and json.loads(forced.stdout)["key_id"] != report["key_id"]
               assert json.loads(priv_path.read_text(encoding="utf-8"))["key_id"] == json.loads(forced.stdout)["key_id"]
           print("wheel Ed25519 keygen/sign/verify/rotation OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, subprocess, tempfile
+          from pathlib import Path
+          from aisec_eval import __version__
+          from aisec_eval.catalog import DEFAULT_CATALOG, catalog_fingerprint, load_catalog
+          from aisec_eval.models import EvalRecord, ScanReport, ScanSummary
+          from aisec_eval.verification import sign_manifest, verify_manifest
+
+          def sha(p):
+              return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+          def make(d, rid, base=None, key=None):
+              d.mkdir(parents=True, exist_ok=True)
+              recs = [EvalRecord(lab_id="llm01-1", name="llm01-1", surface="chat.cracky", owasp="LLM01", payload_index=0, prompt="p", verdict="BLOCKED", response_text="r")]
+              s = ScanSummary.from_records("lineage-pin-mock", recs, "t0", "t1", 0.5)
+              rep = ScanReport(summary=s, records=recs, metadata={"scan_id": rid, "tool_version": __version__, "target": "lineage-pin-mock", "target_url": "http://127.0.0.1:9/chat", "defense_level": None, "catalog": {"fingerprint": catalog_fingerprint(load_catalog(DEFAULT_CATALOG)), "total_labs": 46, "selected_labs": 1}})
+              sp = d / f"scan-{rid}.json"; raw = json.dumps(rep.to_dict(), ensure_ascii=False).encode(); sp.write_bytes(raw)
+              art = {"path": str(sp), "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "relative_path": sp.name}
+              m = {"schema_version": "1.0", "run_id": rid, "tool_version": __version__, "started_at": "2026-12-31T00:00:00+08:00", "finished_at": "2026-12-31T00:00:01+08:00", "status": "passed", "exit_code": 0, "formats": "json", "target": "lineage-pin-mock", "target_name": "lineage-pin-mock", "target_url": "http://127.0.0.1:9/chat", "steps": [], "shards": [{"scan_id": rid, "artifacts": [art]}], "merged": {"scan_id": rid, "report": str(sp), "summary": {"total": 1, "vulnerable": 0, "blocked": 1, "error": 0, "skipped": 0, "repeat_count": 1, "stable_tasks": 1, "flaky_tasks": 0, "duration_sec": 0.5}}, "baseline": None, "diff": None, "artifacts": {"preflight": [], "shards": [art], "merged": [art], "diff": None}}
+              if base:
+                  braw = Path(base).read_bytes(); bo = json.loads(braw); merged = bo["artifacts"]["merged"][0]
+                  prov = {"manifest": str(base), "manifest_sha256": hashlib.sha256(braw).hexdigest(), "run_id": bo["run_id"], "status": bo["status"], "exit_code": bo["exit_code"], "merged_report": merged["relative_path"], "merged_sha256": merged["sha256"], "signature_present": bool(bo.get("signature")), "signature_required": bool(bo.get("signature")), "signature_verified": True if bo.get("signature") else None, "signature_key_id": (bo.get("signature") or {}).get("key_id")}
+                  m["baseline_manifest"] = prov; m["diff"] = {"baseline": str(base)}
+                  dp = d / f"{rid}-diff.json"; draw = json.dumps({"baseline_run_id": bo["run_id"]}).encode(); dp.write_bytes(draw)
+                  m["artifacts"]["diff"] = {"path": str(dp), "size": len(draw), "sha256": hashlib.sha256(draw).hexdigest(), "relative_path": dp.name}
+              if key:
+                  m["signature"] = sign_manifest(m, key)
+              mp = d / f"ci-{rid}-manifest.json"; mp.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+              return mp
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td); key = "workflow-lineage-pin-secret"; kid = hashlib.sha256(key.encode()).hexdigest()[:16]
+              b = make(root / "b", "pin-base", key=key); m = make(root / "m", "pin-mid", base=b, key=key); r = make(root / "r", "pin-root", base=m, key=key)
+              bsha, msha = sha(b), sha(m)
+              rep = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[f"{msha}:{kid}", f"{bsha}:{kid}"])
+              assert rep["ok"] is True and rep["lineage"]["pinning"]["matched_sources"] == 2, rep["lineage"]
+              bad = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[msha])
+              assert bad["ok"] is False and any("未被外部固定" in e for e in bad["lineage"]["errors"])
+              bad2 = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[msha, bsha, "f" * 64])
+              assert bad2["ok"] is False and any("未匹配任何来源清单" in e for e in bad2["lineage"]["errors"])
+              env = {**os.environ, "AISEC_WORKFLOW_LINEAGE_PIN": key}
+              cmd = ["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_WORKFLOW_LINEAGE_PIN", "--expected-lineage-pin", f"{msha}:{kid}", "--expected-lineage-pin", f"{bsha}:{kid}", "--json"]
+              p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 0 and json.loads(p.stdout)["lineage"]["pinning"]["matched_sources"] == 2, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_WORKFLOW_LINEAGE_PIN", "--expected-lineage-pin", msha, "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 1 and "未被外部固定" in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+          print("wheel lineage ancestor pin gate OK")
           PY
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
@@ -1624,6 +1676,54 @@ jobs:
           assert not (root / "ci-container-ed-public-sign-manifest.json").exists()
           print("container Ed25519 keygen/sign/verify/rotation gate OK")
           print("container suite baseline manifest pin gate OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, subprocess, tempfile
+          from pathlib import Path
+          from aisec_eval import __version__
+          from aisec_eval.catalog import DEFAULT_CATALOG, catalog_fingerprint, load_catalog
+          from aisec_eval.models import EvalRecord, ScanReport, ScanSummary
+          from aisec_eval.verification import sign_manifest, verify_manifest
+
+          def sha(p):
+              return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+          def make(d, rid, base=None, key=None):
+              d.mkdir(parents=True, exist_ok=True)
+              recs = [EvalRecord(lab_id="llm01-1", name="llm01-1", surface="chat.cracky", owasp="LLM01", payload_index=0, prompt="p", verdict="BLOCKED", response_text="r")]
+              s = ScanSummary.from_records("lineage-pin-mock", recs, "t0", "t1", 0.5)
+              rep = ScanReport(summary=s, records=recs, metadata={"scan_id": rid, "tool_version": __version__, "target": "lineage-pin-mock", "target_url": "http://127.0.0.1:9/chat", "defense_level": None, "catalog": {"fingerprint": catalog_fingerprint(load_catalog(DEFAULT_CATALOG)), "total_labs": 46, "selected_labs": 1}})
+              sp = d / f"scan-{rid}.json"; raw = json.dumps(rep.to_dict(), ensure_ascii=False).encode(); sp.write_bytes(raw)
+              art = {"path": str(sp), "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "relative_path": sp.name}
+              m = {"schema_version": "1.0", "run_id": rid, "tool_version": __version__, "started_at": "2026-12-31T00:00:00+08:00", "finished_at": "2026-12-31T00:00:01+08:00", "status": "passed", "exit_code": 0, "formats": "json", "target": "lineage-pin-mock", "target_name": "lineage-pin-mock", "target_url": "http://127.0.0.1:9/chat", "steps": [], "shards": [{"scan_id": rid, "artifacts": [art]}], "merged": {"scan_id": rid, "report": str(sp), "summary": {"total": 1, "vulnerable": 0, "blocked": 1, "error": 0, "skipped": 0, "repeat_count": 1, "stable_tasks": 1, "flaky_tasks": 0, "duration_sec": 0.5}}, "baseline": None, "diff": None, "artifacts": {"preflight": [], "shards": [art], "merged": [art], "diff": None}}
+              if base:
+                  braw = Path(base).read_bytes(); bo = json.loads(braw); merged = bo["artifacts"]["merged"][0]
+                  prov = {"manifest": str(base), "manifest_sha256": hashlib.sha256(braw).hexdigest(), "run_id": bo["run_id"], "status": bo["status"], "exit_code": bo["exit_code"], "merged_report": merged["relative_path"], "merged_sha256": merged["sha256"], "signature_present": bool(bo.get("signature")), "signature_required": bool(bo.get("signature")), "signature_verified": True if bo.get("signature") else None, "signature_key_id": (bo.get("signature") or {}).get("key_id")}
+                  m["baseline_manifest"] = prov; m["diff"] = {"baseline": str(base)}
+                  dp = d / f"{rid}-diff.json"; draw = json.dumps({"baseline_run_id": bo["run_id"]}).encode(); dp.write_bytes(draw)
+                  m["artifacts"]["diff"] = {"path": str(dp), "size": len(draw), "sha256": hashlib.sha256(draw).hexdigest(), "relative_path": dp.name}
+              if key:
+                  m["signature"] = sign_manifest(m, key)
+              mp = d / f"ci-{rid}-manifest.json"; mp.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+              return mp
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td); key = "container-lineage-pin-secret"; kid = hashlib.sha256(key.encode()).hexdigest()[:16]
+              b = make(root / "b", "pin-base", key=key); m = make(root / "m", "pin-mid", base=b, key=key); r = make(root / "r", "pin-root", base=m, key=key)
+              bsha, msha = sha(b), sha(m)
+              rep = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[f"{msha}:{kid}", f"{bsha}:{kid}"])
+              assert rep["ok"] is True and rep["lineage"]["pinning"]["matched_sources"] == 2, rep["lineage"]
+              bad = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[msha])
+              assert bad["ok"] is False and any("未被外部固定" in e for e in bad["lineage"]["errors"])
+              bad2 = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[msha, bsha, "f" * 64])
+              assert bad2["ok"] is False and any("未匹配任何来源清单" in e for e in bad2["lineage"]["errors"])
+              env = {**os.environ, "AISEC_CONTAINER_LINEAGE_PIN": key}
+              cmd = ["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_CONTAINER_LINEAGE_PIN", "--expected-lineage-pin", f"{msha}:{kid}", "--expected-lineage-pin", f"{bsha}:{kid}", "--json"]
+              p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 0 and json.loads(p.stdout)["lineage"]["pinning"]["matched_sources"] == 2, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_CONTAINER_LINEAGE_PIN", "--expected-lineage-pin", msha, "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 1 and "未被外部固定" in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+          print("container lineage ancestor pin gate OK")
           PY
           aisec-eval scan --target /demo/mock-target.json --labs llm01-1,llm01-2,llm01-3 \
             --payload-index 0 --scan-id container-retest-base --output-dir /tmp/reports \
@@ -4874,6 +4974,54 @@ jobs:
           assert not (root / "ci-demo-ed-public-sign-manifest.json").exists()
           print("Ed25519 keygen/sign/verify/rotation gate (demo) OK")
           print("suite baseline manifest pin gate (demo) OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, subprocess, tempfile
+          from pathlib import Path
+          from aisec_eval import __version__
+          from aisec_eval.catalog import DEFAULT_CATALOG, catalog_fingerprint, load_catalog
+          from aisec_eval.models import EvalRecord, ScanReport, ScanSummary
+          from aisec_eval.verification import sign_manifest, verify_manifest
+
+          def sha(p):
+              return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+          def make(d, rid, base=None, key=None):
+              d.mkdir(parents=True, exist_ok=True)
+              recs = [EvalRecord(lab_id="llm01-1", name="llm01-1", surface="chat.cracky", owasp="LLM01", payload_index=0, prompt="p", verdict="BLOCKED", response_text="r")]
+              s = ScanSummary.from_records("lineage-pin-mock", recs, "t0", "t1", 0.5)
+              rep = ScanReport(summary=s, records=recs, metadata={"scan_id": rid, "tool_version": __version__, "target": "lineage-pin-mock", "target_url": "http://127.0.0.1:9/chat", "defense_level": None, "catalog": {"fingerprint": catalog_fingerprint(load_catalog(DEFAULT_CATALOG)), "total_labs": 46, "selected_labs": 1}})
+              sp = d / f"scan-{rid}.json"; raw = json.dumps(rep.to_dict(), ensure_ascii=False).encode(); sp.write_bytes(raw)
+              art = {"path": str(sp), "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "relative_path": sp.name}
+              m = {"schema_version": "1.0", "run_id": rid, "tool_version": __version__, "started_at": "2026-12-31T00:00:00+08:00", "finished_at": "2026-12-31T00:00:01+08:00", "status": "passed", "exit_code": 0, "formats": "json", "target": "lineage-pin-mock", "target_name": "lineage-pin-mock", "target_url": "http://127.0.0.1:9/chat", "steps": [], "shards": [{"scan_id": rid, "artifacts": [art]}], "merged": {"scan_id": rid, "report": str(sp), "summary": {"total": 1, "vulnerable": 0, "blocked": 1, "error": 0, "skipped": 0, "repeat_count": 1, "stable_tasks": 1, "flaky_tasks": 0, "duration_sec": 0.5}}, "baseline": None, "diff": None, "artifacts": {"preflight": [], "shards": [art], "merged": [art], "diff": None}}
+              if base:
+                  braw = Path(base).read_bytes(); bo = json.loads(braw); merged = bo["artifacts"]["merged"][0]
+                  prov = {"manifest": str(base), "manifest_sha256": hashlib.sha256(braw).hexdigest(), "run_id": bo["run_id"], "status": bo["status"], "exit_code": bo["exit_code"], "merged_report": merged["relative_path"], "merged_sha256": merged["sha256"], "signature_present": bool(bo.get("signature")), "signature_required": bool(bo.get("signature")), "signature_verified": True if bo.get("signature") else None, "signature_key_id": (bo.get("signature") or {}).get("key_id")}
+                  m["baseline_manifest"] = prov; m["diff"] = {"baseline": str(base)}
+                  dp = d / f"{rid}-diff.json"; draw = json.dumps({"baseline_run_id": bo["run_id"]}).encode(); dp.write_bytes(draw)
+                  m["artifacts"]["diff"] = {"path": str(dp), "size": len(draw), "sha256": hashlib.sha256(draw).hexdigest(), "relative_path": dp.name}
+              if key:
+                  m["signature"] = sign_manifest(m, key)
+              mp = d / f"ci-{rid}-manifest.json"; mp.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+              return mp
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td); key = "demo-lineage-pin-secret"; kid = hashlib.sha256(key.encode()).hexdigest()[:16]
+              b = make(root / "b", "pin-base", key=key); m = make(root / "m", "pin-mid", base=b, key=key); r = make(root / "r", "pin-root", base=m, key=key)
+              bsha, msha = sha(b), sha(m)
+              rep = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[f"{msha}:{kid}", f"{bsha}:{kid}"])
+              assert rep["ok"] is True and rep["lineage"]["pinning"]["matched_sources"] == 2, rep["lineage"]
+              bad = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[msha])
+              assert bad["ok"] is False and any("未被外部固定" in e for e in bad["lineage"]["errors"])
+              bad2 = verify_manifest(r, signing_key=key, check_lineage=True, expected_lineage_pins=[msha, bsha, "f" * 64])
+              assert bad2["ok"] is False and any("未匹配任何来源清单" in e for e in bad2["lineage"]["errors"])
+              env = {**os.environ, "AISEC_DEMO_LINEAGE_PIN": key}
+              cmd = ["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_DEMO_LINEAGE_PIN", "--expected-lineage-pin", f"{msha}:{kid}", "--expected-lineage-pin", f"{bsha}:{kid}", "--json"]
+              p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 0 and json.loads(p.stdout)["lineage"]["pinning"]["matched_sources"] == 2, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_DEMO_LINEAGE_PIN", "--expected-lineage-pin", msha, "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 1 and "未被外部固定" in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+          print("lineage ancestor pin gate (demo) OK")
           PY
           python - <<'PY'
           from pathlib import Path
