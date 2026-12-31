@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a reproducible evaluation, verification, or release issue
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please avoid posting secrets, private keys, tokens, or sensitive evaluation data.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Include commands, configuration, and expected versus actual behavior.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Logs, report paths, commit SHA, version, OS, and runtime details.
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Security or release impact
+      description: Explain whether this affects fail-closed behavior, reproducibility, or release readiness.
+    validations:
+      required: false

@@ -1,9 +1,13 @@
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
+env/
 build/
 dist/
 reports/
@@ -11,3 +15,30 @@ reports/
 *.checkpoint.meta.json
 *.run.lock
 .coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+*.hypothesis/
+
+# Local secrets and runtime data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials/
+
+# Generated logs and temp files
+*.log
+*.tmp
+*.bak
+
+# IDE and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
