@@ -713,4 +713,4 @@ def test_revocation_ci_suite_and_config(tmp_path, capsys, monkeypatch):
 
 
 def test_release_055_version():
-    assert __version__ == "0.57.0"
+    assert __version__ == "0.58.0"

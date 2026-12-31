@@ -14,6 +14,7 @@ from .atomic import atomic_write_text
 from .audit_log import (
     AuditLogError,
     append_audit_entry,
+    create_audit_anchor,
     verify_audit_log_file,
 )
 from .bundling import (
@@ -1727,6 +1728,41 @@ def cmd_audit_append(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_anchor(args: argparse.Namespace) -> int:
+    if not args.signing_key_env:
+        print(
+            "错误：audit-anchor 必须通过 --signing-key-env 指定审计锚点签名密钥",
+            file=sys.stderr,
+        )
+        return 2
+    raw_key = os.environ.get(args.signing_key_env)
+    if not raw_key:
+        print(
+            f"错误：环境变量 {args.signing_key_env} 未设置或为空（审计锚点签名密钥）",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        report = create_audit_anchor(
+            args.log,
+            args.output,
+            signing_key=raw_key.encode("utf-8"),
+            anchored_at=args.anchored_at,
+        )
+    except AuditLogError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"已生成审计锚点：条目={report['entries']} head_hash={report['head_hash']} "
+        f"log_size={report['log_size']} key_id={report['signature_key_id']} "
+        f"锚点={report['anchor']} 日志={report['log']}"
+    )
+    return 0
+
+
 def cmd_audit_verify(args: argparse.Namespace) -> int:
     signing_key: bytes | None = None
     if args.signing_key_env:
@@ -1738,6 +1774,16 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
             )
             return 2
         signing_key = raw_key.encode("utf-8")
+    anchor_signing_key: bytes | None = None
+    if args.anchor_signing_key_env:
+        raw_anchor_key = os.environ.get(args.anchor_signing_key_env)
+        if not raw_anchor_key:
+            print(
+                f"错误：环境变量 {args.anchor_signing_key_env} 未设置或为空（审计锚点验证密钥）",
+                file=sys.stderr,
+            )
+            return 2
+        anchor_signing_key = raw_anchor_key.encode("utf-8")
     try:
         report = verify_audit_log_file(
             args.log,
@@ -1746,6 +1792,8 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
             expected_head_sha256=args.expected_head_sha256,
             expected_entries=args.expected_entries,
             expected_head_key_id=args.expected_head_key_id,
+            anchor_path=args.anchor_file,
+            anchor_signing_key=anchor_signing_key,
         )
     except AuditLogError as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -1760,9 +1808,20 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
                 sig_text = f"verified(key_ids={key_ids})"
             else:
                 sig_text = "未校验（未提供验证密钥）"
+            anchor_suffix = ""
+            if isinstance(report.get("anchor"), dict):
+                anchor = report["anchor"]
+                grew = "unknown" if anchor.get("log_grew") is None else str(
+                    anchor["log_grew"]
+                ).lower()
+                anchor_suffix = (
+                    f" 锚点=verified(entries={anchor['anchor_entries']},"
+                    f"current={anchor['current_entries']},grew={grew})"
+                )
             print(
                 f"审计日志校验通过：条目={report['entries']} "
-                f"head_hash={report['head_hash']} 签名={sig_text} 日志={report['log']}"
+                f"head_hash={report['head_hash']} 签名={sig_text}{anchor_suffix} "
+                f"日志={report['log']}"
             )
         return 0
     if args.json:
@@ -1854,7 +1913,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     avp = sub.add_parser(
         "audit-verify",
-        help="校验审计日志的严格 schema、哈希链、签名及可选 head/条目数/末条 key_id 外部固定",
+        help="校验审计日志的严格 schema、哈希链、签名、签名锚点及可选 head/条目数/末条 key_id 外部固定",
     )
     avp.add_argument("log", metavar="LOG", help="审计日志 JSONL 文件路径")
     avp.add_argument("--signing-key-env", default=None, metavar="VAR",
@@ -1867,8 +1926,26 @@ def build_parser() -> argparse.ArgumentParser:
                      help="带外固定的审计日志条目数（>=1），不匹配退出 1")
     avp.add_argument("--expected-head-key-id", default=None, metavar="KEYID",
                      help="带外固定的末条签名 key_id（需同时提供 --signing-key-env 并通过验签）")
+    avp.add_argument("--anchor-file", default=None, metavar="ANCHOR",
+                     help="带外保存的签名审计锚点 JSON（需同时提供 --anchor-signing-key-env；检测截断/重写/替换）")
+    avp.add_argument("--anchor-signing-key-env", default=None, metavar="VAR",
+                     help="审计锚点验证密钥所在环境变量（HMAC secret 或 Ed25519 公钥/逗号分隔多公钥）")
     avp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
     avp.set_defaults(func=cmd_audit_verify)
+
+    aanp = sub.add_parser(
+        "audit-anchor",
+        help="为防篡改审计日志生成带签名的外部锚点文件（固定前缀哈希、条目数、head_hash）",
+    )
+    aanp.add_argument("log", metavar="LOG", help="审计日志 JSONL 文件路径")
+    aanp.add_argument("--output", required=True, metavar="ANCHOR",
+                      help="审计锚点 JSON 输出路径（必须不存在，拒绝覆盖已有锚点）")
+    aanp.add_argument("--anchored-at", default=None, metavar="UTC",
+                      help="锚定时间（UTC 秒级 YYYY-MM-DDTHH:MM:SSZ，默认当前时间）")
+    aanp.add_argument("--signing-key-env", default=None, metavar="VAR",
+                      help="审计锚点签名密钥所在环境变量（HMAC secret 或 Ed25519 私钥 spec，必须提供）")
+    aanp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
+    aanp.set_defaults(func=cmd_audit_anchor)
 
     cp = sub.add_parser("catalog", aliases=["list"], help="查看/筛选实验目录")
     cp.add_argument("--catalog", default=str(DEFAULT_CATALOG))

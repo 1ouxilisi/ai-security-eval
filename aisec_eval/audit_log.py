@@ -16,8 +16,9 @@ optional out-of-band pins on the head hash, entry count and head signer.
 
 This is a local append-only tamper-evident log, not WORM storage, a remote
 immutable ledger or a trusted timestamping service.  Truncation or whole-file
-replacement is detected only when callers pin the head hash / entry count or
-verify signatures with keys the attacker does not hold.
+replacement is detected only when callers pin the head hash / entry count,
+keep a signed anchor file outside the log, or verify signatures with keys the
+attacker does not hold.
 """
 
 from __future__ import annotations
@@ -46,6 +47,8 @@ from .key_policy import unwrap_key_material
 from .locking import RunLock, RunLockError
 
 AUDIT_ENTRY_SCHEMA = "aisec-audit-log-entry/1"
+AUDIT_ANCHOR_SCHEMA = "aisec-audit-anchor/1"
+AUDIT_ANCHOR_MAX_BYTES = 1024 * 1024
 AUDIT_LOG_MAX_BYTES = 64 * 1024 * 1024
 AUDIT_LOG_MAX_ENTRIES = 100000
 AUDIT_LINE_MAX_BYTES = 64 * 1024
@@ -73,6 +76,17 @@ _ENTRY_REQUIRED_KEYS = {
 _ENTRY_OPTIONAL_KEYS = {"artifact", "note"}
 _SIGNATURE_KEYS = {"algorithm", "key_id", "value"}
 _ARTIFACT_KEYS = {"name", "size", "sha256"}
+_ANCHOR_KEYS = {
+    "schema_version",
+    "anchored_at",
+    "entries",
+    "log_size",
+    "prefix_sha256",
+    "head_hash",
+    "first_timestamp",
+    "last_timestamp",
+    "signature",
+}
 
 
 class AuditLogError(ValueError):
@@ -611,6 +625,236 @@ def _append_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+def _read_anchor_file(path: Path) -> bytes:
+    if path.is_symlink():
+        raise AuditLogError(f"审计锚点路径不能是符号链接：{path}")
+    if not path.exists():
+        raise AuditLogError(f"审计锚点文件不存在：{path}")
+    if not path.is_file():
+        raise AuditLogError(f"审计锚点路径不是普通文件：{path}")
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise AuditLogError(f"无法读取审计锚点文件 {path}：{exc}") from exc
+    if size > AUDIT_ANCHOR_MAX_BYTES:
+        raise AuditLogError(
+            f"审计锚点超过大小上限 {AUDIT_ANCHOR_MAX_BYTES} 字节（实际 {size} 字节）"
+        )
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise AuditLogError(f"无法读取审计锚点文件 {path}：{exc}") from exc
+
+
+def _validate_anchor_signature_shape(signature: object) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(signature, dict):
+        return ["审计锚点 signature 必须是对象"]
+    if set(signature) != _SIGNATURE_KEYS:
+        return ["审计锚点 signature 字段集合非法"]
+    algorithm = signature.get("algorithm")
+    if algorithm not in _SIGNATURE_ALGORITHMS:
+        errors.append(f"审计锚点签名算法非法：{algorithm!r}")
+    key_id = signature.get("key_id")
+    if not isinstance(key_id, str) or not _KEY_ID_RE.match(key_id):
+        errors.append("审计锚点 signature.key_id 必须是 16 位小写十六进制字符串")
+    value = signature.get("value")
+    if algorithm == ED25519_SIGNING_ALGORITHM:
+        if not isinstance(value, str) or not _ED25519_SIGNATURE_RE.match(value):
+            errors.append("审计锚点 Ed25519 签名必须是 128 位小写十六进制字符串")
+    elif algorithm == _HMAC_ALGORITHM:
+        if not isinstance(value, str) or not _HMAC_SIGNATURE_RE.match(value):
+            errors.append("审计锚点 HMAC 签名必须是 64 位小写十六进制字符串")
+    return errors
+
+
+def _validate_anchor_document(document: object) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(document, dict):
+        return ["审计锚点必须是 JSON 对象"]
+    keys = set(document)
+    missing = sorted(_ANCHOR_KEYS - keys)
+    if missing:
+        errors.append(f"审计锚点缺少字段：{', '.join(missing)}")
+    unknown = sorted(keys - _ANCHOR_KEYS)
+    if unknown:
+        errors.append(f"审计锚点包含未知字段：{', '.join(unknown)}")
+    if document.get("schema_version") != AUDIT_ANCHOR_SCHEMA:
+        errors.append(
+            f"审计锚点 schema_version 非法：{document.get('schema_version')!r}"
+        )
+    anchored_at = document.get("anchored_at")
+    if not isinstance(anchored_at, str) or not _TIMESTAMP_RE.match(anchored_at):
+        errors.append("审计锚点 anchored_at 必须是 UTC 秒级时间戳")
+    else:
+        try:
+            _parse_utc_timestamp(anchored_at, "anchored_at")
+        except AuditLogError as exc:
+            errors.append(str(exc))
+    entries = document.get("entries")
+    if (
+        isinstance(entries, bool)
+        or not isinstance(entries, int)
+        or entries < 1
+        or entries > AUDIT_LOG_MAX_ENTRIES
+    ):
+        errors.append(
+            f"审计锚点 entries 必须是 1..{AUDIT_LOG_MAX_ENTRIES} 的整数"
+        )
+    log_size = document.get("log_size")
+    if (
+        isinstance(log_size, bool)
+        or not isinstance(log_size, int)
+        or log_size < 1
+        or log_size > AUDIT_LOG_MAX_BYTES
+    ):
+        errors.append(
+            f"审计锚点 log_size 必须是 1..{AUDIT_LOG_MAX_BYTES} 的整数"
+        )
+    for field in ("prefix_sha256", "head_hash"):
+        value = document.get(field)
+        if not isinstance(value, str) or not _SHA256_RE.match(value):
+            errors.append(f"审计锚点 {field} 必须是 64 位小写十六进制字符串")
+    first_timestamp = document.get("first_timestamp")
+    last_timestamp = document.get("last_timestamp")
+    first_ok = isinstance(first_timestamp, str) and bool(
+        _TIMESTAMP_RE.match(first_timestamp)
+    )
+    last_ok = isinstance(last_timestamp, str) and bool(
+        _TIMESTAMP_RE.match(last_timestamp)
+    )
+    if not first_ok:
+        errors.append("审计锚点 first_timestamp 必须是 UTC 秒级时间戳")
+    else:
+        try:
+            _parse_utc_timestamp(first_timestamp, "first_timestamp")
+        except AuditLogError as exc:
+            errors.append(str(exc))
+    if not last_ok:
+        errors.append("审计锚点 last_timestamp 必须是 UTC 秒级时间戳")
+    else:
+        try:
+            _parse_utc_timestamp(last_timestamp, "last_timestamp")
+        except AuditLogError as exc:
+            errors.append(str(exc))
+    if first_ok and last_ok and first_timestamp > last_timestamp:
+        errors.append("审计锚点 last_timestamp 不能早于 first_timestamp")
+    anchored_ok = isinstance(anchored_at, str) and bool(_TIMESTAMP_RE.match(anchored_at))
+    if anchored_ok and last_ok and anchored_at < last_timestamp:
+        errors.append("审计锚点 anchored_at 不能早于 last_timestamp")
+    errors.extend(_validate_anchor_signature_shape(document.get("signature")))
+    return errors
+
+
+def load_audit_anchor_file(
+    anchor_path: str | os.PathLike[str], *, signing_key: bytes | str
+) -> dict[str, Any]:
+    """Load, strictly validate and authenticate a signed audit anchor file."""
+    path = Path(anchor_path)
+    validate_audit_verification_key(signing_key)
+    raw = _read_anchor_file(path)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AuditLogError(f"审计锚点不是合法 UTF-8：{exc}") from exc
+    try:
+        document = json.loads(text, object_pairs_hook=_reject_duplicate_fields)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise AuditLogError(f"审计锚点不是合法 JSON：{exc}") from exc
+    problems = _validate_anchor_document(document)
+    if problems:
+        raise AuditLogError("审计锚点无效：" + problems[0])
+    assert isinstance(document, dict)
+    ok, error = _verify_entry_signature(document, signing_key)
+    if not ok:
+        raise AuditLogError(f"审计锚点签名校验失败：{error or '签名不匹配'}")
+    return {
+        **document,
+        "anchor_file_sha256": hashlib.sha256(raw).hexdigest(),
+        "anchor_file_size": len(raw),
+    }
+
+
+def create_audit_anchor(
+    log_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+    *,
+    signing_key: bytes | str,
+    anchored_at: str | None = None,
+) -> dict[str, Any]:
+    """Create a signed checkpoint anchor for *log_path* outside the log file."""
+    validate_audit_signing_key(signing_key)
+    anchored_text = (
+        _format_utc_timestamp(_parse_utc_timestamp(anchored_at, "anchored_at"))
+        if anchored_at is not None
+        else _now_utc_timestamp()
+    )
+    log = Path(log_path)
+    raw = _read_audit_log_file(log)
+    entries, errors = _parse_audit_log_bytes(raw)
+    if errors:
+        raise AuditLogError("审计日志无效，拒绝生成锚点：" + errors[0])
+    if anchored_text < entries[-1]["timestamp"]:
+        raise AuditLogError(
+            "anchored_at 不能早于审计日志末条 timestamp"
+            f"（{anchored_text} < {entries[-1]['timestamp']}）"
+        )
+    out = Path(output_path)
+    if out.is_symlink():
+        raise AuditLogError(f"审计锚点路径不能是符号链接：{out}")
+    if out.exists():
+        raise AuditLogError(f"审计锚点文件已存在，拒绝覆盖：{out}")
+    if out.parent.exists() and not out.parent.is_dir():
+        raise AuditLogError(f"审计锚点父路径不是目录：{out.parent}")
+    if out.parent.exists() is False:
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise AuditLogError(f"无法创建审计锚点目录 {out.parent}：{exc}") from exc
+    core: dict[str, Any] = {
+        "schema_version": AUDIT_ANCHOR_SCHEMA,
+        "anchored_at": anchored_text,
+        "entries": len(entries),
+        "log_size": len(raw),
+        "prefix_sha256": hashlib.sha256(raw).hexdigest(),
+        "head_hash": entries[-1]["entry_hash"],
+        "first_timestamp": entries[0]["timestamp"],
+        "last_timestamp": entries[-1]["timestamp"],
+    }
+    signature = _sign_entry(core, signing_key)
+    document = {**core, "signature": signature}
+    payload = (
+        json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + "\n"
+    ).encode("utf-8")
+    if len(payload) > AUDIT_ANCHOR_MAX_BYTES:
+        raise AuditLogError(
+            f"审计锚点超过大小上限 {AUDIT_ANCHOR_MAX_BYTES} 字节"
+        )
+    try:
+        atomic_write_bytes(out, payload)
+    except OSError as exc:
+        raise AuditLogError(f"写入审计锚点失败：{exc}") from exc
+    return {
+        "ok": True,
+        "schema_version": AUDIT_ANCHOR_SCHEMA,
+        "log": str(log),
+        "anchor": str(out),
+        "anchor_file_sha256": hashlib.sha256(payload).hexdigest(),
+        "anchor_file_size": len(payload),
+        "anchored_at": anchored_text,
+        "entries": core["entries"],
+        "log_size": core["log_size"],
+        "prefix_sha256": core["prefix_sha256"],
+        "head_hash": core["head_hash"],
+        "first_timestamp": core["first_timestamp"],
+        "last_timestamp": core["last_timestamp"],
+        "signature_algorithm": signature["algorithm"],
+        "signature_key_id": signature["key_id"],
+        "signature_verified": True,
+    }
+
+
 def verify_audit_log_file(
     log_path: str | os.PathLike[str],
     *,
@@ -619,8 +863,10 @@ def verify_audit_log_file(
     expected_head_sha256: str | None = None,
     expected_entries: int | None = None,
     expected_head_key_id: str | None = None,
+    anchor_path: str | os.PathLike[str] | None = None,
+    anchor_signing_key: bytes | str | None = None,
 ) -> dict[str, Any]:
-    """Verify schema, hash chain, signatures and optional external pins."""
+    """Verify schema, hash chain, signatures, anchors and optional external pins."""
     normalized_head = (
         normalize_expected_head_sha256(expected_head_sha256)
         if expected_head_sha256 is not None
@@ -634,6 +880,19 @@ def verify_audit_log_file(
     normalized_head_key = (
         normalize_expected_head_key_id(expected_head_key_id)
         if expected_head_key_id is not None
+        else None
+    )
+    if anchor_path is not None and anchor_signing_key is None:
+        raise AuditLogError(
+            "--anchor-file 需要同时提供 --anchor-signing-key-env"
+        )
+    if anchor_signing_key is not None and anchor_path is None:
+        raise AuditLogError(
+            "--anchor-signing-key-env 需要同时提供 --anchor-file"
+        )
+    anchor_document = (
+        load_audit_anchor_file(anchor_path, signing_key=anchor_signing_key)
+        if anchor_path is not None and anchor_signing_key is not None
         else None
     )
     if require_signature and signing_key is None:
@@ -698,6 +957,63 @@ def verify_audit_log_file(
             "head_key_id_matches": None,
             "errors": [],
         }
+    if anchor_document is not None:
+        anchor_errors: list[str] = []
+        anchor_size = anchor_document["log_size"]
+        anchor_entries = anchor_document["entries"]
+        prefix_matches = (
+            len(raw) >= anchor_size
+            and hashlib.sha256(raw[:anchor_size]).hexdigest()
+            == anchor_document["prefix_sha256"]
+        )
+        entries_sufficient = len(entries) >= anchor_entries
+        anchored_entry_hash = (
+            entries[anchor_entries - 1]["entry_hash"] if entries_sufficient else None
+        )
+        head_matches = (
+            entries_sufficient
+            and anchored_entry_hash == anchor_document["head_hash"]
+        )
+        if not prefix_matches:
+            anchor_errors.append(
+                "审计日志前缀与锚点不匹配（锚点记录后日志被截断、重写或替换）"
+            )
+        if not entries_sufficient:
+            anchor_errors.append(
+                "审计日志条目数少于锚点记录"
+                f"（锚点 {anchor_entries}，当前 {len(entries)}）"
+            )
+        elif not head_matches:
+            anchor_errors.append(
+                f"审计日志第 {anchor_entries} 条 entry_hash 与锚点 head_hash 不匹配"
+                f"（锚点 {anchor_document['head_hash']}，实际 {anchored_entry_hash}）"
+            )
+        report["anchor"] = {
+            "enabled": True,
+            "source": str(anchor_path),
+            "file_sha256": anchor_document["anchor_file_sha256"],
+            "anchored_at": anchor_document["anchored_at"],
+            "anchor_entries": anchor_entries,
+            "anchor_head_hash": anchor_document["head_hash"],
+            "anchor_log_size": anchor_size,
+            "anchor_prefix_sha256": anchor_document["prefix_sha256"],
+            "current_entries": len(entries),
+            "current_head_hash": report["head_hash"],
+            "current_file_size": len(raw),
+            "log_grew": (
+                len(entries) > anchor_entries if not errors else None
+            ),
+            "prefix_matches": prefix_matches,
+            "entries_matches": entries_sufficient,
+            "head_matches": head_matches,
+            "signature": {
+                "algorithm": anchor_document["signature"]["algorithm"],
+                "key_id": anchor_document["signature"]["key_id"],
+                "verified": True,
+            },
+            "errors": anchor_errors,
+        }
+        report["errors"].extend(anchor_errors)
     if errors:
         return report
     if signing_key is not None:

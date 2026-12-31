@@ -719,5 +719,5 @@ def test_signed_revocation_ci_suite_and_config(tmp_path, capsys, monkeypatch):
 
 
 def test_release_056_version():
-    assert __version__ == "0.57.0"
+    assert __version__ == "0.58.0"
     assert KEY_REVOCATION_SCHEMA == "aisec-key-revocation-list/1"

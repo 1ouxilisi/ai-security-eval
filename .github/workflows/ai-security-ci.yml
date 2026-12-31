@@ -59,7 +59,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.57.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.58.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -419,6 +419,11 @@ jobs:
           aisec-eval audit-verify --help | grep -q -- "--expected-head-sha256"
           aisec-eval audit-verify --help | grep -q -- "--expected-entries"
           aisec-eval audit-verify --help | grep -q -- "--expected-head-key-id"
+          aisec-eval audit-anchor --help | grep -q -- "--output"
+          aisec-eval audit-anchor --help | grep -q -- "--anchored-at"
+          aisec-eval audit-anchor --help | grep -q -- "--signing-key-env"
+          aisec-eval audit-verify --help | grep -q -- "--anchor-file"
+          aisec-eval audit-verify --help | grep -q -- "--anchor-signing-key-env"
           aisec-eval suite --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--repeat"
           aisec-eval ci --help | grep -q -- "--repeat"
@@ -679,6 +684,31 @@ jobs:
               assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
               ev = json.loads(p.stdout)
               assert ev["ok"] is True and ev["signature"]["verified"] is True and ev["signature"]["algorithms"] == ["ed25519"], ev
+              anchor_file = root / "audit-anchor.json"
+              p = subprocess.run(["aisec-eval", "audit-anchor", str(audit_log), "--output", str(anchor_file), "--signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              anc = json.loads(p.stdout)
+              assert anc["ok"] is True and anc["entries"] == 2 and anc["head_hash"] == a2["head_hash"] and anc["signature_algorithm"] == "hmac-sha256", anc
+              assert audit_key not in anchor_file.read_text(encoding="utf-8"), "audit key leaked"
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_WHEEL_AUDIT", "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ava = json.loads(p.stdout)
+              assert ava["ok"] is True and ava["anchor"]["prefix_matches"] is True and ava["anchor"]["entries_matches"] is True and ava["anchor"]["head_matches"] is True and ava["anchor"]["log_grew"] is False, ava.get("anchor")
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "wheel-anchor-growth", "--signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_WHEEL_AUDIT", "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              avg = json.loads(p.stdout)
+              assert avg["ok"] is True and avg["entries"] == 3 and avg["anchor"]["anchor_entries"] == 2 and avg["anchor"]["current_entries"] == 3 and avg["anchor"]["log_grew"] is True, avg.get("anchor")
+              p = subprocess.run(["aisec-eval", "audit-verify", str(truncated), "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              avt = json.loads(p.stdout)
+              assert avt["ok"] is False and avt["anchor"]["prefix_matches"] is False and avt["anchor"]["entries_matches"] is False and avt["anchor"]["head_matches"] is False, avt.get("anchor")
+              assert any("前缀与锚点不匹配" in e for e in avt["errors"]), avt["errors"]
+              anchor_tampered = root / "audit-anchor-tampered.json"
+              anchor_tampered.write_text(anchor_file.read_text(encoding="utf-8").replace('"entries":2', '"entries":3', 1), encoding="utf-8")
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_WHEEL_AUDIT", "--anchor-file", str(anchor_tampered), "--anchor-signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 2 and "审计锚点签名校验失败" in p.stderr, (p.returncode, p.stdout, p.stderr)
               print("wheel audit log gate OK")
           print("wheel key revocation gate OK")
           PY
@@ -1939,6 +1969,31 @@ jobs:
               assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
               ev = json.loads(p.stdout)
               assert ev["ok"] is True and ev["signature"]["verified"] is True and ev["signature"]["algorithms"] == ["ed25519"], ev
+              anchor_file = root / "audit-anchor.json"
+              p = subprocess.run(["aisec-eval", "audit-anchor", str(audit_log), "--output", str(anchor_file), "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              anc = json.loads(p.stdout)
+              assert anc["ok"] is True and anc["entries"] == 2 and anc["head_hash"] == a2["head_hash"] and anc["signature_algorithm"] == "hmac-sha256", anc
+              assert audit_key not in anchor_file.read_text(encoding="utf-8"), "audit key leaked"
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ava = json.loads(p.stdout)
+              assert ava["ok"] is True and ava["anchor"]["prefix_matches"] is True and ava["anchor"]["entries_matches"] is True and ava["anchor"]["head_matches"] is True and ava["anchor"]["log_grew"] is False, ava.get("anchor")
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "container-anchor-growth", "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              avg = json.loads(p.stdout)
+              assert avg["ok"] is True and avg["entries"] == 3 and avg["anchor"]["anchor_entries"] == 2 and avg["anchor"]["current_entries"] == 3 and avg["anchor"]["log_grew"] is True, avg.get("anchor")
+              p = subprocess.run(["aisec-eval", "audit-verify", str(truncated), "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              avt = json.loads(p.stdout)
+              assert avt["ok"] is False and avt["anchor"]["prefix_matches"] is False and avt["anchor"]["entries_matches"] is False and avt["anchor"]["head_matches"] is False, avt.get("anchor")
+              assert any("前缀与锚点不匹配" in e for e in avt["errors"]), avt["errors"]
+              anchor_tampered = root / "audit-anchor-tampered.json"
+              anchor_tampered.write_text(anchor_file.read_text(encoding="utf-8").replace('"entries":2', '"entries":3', 1), encoding="utf-8")
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--anchor-file", str(anchor_tampered), "--anchor-signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 2 and "审计锚点签名校验失败" in p.stderr, (p.returncode, p.stdout, p.stderr)
               print("container audit log gate OK")
           print("container key revocation gate OK")
           PY
@@ -5332,6 +5387,31 @@ jobs:
               assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
               ev = json.loads(p.stdout)
               assert ev["ok"] is True and ev["signature"]["verified"] is True and ev["signature"]["algorithms"] == ["ed25519"], ev
+              anchor_file = root / "audit-anchor.json"
+              p = subprocess.run(["aisec-eval", "audit-anchor", str(audit_log), "--output", str(anchor_file), "--signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              anc = json.loads(p.stdout)
+              assert anc["ok"] is True and anc["entries"] == 2 and anc["head_hash"] == a2["head_hash"] and anc["signature_algorithm"] == "hmac-sha256", anc
+              assert audit_key not in anchor_file.read_text(encoding="utf-8"), "audit key leaked"
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_DEMO_AUDIT", "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ava = json.loads(p.stdout)
+              assert ava["ok"] is True and ava["anchor"]["prefix_matches"] is True and ava["anchor"]["entries_matches"] is True and ava["anchor"]["head_matches"] is True and ava["anchor"]["log_grew"] is False, ava.get("anchor")
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "demo-anchor-growth", "--signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_DEMO_AUDIT", "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              avg = json.loads(p.stdout)
+              assert avg["ok"] is True and avg["entries"] == 3 and avg["anchor"]["anchor_entries"] == 2 and avg["anchor"]["current_entries"] == 3 and avg["anchor"]["log_grew"] is True, avg.get("anchor")
+              p = subprocess.run(["aisec-eval", "audit-verify", str(truncated), "--anchor-file", str(anchor_file), "--anchor-signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              avt = json.loads(p.stdout)
+              assert avt["ok"] is False and avt["anchor"]["prefix_matches"] is False and avt["anchor"]["entries_matches"] is False and avt["anchor"]["head_matches"] is False, avt.get("anchor")
+              assert any("前缀与锚点不匹配" in e for e in avt["errors"]), avt["errors"]
+              anchor_tampered = root / "audit-anchor-tampered.json"
+              anchor_tampered.write_text(anchor_file.read_text(encoding="utf-8").replace('"entries":2', '"entries":3', 1), encoding="utf-8")
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_DEMO_AUDIT", "--anchor-file", str(anchor_tampered), "--anchor-signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 2 and "审计锚点签名校验失败" in p.stderr, (p.returncode, p.stdout, p.stderr)
               print("demo audit log gate OK")
           print("key revocation gate (demo) OK")
           PY

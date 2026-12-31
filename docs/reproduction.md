@@ -1,4 +1,4 @@
-# 外部复现指南（0.57.0）
+# 外部复现指南（0.58.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.57.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.57.0
+pip install ai_security_eval-0.58.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.58.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-057 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-057\Scripts\python.exe dist\ai_security_eval-0.57.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-058 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-058\Scripts\python.exe dist\ai_security_eval-0.58.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-057\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-058\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.57.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.58.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换、0.54 的来源链祖先递归外部固定、0.55 的签名密钥吊销列表、0.56 的签名且带有效期的吊销列表与 0.57 的防篡改审计日志
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换、0.54 的来源链祖先递归外部固定、0.55 的签名密钥吊销列表、0.56 的签名且带有效期的吊销列表、0.57 的防篡改审计日志与 0.58 的签名审计锚点
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -714,19 +714,82 @@ aisec-eval audit-verify reports/audit-ed.jsonl --signing-key-env AISEC_AUDIT_ED_
 
 期望结果：第 1 步两条记录 `seq=1/2`、第 2 条 `prev_hash` 等于第 1 条 `entry_hash`，首条 `artifact={name:"ci-signed-manifest.json",size,sha256}`；第 2 步退出 0，报告 `entries=2`、`signature.verified=true`、`signature.key_ids` 含对应 key_id、`pinning.head_sha256_matches/entries_matches/head_key_id_matches` 均为 true；第 3 步退出 1 且错误含「entry_hash 不匹配」；第 4 步退出 1 且 `entries=1`、`pinning.head_sha256_matches=false`、`pinning.entries_matches=false`；第 5 步退出 1 且 `signature.verified=false`；第 6 步退出 0 且 `signature.algorithms=["ed25519"]`、`verified=true`。格式非法/缺签名密钥/未知字段/重复 JSON 字段/损坏已有日志/时间倒退/超限（单行 64 KiB、日志 64 MiB、100000 条）均退出 2 且不写日志；`--expected-entries 0`、非法 SHA-256/key_id、`--require-signature` 或 `--expected-head-key-id` 缺 `--signing-key-env` 退出 2。该能力为本地仅追加防篡改日志：历史字节不被重写、单行追加后 fsync（失败回滚截断）、本机锁串行化，但不是 WORM/远程不可变账本/可信时间戳，拥有写权限者可整文件删除、截断尾部或整体替换，须由调用方在日志之外保存并核对 `--expected-head-sha256`/`--expected-entries`/`--expected-head-key-id` 并使用独立验证密钥（Ed25519 公钥）才能发现截断或替换；仍不提供外部锚定存储、自动轮转、HSM 或可信时钟。
 
+### 签名审计锚点（0.58.0）
+
+0.58.0 把 0.57 边界中的「不提供外部锚定存储」升级为**可带外保存、可独立验签的审计锚点文件**：`audit-anchor` 先严格校验现有审计日志，再写出 JSON 检查点 `aisec-audit-anchor/1`，字段固定为 `schema_version`、`anchored_at`、`entries`、`log_size`、`prefix_sha256`、`head_hash`、`first_timestamp`、`last_timestamp`、`signature`；`prefix_sha256=SHA-256(日志前 log_size 字节)`，`head_hash` 为第 `entries` 条 `entry_hash`，`signature={algorithm:"hmac-sha256"|"ed25519",key_id,value}` 覆盖去掉 `signature` 的 canonical JSON（`ensure_ascii=False,sort_keys=True,separators=(",",":")`，UTF-8）；输出文件必须不存在且非符号链接（拒绝覆盖），父目录自动创建并以临时文件 + fsync + `os.replace` 原子写入。`audit-verify --anchor-file` 必须同时提供 `--anchor-signing-key-env`，先严格校验锚点 schema/重复字段/未知字段/签名（格式、路径、密钥或锚点签名错误退出 2），再核对日志前 `log_size` 字节哈希、条目数下限与锚定位置 head 一致；日志在锚点之后合法追加仍通过并报告 `log_grew=true`，截断、前缀改写或整文件替换退出 1。
+
+```bash
+# 1) 准备两条签名审计记录，并为该日志生成带外签名锚点（锚点文件必须不存在）
+export AISEC_AUDIT_SIGN='demo-audit-anchor-signing-secret'
+aisec-eval audit-append reports/audit-anchor-log.jsonl --event anchor-baseline-1 \
+  --signing-key-env AISEC_AUDIT_SIGN --json
+aisec-eval audit-append reports/audit-anchor-log.jsonl --event anchor-baseline-2 \
+  --signing-key-env AISEC_AUDIT_SIGN --json
+aisec-eval audit-anchor reports/audit-anchor-log.jsonl \
+  --output reports/audit-anchor-1.json \
+  --signing-key-env AISEC_AUDIT_SIGN --json
+
+# 2) 用锚点校验未追加的日志：退出 0，prefix_matches/entries_matches/head_matches=true，log_grew=false
+aisec-eval audit-verify reports/audit-anchor-log.jsonl \
+  --signing-key-env AISEC_AUDIT_SIGN \
+  --anchor-file reports/audit-anchor-1.json \
+  --anchor-signing-key-env AISEC_AUDIT_SIGN --json
+
+# 3) 合法追加第三条后继续用同一锚点校验：退出 0，anchor_entries=2、current_entries=3、log_grew=true
+aisec-eval audit-append reports/audit-anchor-log.jsonl --event anchor-growth-3 \
+  --signing-key-env AISEC_AUDIT_SIGN --json
+aisec-eval audit-verify reports/audit-anchor-log.jsonl \
+  --signing-key-env AISEC_AUDIT_SIGN \
+  --anchor-file reports/audit-anchor-1.json \
+  --anchor-signing-key-env AISEC_AUDIT_SIGN --json
+
+# 4) 截断日志到只剩首条后带原锚点校验：退出 1，prefix/entries/head_matches 均为 false
+head -n 1 reports/audit-anchor-log.jsonl > reports/audit-anchor-truncated.jsonl
+aisec-eval audit-verify reports/audit-anchor-truncated.jsonl \
+  --signing-key-env AISEC_AUDIT_SIGN \
+  --anchor-file reports/audit-anchor-1.json \
+  --anchor-signing-key-env AISEC_AUDIT_SIGN --json
+
+# 5) 篡改锚点中的 entries（保留旧签名）：退出 2，错误含「审计锚点签名校验失败」
+cp reports/audit-anchor-1.json reports/audit-anchor-tampered.json
+python3 - <<'PY'
+from pathlib import Path
+p = Path("reports/audit-anchor-tampered.json")
+p.write_text(p.read_text(encoding="utf-8").replace('"entries":2', '"entries":3', 1), encoding="utf-8")
+PY
+aisec-eval audit-verify reports/audit-anchor-log.jsonl \
+  --signing-key-env AISEC_AUDIT_SIGN \
+  --anchor-file reports/audit-anchor-tampered.json \
+  --anchor-signing-key-env AISEC_AUDIT_SIGN --json   # 退出 2
+
+# 6) Ed25519 锚点：私钥签锚点、公钥验锚点（验证侧不持有签名私钥）
+aisec-eval keygen --out-dir reports/anchor-keys --json
+export AISEC_ANCHOR_ED_SIGN='@reports/anchor-keys/ed25519-private.json'
+export AISEC_ANCHOR_ED_VERIFY='@reports/anchor-keys/ed25519-public.json'
+aisec-eval audit-anchor reports/audit-anchor-log.jsonl \
+  --output reports/audit-anchor-ed25519.json \
+  --signing-key-env AISEC_ANCHOR_ED_SIGN --json
+aisec-eval audit-verify reports/audit-anchor-log.jsonl \
+  --signing-key-env AISEC_AUDIT_SIGN \
+  --anchor-file reports/audit-anchor-ed25519.json \
+  --anchor-signing-key-env AISEC_ANCHOR_ED_VERIFY --json   # 退出 0，anchor.signature.algorithm="ed25519"
+```
+
+期望结果：第 1 步锚点文件为单行紧凑 JSON + 换行，`schema_version="aisec-audit-anchor/1"`、`entries=2`、`log_size` 等于当时日志字节数、`prefix_sha256` 等于日志前缀 64 位小写 SHA-256、`head_hash` 等于第 2 条 `entry_hash`，`signature_algorithm="hmac-sha256"`、`signature_verified=true`；锚点不写回任何密钥。第 2 步退出 0，报告 `anchor.enabled=true`、`anchor.anchor_entries=2`、`anchor.current_entries=2`、`anchor.log_grew=false`、`anchor.prefix_matches=true`、`anchor.entries_matches=true`、`anchor.head_matches=true`、`anchor.signature.algorithm="hmac-sha256"`、`anchor.signature.verified=true`。第 3 步退出 0，`anchor.anchor_entries=2`、`anchor.current_entries=3`、`anchor.log_grew=true`，三项 matches 仍为 true。第 4 步退出 1，`anchor.prefix_matches=false`、`anchor.entries_matches=false`、`anchor.head_matches=false`，`errors` 含「审计日志前缀与锚点不匹配」；同条目数整文件替换、改写前缀字节或重排日志同样失败。第 5 步退出 2，stderr 含「审计锚点签名校验失败」；换错锚点验证密钥、锚点字段/时间/schema 非法、重复 JSON 字段、非 UTF-8、锚点缺失/符号链接/超过 1 MiB 也退出 2。第 6 步退出 0，`anchor.signature.algorithm="ed25519"`、`anchor.signature.verified=true`，换错公钥退出 2。锚点与既有 `--signing-key-env`/`--require-signature`/`--expected-head-sha256`/`--expected-entries`/`--expected-head-key-id` 可同时使用；锚点输出已存在、父路径为文件或 `--anchored-at` 早于日志末条 `timestamp` 均退出 2 且不落锚点。锚点文件必须由调用方保存至日志目录之外（另一台机器、外部介质或独立存储）；`anchored_at` 只是本机 UTC 时钟而非可信时间戳，工具仍不提供远程 WORM/对象存储、自动锚定调度、在线分发/CRL/OCSP、可信时间戳、HSM 或自动密钥轮换。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.57.0 .
-docker run --rm ai-security-eval:0.57.0 --version
-docker run --rm ai-security-eval:0.57.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.57.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.58.0 .
+docker run --rm ai-security-eval:0.58.0 --version
+docker run --rm ai-security-eval:0.58.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.58.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.57.0-py3-none-any.whl ai_security_eval-0.57.0.tar.gz
+sha256sum ai_security_eval-0.58.0-py3-none-any.whl ai_security_eval-0.58.0.tar.gz
 ```
 
-本版本（0.57.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.61 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.58.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.62 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

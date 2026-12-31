@@ -726,4 +726,4 @@ def test_load_baseline_snapshot_from_manifest_pin_arguments(
         load_baseline_snapshot_from_manifest(
             baseline_manifest, ["alpha", "beta"], expected_manifest_key_id="bad"
         )
-    assert __version__ == "0.57.0"
+    assert __version__ == "0.58.0"
