@@ -11,6 +11,11 @@ from pathlib import Path
 
 from . import __version__
 from .atomic import atomic_write_text
+from .audit_log import (
+    AuditLogError,
+    append_audit_entry,
+    verify_audit_log_file,
+)
 from .bundling import (
     DEFAULT_MAX_BUNDLE_BYTES,
     BundleError,
@@ -1681,6 +1686,94 @@ def cmd_key_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_append(args: argparse.Namespace) -> int:
+    if not args.signing_key_env:
+        print(
+            "错误：audit-append 必须通过 --signing-key-env 指定审计日志签名密钥",
+            file=sys.stderr,
+        )
+        return 2
+    raw_key = os.environ.get(args.signing_key_env)
+    if not raw_key:
+        print(
+            f"错误：环境变量 {args.signing_key_env} 未设置或为空（审计日志签名密钥）",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        report = append_audit_entry(
+            args.log,
+            event=args.event,
+            signing_key=raw_key.encode("utf-8"),
+            artifact_path=args.artifact,
+            note=args.note,
+            timestamp=args.timestamp,
+        )
+    except AuditLogError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    artifact_suffix = ""
+    if isinstance(report.get("artifact"), dict):
+        artifact = report["artifact"]
+        artifact_suffix = f" 对象={artifact['name']}({artifact['size']}B,sha256={artifact['sha256']})"
+    print(
+        f"已追加审计日志：条目={report['seq']} 事件={report['event']} "
+        f"entry_hash={report['entry_hash']} key_id={report['signature_key_id']} "
+        f"日志={report['log']}{artifact_suffix}"
+    )
+    return 0
+
+
+def cmd_audit_verify(args: argparse.Namespace) -> int:
+    signing_key: bytes | None = None
+    if args.signing_key_env:
+        raw_key = os.environ.get(args.signing_key_env)
+        if not raw_key:
+            print(
+                f"错误：环境变量 {args.signing_key_env} 未设置或为空（审计日志验证密钥）",
+                file=sys.stderr,
+            )
+            return 2
+        signing_key = raw_key.encode("utf-8")
+    try:
+        report = verify_audit_log_file(
+            args.log,
+            signing_key=signing_key,
+            require_signature=bool(args.require_signature),
+            expected_head_sha256=args.expected_head_sha256,
+            expected_entries=args.expected_entries,
+            expected_head_key_id=args.expected_head_key_id,
+        )
+    except AuditLogError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    if report["ok"]:
+        if not args.json:
+            signature = report["signature"]
+            if signature.get("verified") is True:
+                key_ids = ",".join(signature.get("key_ids", []))
+                sig_text = f"verified(key_ids={key_ids})"
+            else:
+                sig_text = "未校验（未提供验证密钥）"
+            print(
+                f"审计日志校验通过：条目={report['entries']} "
+                f"head_hash={report['head_hash']} 签名={sig_text} 日志={report['log']}"
+            )
+        return 0
+    if args.json:
+        return 1
+    errors = report.get("errors", [])
+    print(f"审计日志校验失败：错误 {len(errors)} 项", file=sys.stderr)
+    for err in errors:
+        print(f"- [audit] {err}", file=sys.stderr)
+    return 1
+
+
 def _add_key_revocation_option(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--key-revocation-file",
@@ -1740,6 +1833,42 @@ def build_parser() -> argparse.ArgumentParser:
                      help="签名列表有效期天数（1..3650，默认 30）；到期后校验方 fail-closed")
     krp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
     krp.set_defaults(func=cmd_key_revoke)
+
+    aap = sub.add_parser(
+        "audit-append",
+        help="向仅追加的防篡改审计日志追加一条签名记录（哈希链 + HMAC/Ed25519 签名）",
+    )
+    aap.add_argument("log", metavar="LOG", help="审计日志 JSONL 文件路径（不存在则创建首条）")
+    aap.add_argument("--event", required=True, metavar="TEXT",
+                     help="审计事件名（1..200 字符，不含换行）")
+    aap.add_argument("--artifact", default=None, metavar="FILE",
+                     help="可选：记录该文件的文件名、大小与 SHA-256")
+    aap.add_argument("--note", default=None, metavar="TEXT",
+                     help="可选：备注（1..2000 字符，不含换行）")
+    aap.add_argument("--timestamp", default=None, metavar="UTC",
+                     help="条目时间（UTC 秒级 YYYY-MM-DDTHH:MM:SSZ，默认当前时间；不得早于上一条）")
+    aap.add_argument("--signing-key-env", default=None, metavar="VAR",
+                     help="审计日志签名密钥所在环境变量（HMAC secret 或 Ed25519 私钥 spec，必须提供）")
+    aap.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
+    aap.set_defaults(func=cmd_audit_append)
+
+    avp = sub.add_parser(
+        "audit-verify",
+        help="校验审计日志的严格 schema、哈希链、签名及可选 head/条目数/末条 key_id 外部固定",
+    )
+    avp.add_argument("log", metavar="LOG", help="审计日志 JSONL 文件路径")
+    avp.add_argument("--signing-key-env", default=None, metavar="VAR",
+                     help="审计日志验证密钥所在环境变量（HMAC secret 或 Ed25519 公钥/逗号分隔多公钥）")
+    avp.add_argument("--require-signature", action="store_true",
+                     help="要求提供验证密钥并验证每条签名（需同时提供 --signing-key-env）")
+    avp.add_argument("--expected-head-sha256", default=None, metavar="HEX",
+                     help="带外固定的末条 entry_hash（支持 sha256: 前缀），不匹配退出 1")
+    avp.add_argument("--expected-entries", type=int, default=None, metavar="N",
+                     help="带外固定的审计日志条目数（>=1），不匹配退出 1")
+    avp.add_argument("--expected-head-key-id", default=None, metavar="KEYID",
+                     help="带外固定的末条签名 key_id（需同时提供 --signing-key-env 并通过验签）")
+    avp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
+    avp.set_defaults(func=cmd_audit_verify)
 
     cp = sub.add_parser("catalog", aliases=["list"], help="查看/筛选实验目录")
     cp.add_argument("--catalog", default=str(DEFAULT_CATALOG))

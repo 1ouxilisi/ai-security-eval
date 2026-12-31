@@ -576,4 +576,4 @@ def test_recursive_lineage_pin_bundle_and_ci(tmp_path, capsys, monkeypatch):
 
 
 def test_release_054_version():
-    assert __version__ == "0.56.0"
+    assert __version__ == "0.57.0"

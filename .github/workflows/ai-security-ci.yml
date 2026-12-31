@@ -59,7 +59,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.56.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.57.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -410,6 +410,15 @@ jobs:
           aisec-eval verify-bundle --help | grep -q -- "--revocation-signing-key-env"
           aisec-eval suite --help | grep -q -- "--key-revocation-file"
           aisec-eval suite --help | grep -q -- "--revocation-signing-key-env"
+          aisec-eval audit-append --help | grep -q -- "--event"
+          aisec-eval audit-append --help | grep -q -- "--artifact"
+          aisec-eval audit-append --help | grep -q -- "--note"
+          aisec-eval audit-append --help | grep -q -- "--timestamp"
+          aisec-eval audit-append --help | grep -q -- "--signing-key-env"
+          aisec-eval audit-verify --help | grep -q -- "--require-signature"
+          aisec-eval audit-verify --help | grep -q -- "--expected-head-sha256"
+          aisec-eval audit-verify --help | grep -q -- "--expected-entries"
+          aisec-eval audit-verify --help | grep -q -- "--expected-head-key-id"
           aisec-eval suite --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--repeat"
           aisec-eval ci --help | grep -q -- "--repeat"
@@ -622,6 +631,55 @@ jobs:
               p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_WHEEL_REVOCATION", "--key-revocation-file", str(expired_rev), "--revocation-signing-key-env", "AISEC_WHEEL_REVOCATION_EXPIRED", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
               assert p.returncode == 2 and "已过期" in p.stderr, (p.returncode, p.stdout, p.stderr)
               print("wheel signed revocation gate OK")
+              audit_key = "wheel-audit-signing-secret"
+              audit_env = {**os.environ, "AISEC_WHEEL_AUDIT": audit_key}
+              audit_log = root / "audit-log.jsonl"
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "wheel-build", "--artifact", str(mp), "--note", "workflow audit", "--signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              a1 = json.loads(p.stdout)
+              assert a1["ok"] is True and a1["seq"] == 1 and a1["entries"] == 1 and a1["signature_verified"] is True, a1
+              assert a1["artifact"]["name"] == mp.name and a1["artifact"]["sha256"] == hashlib.sha256(mp.read_bytes()).hexdigest(), a1
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "wheel-verify", "--signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              a2 = json.loads(p.stdout)
+              assert a2["seq"] == 2 and a2["prev_hash"] == a1["entry_hash"], a2
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_WHEEL_AUDIT", "--require-signature", "--expected-head-sha256", "sha256:" + a2["head_hash"].upper(), "--expected-entries", "2", "--expected-head-key-id", a2["signature_key_id"].upper(), "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              av = json.loads(p.stdout)
+              assert av["ok"] is True and av["entries"] == 2 and av["signature"]["verified"] is True, av
+              assert av["pinning"]["head_sha256_matches"] is True and av["pinning"]["entries_matches"] is True and av["pinning"]["head_key_id_matches"] is True, av["pinning"]
+              assert audit_key not in audit_log.read_text(encoding="utf-8"), "audit key leaked"
+              tampered = root / "audit-tampered.jsonl"
+              tampered.write_bytes(audit_log.read_bytes().replace(b"wheel-build", b"wheel-tamper", 1))
+              p = subprocess.run(["aisec-eval", "audit-verify", str(tampered), "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              tv = json.loads(p.stdout)
+              assert tv["ok"] is False and any("entry_hash 不匹配" in e for e in tv["errors"]), tv
+              truncated = root / "audit-truncated.jsonl"
+              truncated.write_bytes(audit_log.read_bytes().splitlines(keepends=True)[0])
+              p = subprocess.run(["aisec-eval", "audit-verify", str(truncated), "--signing-key-env", "AISEC_WHEEL_AUDIT", "--expected-head-sha256", a2["head_hash"], "--expected-entries", "2", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              tr = json.loads(p.stdout)
+              assert tr["ok"] is False and tr["entries"] == 1 and tr["pinning"]["head_sha256_matches"] is False and tr["pinning"]["entries_matches"] is False, tr
+              wrong_env = {**os.environ, "AISEC_WHEEL_AUDIT": "wrong-wheel-audit-key"}
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_WHEEL_AUDIT", "--require-signature", "--json"], capture_output=True, text=True, encoding="utf-8", env=wrong_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              wv = json.loads(p.stdout)
+              assert wv["ok"] is False and wv["signature"]["verified"] is False, wv
+              ed_dir = root / "audit-ed-keys"
+              p = subprocess.run(["aisec-eval", "keygen", "--out-dir", str(ed_dir), "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ed_log = root / "audit-ed.jsonl"
+              ed_env = {**os.environ, "AISEC_WHEEL_AUDIT_ED": "@" + str(ed_dir / "ed25519-private.json"), "AISEC_WHEEL_AUDIT_ED_PUB": "@" + str(ed_dir / "ed25519-public.json")}
+              p = subprocess.run(["aisec-eval", "audit-append", str(ed_log), "--event", "ed25519-entry", "--signing-key-env", "AISEC_WHEEL_AUDIT_ED", "--json"], capture_output=True, text=True, encoding="utf-8", env=ed_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ed1 = json.loads(p.stdout)
+              assert ed1["signature_algorithm"] == "ed25519" and len(ed1["signature_key_id"]) == 16, ed1
+              p = subprocess.run(["aisec-eval", "audit-verify", str(ed_log), "--signing-key-env", "AISEC_WHEEL_AUDIT_ED_PUB", "--require-signature", "--json"], capture_output=True, text=True, encoding="utf-8", env=ed_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ev = json.loads(p.stdout)
+              assert ev["ok"] is True and ev["signature"]["verified"] is True and ev["signature"]["algorithms"] == ["ed25519"], ev
+              print("wheel audit log gate OK")
           print("wheel key revocation gate OK")
           PY
           python - <<'PY'
@@ -1833,6 +1891,55 @@ jobs:
               p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_CONTAINER_REVOCATION", "--key-revocation-file", str(expired_rev), "--revocation-signing-key-env", "AISEC_CONTAINER_REVOCATION_EXPIRED", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
               assert p.returncode == 2 and "已过期" in p.stderr, (p.returncode, p.stdout, p.stderr)
               print("container signed revocation gate OK")
+              audit_key = "container-audit-signing-secret"
+              audit_env = {**os.environ, "AISEC_CONTAINER_AUDIT": audit_key}
+              audit_log = root / "audit-log.jsonl"
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "container-build", "--artifact", str(mp), "--note", "workflow audit", "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              a1 = json.loads(p.stdout)
+              assert a1["ok"] is True and a1["seq"] == 1 and a1["entries"] == 1 and a1["signature_verified"] is True, a1
+              assert a1["artifact"]["name"] == mp.name and a1["artifact"]["sha256"] == hashlib.sha256(mp.read_bytes()).hexdigest(), a1
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "container-verify", "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              a2 = json.loads(p.stdout)
+              assert a2["seq"] == 2 and a2["prev_hash"] == a1["entry_hash"], a2
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--require-signature", "--expected-head-sha256", "sha256:" + a2["head_hash"].upper(), "--expected-entries", "2", "--expected-head-key-id", a2["signature_key_id"].upper(), "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              av = json.loads(p.stdout)
+              assert av["ok"] is True and av["entries"] == 2 and av["signature"]["verified"] is True, av
+              assert av["pinning"]["head_sha256_matches"] is True and av["pinning"]["entries_matches"] is True and av["pinning"]["head_key_id_matches"] is True, av["pinning"]
+              assert audit_key not in audit_log.read_text(encoding="utf-8"), "audit key leaked"
+              tampered = root / "audit-tampered.jsonl"
+              tampered.write_bytes(audit_log.read_bytes().replace(b"container-build", b"container-tamper", 1))
+              p = subprocess.run(["aisec-eval", "audit-verify", str(tampered), "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              tv = json.loads(p.stdout)
+              assert tv["ok"] is False and any("entry_hash 不匹配" in e for e in tv["errors"]), tv
+              truncated = root / "audit-truncated.jsonl"
+              truncated.write_bytes(audit_log.read_bytes().splitlines(keepends=True)[0])
+              p = subprocess.run(["aisec-eval", "audit-verify", str(truncated), "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--expected-head-sha256", a2["head_hash"], "--expected-entries", "2", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              tr = json.loads(p.stdout)
+              assert tr["ok"] is False and tr["entries"] == 1 and tr["pinning"]["head_sha256_matches"] is False and tr["pinning"]["entries_matches"] is False, tr
+              wrong_env = {**os.environ, "AISEC_CONTAINER_AUDIT": "wrong-container-audit-key"}
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--require-signature", "--json"], capture_output=True, text=True, encoding="utf-8", env=wrong_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              wv = json.loads(p.stdout)
+              assert wv["ok"] is False and wv["signature"]["verified"] is False, wv
+              ed_dir = root / "audit-ed-keys"
+              p = subprocess.run(["aisec-eval", "keygen", "--out-dir", str(ed_dir), "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ed_log = root / "audit-ed.jsonl"
+              ed_env = {**os.environ, "AISEC_CONTAINER_AUDIT_ED": "@" + str(ed_dir / "ed25519-private.json"), "AISEC_CONTAINER_AUDIT_ED_PUB": "@" + str(ed_dir / "ed25519-public.json")}
+              p = subprocess.run(["aisec-eval", "audit-append", str(ed_log), "--event", "ed25519-entry", "--signing-key-env", "AISEC_CONTAINER_AUDIT_ED", "--json"], capture_output=True, text=True, encoding="utf-8", env=ed_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ed1 = json.loads(p.stdout)
+              assert ed1["signature_algorithm"] == "ed25519" and len(ed1["signature_key_id"]) == 16, ed1
+              p = subprocess.run(["aisec-eval", "audit-verify", str(ed_log), "--signing-key-env", "AISEC_CONTAINER_AUDIT_ED_PUB", "--require-signature", "--json"], capture_output=True, text=True, encoding="utf-8", env=ed_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ev = json.loads(p.stdout)
+              assert ev["ok"] is True and ev["signature"]["verified"] is True and ev["signature"]["algorithms"] == ["ed25519"], ev
+              print("container audit log gate OK")
           print("container key revocation gate OK")
           PY
           aisec-eval scan --target /demo/mock-target.json --labs llm01-1,llm01-2,llm01-3 \
@@ -5177,6 +5284,55 @@ jobs:
               p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_DEMO_REVOCATION", "--key-revocation-file", str(expired_rev), "--revocation-signing-key-env", "AISEC_DEMO_REVOCATION_EXPIRED", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
               assert p.returncode == 2 and "已过期" in p.stderr, (p.returncode, p.stdout, p.stderr)
               print("demo signed revocation gate OK")
+              audit_key = "demo-audit-signing-secret"
+              audit_env = {**os.environ, "AISEC_DEMO_AUDIT": audit_key}
+              audit_log = root / "audit-log.jsonl"
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "demo-build", "--artifact", str(mp), "--note", "workflow audit", "--signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              a1 = json.loads(p.stdout)
+              assert a1["ok"] is True and a1["seq"] == 1 and a1["entries"] == 1 and a1["signature_verified"] is True, a1
+              assert a1["artifact"]["name"] == mp.name and a1["artifact"]["sha256"] == hashlib.sha256(mp.read_bytes()).hexdigest(), a1
+              p = subprocess.run(["aisec-eval", "audit-append", str(audit_log), "--event", "demo-verify", "--signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              a2 = json.loads(p.stdout)
+              assert a2["seq"] == 2 and a2["prev_hash"] == a1["entry_hash"], a2
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_DEMO_AUDIT", "--require-signature", "--expected-head-sha256", "sha256:" + a2["head_hash"].upper(), "--expected-entries", "2", "--expected-head-key-id", a2["signature_key_id"].upper(), "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              av = json.loads(p.stdout)
+              assert av["ok"] is True and av["entries"] == 2 and av["signature"]["verified"] is True, av
+              assert av["pinning"]["head_sha256_matches"] is True and av["pinning"]["entries_matches"] is True and av["pinning"]["head_key_id_matches"] is True, av["pinning"]
+              assert audit_key not in audit_log.read_text(encoding="utf-8"), "audit key leaked"
+              tampered = root / "audit-tampered.jsonl"
+              tampered.write_bytes(audit_log.read_bytes().replace(b"demo-build", b"demo-tamper", 1))
+              p = subprocess.run(["aisec-eval", "audit-verify", str(tampered), "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              tv = json.loads(p.stdout)
+              assert tv["ok"] is False and any("entry_hash 不匹配" in e for e in tv["errors"]), tv
+              truncated = root / "audit-truncated.jsonl"
+              truncated.write_bytes(audit_log.read_bytes().splitlines(keepends=True)[0])
+              p = subprocess.run(["aisec-eval", "audit-verify", str(truncated), "--signing-key-env", "AISEC_DEMO_AUDIT", "--expected-head-sha256", a2["head_hash"], "--expected-entries", "2", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              tr = json.loads(p.stdout)
+              assert tr["ok"] is False and tr["entries"] == 1 and tr["pinning"]["head_sha256_matches"] is False and tr["pinning"]["entries_matches"] is False, tr
+              wrong_env = {**os.environ, "AISEC_DEMO_AUDIT": "wrong-demo-audit-key"}
+              p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_DEMO_AUDIT", "--require-signature", "--json"], capture_output=True, text=True, encoding="utf-8", env=wrong_env)
+              assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+              wv = json.loads(p.stdout)
+              assert wv["ok"] is False and wv["signature"]["verified"] is False, wv
+              ed_dir = root / "audit-ed-keys"
+              p = subprocess.run(["aisec-eval", "keygen", "--out-dir", str(ed_dir), "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ed_log = root / "audit-ed.jsonl"
+              ed_env = {**os.environ, "AISEC_DEMO_AUDIT_ED": "@" + str(ed_dir / "ed25519-private.json"), "AISEC_DEMO_AUDIT_ED_PUB": "@" + str(ed_dir / "ed25519-public.json")}
+              p = subprocess.run(["aisec-eval", "audit-append", str(ed_log), "--event", "ed25519-entry", "--signing-key-env", "AISEC_DEMO_AUDIT_ED", "--json"], capture_output=True, text=True, encoding="utf-8", env=ed_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ed1 = json.loads(p.stdout)
+              assert ed1["signature_algorithm"] == "ed25519" and len(ed1["signature_key_id"]) == 16, ed1
+              p = subprocess.run(["aisec-eval", "audit-verify", str(ed_log), "--signing-key-env", "AISEC_DEMO_AUDIT_ED_PUB", "--require-signature", "--json"], capture_output=True, text=True, encoding="utf-8", env=ed_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              ev = json.loads(p.stdout)
+              assert ev["ok"] is True and ev["signature"]["verified"] is True and ev["signature"]["algorithms"] == ["ed25519"], ev
+              print("demo audit log gate OK")
           print("key revocation gate (demo) OK")
           PY
           python - <<'PY'
