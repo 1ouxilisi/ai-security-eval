@@ -1,0 +1,39 @@
+name: Evaluation report
+description: Record a red-team regression or benchmark run
+labels: [evaluation]
+body:
+  - type: input
+    id: run-id
+    attributes:
+      label: Run ID
+      description: Unique local run identifier.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Release version and/or commit SHA.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and environment
+      description: Targets, models, OS, runtime, Docker state, and command line.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: Passed, failed, warning, timeout, and infrastructure errors. Separate model failures from security failures.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence and report path
+      description: Attach sanitized reports or provide repository paths.
+    validations:
+      required: false
