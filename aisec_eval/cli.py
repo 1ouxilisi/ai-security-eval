@@ -15,6 +15,7 @@ from .audit_log import (
     AuditLogError,
     append_audit_entry,
     create_audit_anchor,
+    run_scheduled_audit_anchor,
     verify_audit_log_file,
 )
 from .bundling import (
@@ -1763,6 +1764,65 @@ def cmd_audit_anchor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_anchor_auto(args: argparse.Namespace) -> int:
+    if not args.signing_key_env:
+        print(
+            "错误：audit-anchor-auto 必须通过 --signing-key-env 指定审计锚点签名密钥",
+            file=sys.stderr,
+        )
+        return 2
+    raw_key = os.environ.get(args.signing_key_env)
+    if not raw_key:
+        print(
+            f"错误：环境变量 {args.signing_key_env} 未设置或为空（审计锚点签名密钥）",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        report = run_scheduled_audit_anchor(
+            args.log,
+            args.anchor_dir,
+            signing_key=raw_key.encode("utf-8"),
+            interval_seconds=args.interval_seconds,
+            retention=args.retention,
+            now=args.now,
+        )
+    except AuditLogError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
+    if report["ok"]:
+        if report["anchored"]:
+            anchor = report["anchor"]
+            pruned_suffix = (
+                f" 清理={len(report['pruned'])}" if report["pruned"] else ""
+            )
+            print(
+                f"已自动生成审计锚点：条目={anchor['entries']} "
+                f"head_hash={anchor['head_hash']} "
+                f"key_id={anchor['signature_key_id']} "
+                f"锚定时间={anchor['anchored_at']} "
+                f"下次={report['next_due_at'] or 'unknown'} "
+                f"锚点={anchor['anchor']} 日志={report['log']}{pruned_suffix}"
+            )
+        else:
+            latest = report["latest_anchor"]
+            print(
+                f"未到自动锚定周期：最新锚点={latest['anchor']} "
+                f"锚定时间={latest['anchored_at']} "
+                f"下次={report['next_due_at'] or 'unknown'} "
+                f"当前={report['now']} 日志={report['log']}"
+            )
+        return 0
+    errors = report.get("errors", [])
+    print(f"自动锚定失败：错误 {len(errors)} 项", file=sys.stderr)
+    for err in errors:
+        print(f"- [anchor-auto] {err}", file=sys.stderr)
+    return 1
+
+
 def cmd_audit_verify(args: argparse.Namespace) -> int:
     signing_key: bytes | None = None
     if args.signing_key_env:
@@ -1946,6 +2006,49 @@ def build_parser() -> argparse.ArgumentParser:
                       help="审计锚点签名密钥所在环境变量（HMAC secret 或 Ed25519 私钥 spec，必须提供）")
     aanp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
     aanp.set_defaults(func=cmd_audit_anchor)
+
+    aauto = sub.add_parser(
+        "audit-anchor-auto",
+        help=(
+            "自动审计锚定调度执行器：到期才生成签名锚点（由 cron / systemd timer / "
+            "Windows 任务计划程序调用，带运行锁与可选保留策略）"
+        ),
+    )
+    aauto.add_argument("log", metavar="LOG", help="审计日志 JSONL 文件路径")
+    aauto.add_argument(
+        "--anchor-dir",
+        required=True,
+        metavar="DIR",
+        help="专用自动锚点目录（必须位于审计日志目录之外；不存在时自动创建）",
+    )
+    aauto.add_argument(
+        "--interval-seconds",
+        required=True,
+        type=int,
+        metavar="N",
+        help="自动锚定周期秒数（60..31622400）",
+    )
+    aauto.add_argument(
+        "--retention",
+        type=int,
+        default=None,
+        metavar="N",
+        help="可选：仅保留最近 N 个自动锚点（1..10000）；省略时保留全部",
+    )
+    aauto.add_argument(
+        "--now",
+        default=None,
+        metavar="UTC",
+        help="调度评估时间（UTC 秒级 YYYY-MM-DDTHH:MM:SSZ，默认当前时间；用于测试与补偿）",
+    )
+    aauto.add_argument(
+        "--signing-key-env",
+        default=None,
+        metavar="VAR",
+        help="审计锚点签名密钥所在环境变量（HMAC secret 或 Ed25519 私钥 spec，必须提供）",
+    )
+    aauto.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
+    aauto.set_defaults(func=cmd_audit_anchor_auto)
 
     cp = sub.add_parser("catalog", aliases=["list"], help="查看/筛选实验目录")
     cp.add_argument("--catalog", default=str(DEFAULT_CATALOG))

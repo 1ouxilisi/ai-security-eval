@@ -1,4 +1,4 @@
-# 外部复现指南（0.58.0）
+# 外部复现指南（0.59.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.58.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.58.0
+pip install ai_security_eval-0.59.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.59.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-058 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-058\Scripts\python.exe dist\ai_security_eval-0.58.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-059 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-059\Scripts\python.exe dist\ai_security_eval-0.59.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-058\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-059\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.58.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.59.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换、0.54 的来源链祖先递归外部固定、0.55 的签名密钥吊销列表、0.56 的签名且带有效期的吊销列表、0.57 的防篡改审计日志与 0.58 的签名审计锚点
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换、0.54 的来源链祖先递归外部固定、0.55 的签名密钥吊销列表、0.56 的签名且带有效期的吊销列表、0.57 的防篡改审计日志、0.58 的签名审计锚点与 0.59 的自动审计锚定调度
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -777,19 +777,58 @@ aisec-eval audit-verify reports/audit-anchor-log.jsonl \
 
 期望结果：第 1 步锚点文件为单行紧凑 JSON + 换行，`schema_version="aisec-audit-anchor/1"`、`entries=2`、`log_size` 等于当时日志字节数、`prefix_sha256` 等于日志前缀 64 位小写 SHA-256、`head_hash` 等于第 2 条 `entry_hash`，`signature_algorithm="hmac-sha256"`、`signature_verified=true`；锚点不写回任何密钥。第 2 步退出 0，报告 `anchor.enabled=true`、`anchor.anchor_entries=2`、`anchor.current_entries=2`、`anchor.log_grew=false`、`anchor.prefix_matches=true`、`anchor.entries_matches=true`、`anchor.head_matches=true`、`anchor.signature.algorithm="hmac-sha256"`、`anchor.signature.verified=true`。第 3 步退出 0，`anchor.anchor_entries=2`、`anchor.current_entries=3`、`anchor.log_grew=true`，三项 matches 仍为 true。第 4 步退出 1，`anchor.prefix_matches=false`、`anchor.entries_matches=false`、`anchor.head_matches=false`，`errors` 含「审计日志前缀与锚点不匹配」；同条目数整文件替换、改写前缀字节或重排日志同样失败。第 5 步退出 2，stderr 含「审计锚点签名校验失败」；换错锚点验证密钥、锚点字段/时间/schema 非法、重复 JSON 字段、非 UTF-8、锚点缺失/符号链接/超过 1 MiB 也退出 2。第 6 步退出 0，`anchor.signature.algorithm="ed25519"`、`anchor.signature.verified=true`，换错公钥退出 2。锚点与既有 `--signing-key-env`/`--require-signature`/`--expected-head-sha256`/`--expected-entries`/`--expected-head-key-id` 可同时使用；锚点输出已存在、父路径为文件或 `--anchored-at` 早于日志末条 `timestamp` 均退出 2 且不落锚点。锚点文件必须由调用方保存至日志目录之外（另一台机器、外部介质或独立存储）；`anchored_at` 只是本机 UTC 时钟而非可信时间戳，工具仍不提供远程 WORM/对象存储、自动锚定调度、在线分发/CRL/OCSP、可信时间戳、HSM 或自动密钥轮换。
 
+### 自动审计锚定调度（0.59.0）
+
+0.59.0 把 0.58 边界中的「不提供自动锚定调度」升级为**由 OS 计划任务驱动的幂等单次调度执行器**：`audit-anchor-auto` 校验日志与最新自动锚点，只在首次运行或到达 `--interval-seconds` 周期时原子写出新的签名锚点；未到期零写入，失败不覆盖历史锚点。命令不常驻，cron / systemd timer / Windows 任务计划程序按固定间隔调用即可。
+
+```bash
+# 准备独立日志目录与日志目录之外的专用锚点目录
+rm -rf reports/sched-logs reports/auto-anchors
+mkdir -p reports/sched-logs
+export AISEC_AUDIT_SIGN='audit-schedule-signing-secret'
+aisec-eval audit-append reports/sched-logs/audit.jsonl --event build   --timestamp 2026-12-31T10:00:00Z --signing-key-env AISEC_AUDIT_SIGN --json >/dev/null
+aisec-eval audit-append reports/sched-logs/audit.jsonl --event test   --timestamp 2026-12-31T10:05:00Z --signing-key-env AISEC_AUDIT_SIGN --json >/dev/null
+
+# 1) 首次调度 tick（10:10）：到期，生成 auto-anchor-20261231T101000Z.json，entries=2
+aisec-eval audit-anchor-auto reports/sched-logs/audit.jsonl   --anchor-dir reports/auto-anchors --interval-seconds 3600   --now 2026-12-31T10:10:00Z --signing-key-env AISEC_AUDIT_SIGN --json
+
+# 2) 10:30 再次 tick：未到期 → due=false、anchored=false、reason="not_due"，目录不多出文件
+aisec-eval audit-anchor-auto reports/sched-logs/audit.jsonl   --anchor-dir reports/auto-anchors --interval-seconds 3600   --now 2026-12-31T10:30:00Z --signing-key-env AISEC_AUDIT_SIGN --json
+
+# 3) 11:10 恰好到周期边界：到期，生成第二个锚点；--retention 1 只保留最新锚点
+aisec-eval audit-anchor-auto reports/sched-logs/audit.jsonl   --anchor-dir reports/auto-anchors --interval-seconds 3600 --retention 1   --now 2026-12-31T11:10:00Z --signing-key-env AISEC_AUDIT_SIGN --json
+
+# 4) 未到期时仍可用 audit-verify 带锚点校验（读取最新自动锚点）
+aisec-eval audit-verify reports/sched-logs/audit.jsonl --signing-key-env AISEC_AUDIT_SIGN   --anchor-file reports/auto-anchors/auto-anchor-20261231T111000Z.json   --anchor-signing-key-env AISEC_AUDIT_SIGN --json
+
+# 5) 锚点目录在日志目录内：拒绝并退出 2，且不创建目录
+aisec-eval audit-anchor-auto reports/sched-logs/audit.jsonl   --anchor-dir reports/sched-logs/anchors --interval-seconds 3600   --now 2026-12-31T12:10:00Z --signing-key-env AISEC_AUDIT_SIGN --json
+
+# 6) 截断日志后再次 tick：退出 1，reason="anchor_verification_failed"，不生成新锚点
+head -n 1 reports/sched-logs/audit.jsonl > reports/sched-logs/audit-truncated.jsonl
+aisec-eval audit-anchor-auto reports/sched-logs/audit-truncated.jsonl   --anchor-dir reports/auto-anchors --interval-seconds 3600   --now 2026-12-31T12:10:00Z --signing-key-env AISEC_AUDIT_SIGN --json
+
+# 7) 实际交由 OS 调度器时按固定 tick 调用（示例：每 5 分钟检查一次，每小时最多生成一个锚点）
+# */5 * * * * cd /srv/aisec && AISEC_AUDIT_SIGN=... aisec-eval audit-anchor-auto \
+#   /var/lib/aisec/audit.jsonl --anchor-dir /mnt/secure/aisec-anchors \
+#   --interval-seconds 3600 --retention 24 --signing-key-env AISEC_AUDIT_SIGN >> /var/log/aisec-anchor.log 2>&1
+```
+
+期望结果：第 1 步退出 0，`ok=true`、`due=true`、`anchored=true`、`reason="anchored"`、`next_due_at="2026-12-31T11:10:00Z"`，生成 `auto-anchor-20261231T101000Z.json` 且 `entries=2`、`signature_algorithm` 为 `hmac-sha256`、密钥不落盘；第 2 步退出 0，`due=false`、`anchored=false`、`reason="not_due"`、`pruned=[]`，目录仍只有 1 个锚点；第 3 步退出 0，生成 `auto-anchor-20261231T111000Z.json`，`pruned` 含 `auto-anchor-20261231T101000Z.json`，目录仅剩最新锚点；第 4 步退出 0，`anchor.anchor_entries=2`、`anchor.log_grew=false`；第 5 步退出 2，stderr 含「自动锚定目录必须位于审计日志目录之外」且目录未创建；第 6 步退出 1，`ok=false`、`anchored=false`、`reason="anchor_verification_failed"`，`errors` 含「前缀与锚点不匹配」，锚点目录无新文件。边界：该命令是一次调度 tick，不内置守护进程或计划任务安装器；锚点仍应带外保存并与日志权限分离，`--now`/`anchored_at` 依赖本机 UTC 时钟，不是可信时间戳。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.58.0 .
-docker run --rm ai-security-eval:0.58.0 --version
-docker run --rm ai-security-eval:0.58.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.58.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.59.0 .
+docker run --rm ai-security-eval:0.59.0 --version
+docker run --rm ai-security-eval:0.59.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.59.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.58.0-py3-none-any.whl ai_security_eval-0.58.0.tar.gz
+sha256sum ai_security_eval-0.59.0-py3-none-any.whl ai_security_eval-0.59.0.tar.gz
 ```
 
-本版本（0.58.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.62 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.59.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.63 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

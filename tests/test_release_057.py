@@ -769,5 +769,5 @@ def test_audit_log_limits_and_version(tmp_path, capsys, monkeypatch):
     assert code == 2 and "超过大小上限" in err
     monkeypatch.setattr(audit_log, "AUDIT_LOG_MAX_BYTES", 64 * 1024 * 1024)
 
-    assert __version__ == "0.58.0"
+    assert __version__ == "0.59.0"
     assert first["schema_version"] == "aisec-audit-log-entry/1"

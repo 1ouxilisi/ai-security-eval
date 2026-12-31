@@ -1,4 +1,4 @@
-"""Tests for 0.58.0 signed external anchors for the audit log."""
+"""Tests for 0.59.0 signed external anchors for the audit log."""
 
 from __future__ import annotations
 
@@ -782,9 +782,9 @@ def test_audit_anchor_help_and_version(capsys):
         captured = capsys.readouterr()
         return code, captured.out, captured.err
 
-    assert __version__ == "0.58.0"
+    assert __version__ == "0.59.0"
     code, out, err = run_exit(["--version"])
-    assert code == 0 and out.strip() == "aisec-eval 0.58.0"
+    assert code == 0 and out.strip() == "aisec-eval 0.59.0"
     code, out, err = run_exit(["audit-anchor", "--help"])
     assert code == 0 and err == ""
     for flag in ("--output", "--anchored-at", "--signing-key-env", "--json"):

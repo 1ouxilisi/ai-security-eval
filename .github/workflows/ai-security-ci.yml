@@ -59,7 +59,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.58.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.59.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -424,6 +424,11 @@ jobs:
           aisec-eval audit-anchor --help | grep -q -- "--signing-key-env"
           aisec-eval audit-verify --help | grep -q -- "--anchor-file"
           aisec-eval audit-verify --help | grep -q -- "--anchor-signing-key-env"
+          aisec-eval audit-anchor-auto --help | grep -q -- "--anchor-dir"
+          aisec-eval audit-anchor-auto --help | grep -q -- "--interval-seconds"
+          aisec-eval audit-anchor-auto --help | grep -q -- "--retention"
+          aisec-eval audit-anchor-auto --help | grep -q -- "--now"
+          aisec-eval audit-anchor-auto --help | grep -q -- "--signing-key-env"
           aisec-eval suite --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--repeat"
           aisec-eval ci --help | grep -q -- "--repeat"
@@ -709,6 +714,46 @@ jobs:
               anchor_tampered.write_text(anchor_file.read_text(encoding="utf-8").replace('"entries":2', '"entries":3', 1), encoding="utf-8")
               p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_WHEEL_AUDIT", "--anchor-file", str(anchor_tampered), "--anchor-signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
               assert p.returncode == 2 and "审计锚点签名校验失败" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              auto_log = root / "audit-auto.jsonl"
+              for auto_idx, auto_ts in enumerate(["2026-12-31T10:00:00Z", "2026-12-31T10:05:00Z"], 1):
+                  p = subprocess.run(["aisec-eval", "audit-append", str(auto_log), "--event", f"auto-entry-{auto_idx}", "--timestamp", auto_ts, "--signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              with tempfile.TemporaryDirectory() as auto_td:
+                  auto_dir = Path(auto_td) / "anchors"
+                  def run_auto(now, *extra, log_path=None):
+                      cmd = ["aisec-eval", "audit-anchor-auto", str(log_path or auto_log), "--anchor-dir", str(auto_dir), "--interval-seconds", "3600", "--now", now, "--signing-key-env", "AISEC_WHEEL_AUDIT"]
+                      cmd += list(extra) + ["--json"]
+                      return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  p = run_auto("2026-12-31T10:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa1 = json.loads(p.stdout)
+                  assert aa1["ok"] is True and aa1["due"] is True and aa1["anchored"] is True and aa1["anchor"]["entries"] == 2, aa1
+                  auto_first = auto_dir / "auto-anchor-20261231T101000Z.json"
+                  assert auto_first.is_file() and audit_key not in auto_first.read_text(encoding="utf-8"), "auto anchor missing or leaked key"
+                  p = run_auto("2026-12-31T10:30:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa2 = json.loads(p.stdout)
+                  assert aa2["ok"] is True and aa2["due"] is False and aa2["anchored"] is False and aa2["reason"] == "not_due", aa2
+                  p = run_auto("2026-12-31T11:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa3 = json.loads(p.stdout)
+                  assert aa3["ok"] is True and aa3["anchored"] is True and aa3["pruned"] == [], aa3
+                  p = subprocess.run(["aisec-eval", "audit-append", str(auto_log), "--event", "auto-entry-3", "--timestamp", "2026-12-31T12:05:00Z", "--signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  p = run_auto("2026-12-31T13:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa4 = json.loads(p.stdout)
+                  assert aa4["ok"] is True and aa4["anchored"] is True and aa4["anchor"]["entries"] == 3 and len(aa4["pruned"]) == 1, aa4
+                  assert sorted(x.name for x in auto_dir.glob("auto-anchor-*.json")) == ["auto-anchor-20261231T111000Z.json", "auto-anchor-20261231T131000Z.json"], list(auto_dir.iterdir())
+                  p = subprocess.run(["aisec-eval", "audit-anchor-auto", str(auto_log), "--anchor-dir", str(root / "inside-anchors"), "--interval-seconds", "3600", "--now", "2026-12-31T13:10:00Z", "--signing-key-env", "AISEC_WHEEL_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 2 and "位于审计日志目录之外" in p.stderr and not (root / "inside-anchors").exists(), (p.returncode, p.stdout, p.stderr)
+                  auto_truncated = root / "audit-auto-truncated.jsonl"
+                  auto_truncated.write_bytes(auto_log.read_bytes().splitlines(keepends=True)[0])
+                  p = run_auto("2026-12-31T14:10:00Z", log_path=auto_truncated)
+                  assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+                  aat = json.loads(p.stdout)
+                  assert aat["ok"] is False and aat["anchored"] is False and aat["reason"] == "anchor_verification_failed" and any("前缀与锚点不匹配" in e for e in aat["errors"]), aat
+                  print("wheel auto anchor gate OK")
               print("wheel audit log gate OK")
           print("wheel key revocation gate OK")
           PY
@@ -1994,6 +2039,46 @@ jobs:
               anchor_tampered.write_text(anchor_file.read_text(encoding="utf-8").replace('"entries":2', '"entries":3', 1), encoding="utf-8")
               p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--anchor-file", str(anchor_tampered), "--anchor-signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
               assert p.returncode == 2 and "审计锚点签名校验失败" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              auto_log = root / "audit-auto.jsonl"
+              for auto_idx, auto_ts in enumerate(["2026-12-31T10:00:00Z", "2026-12-31T10:05:00Z"], 1):
+                  p = subprocess.run(["aisec-eval", "audit-append", str(auto_log), "--event", f"auto-entry-{auto_idx}", "--timestamp", auto_ts, "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              with tempfile.TemporaryDirectory() as auto_td:
+                  auto_dir = Path(auto_td) / "anchors"
+                  def run_auto(now, *extra, log_path=None):
+                      cmd = ["aisec-eval", "audit-anchor-auto", str(log_path or auto_log), "--anchor-dir", str(auto_dir), "--interval-seconds", "3600", "--now", now, "--signing-key-env", "AISEC_CONTAINER_AUDIT"]
+                      cmd += list(extra) + ["--json"]
+                      return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  p = run_auto("2026-12-31T10:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa1 = json.loads(p.stdout)
+                  assert aa1["ok"] is True and aa1["due"] is True and aa1["anchored"] is True and aa1["anchor"]["entries"] == 2, aa1
+                  auto_first = auto_dir / "auto-anchor-20261231T101000Z.json"
+                  assert auto_first.is_file() and audit_key not in auto_first.read_text(encoding="utf-8"), "auto anchor missing or leaked key"
+                  p = run_auto("2026-12-31T10:30:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa2 = json.loads(p.stdout)
+                  assert aa2["ok"] is True and aa2["due"] is False and aa2["anchored"] is False and aa2["reason"] == "not_due", aa2
+                  p = run_auto("2026-12-31T11:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa3 = json.loads(p.stdout)
+                  assert aa3["ok"] is True and aa3["anchored"] is True and aa3["pruned"] == [], aa3
+                  p = subprocess.run(["aisec-eval", "audit-append", str(auto_log), "--event", "auto-entry-3", "--timestamp", "2026-12-31T12:05:00Z", "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  p = run_auto("2026-12-31T13:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa4 = json.loads(p.stdout)
+                  assert aa4["ok"] is True and aa4["anchored"] is True and aa4["anchor"]["entries"] == 3 and len(aa4["pruned"]) == 1, aa4
+                  assert sorted(x.name for x in auto_dir.glob("auto-anchor-*.json")) == ["auto-anchor-20261231T111000Z.json", "auto-anchor-20261231T131000Z.json"], list(auto_dir.iterdir())
+                  p = subprocess.run(["aisec-eval", "audit-anchor-auto", str(auto_log), "--anchor-dir", str(root / "inside-anchors"), "--interval-seconds", "3600", "--now", "2026-12-31T13:10:00Z", "--signing-key-env", "AISEC_CONTAINER_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 2 and "位于审计日志目录之外" in p.stderr and not (root / "inside-anchors").exists(), (p.returncode, p.stdout, p.stderr)
+                  auto_truncated = root / "audit-auto-truncated.jsonl"
+                  auto_truncated.write_bytes(auto_log.read_bytes().splitlines(keepends=True)[0])
+                  p = run_auto("2026-12-31T14:10:00Z", log_path=auto_truncated)
+                  assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+                  aat = json.loads(p.stdout)
+                  assert aat["ok"] is False and aat["anchored"] is False and aat["reason"] == "anchor_verification_failed" and any("前缀与锚点不匹配" in e for e in aat["errors"]), aat
+                  print("container auto anchor gate OK")
               print("container audit log gate OK")
           print("container key revocation gate OK")
           PY
@@ -5412,6 +5497,46 @@ jobs:
               anchor_tampered.write_text(anchor_file.read_text(encoding="utf-8").replace('"entries":2', '"entries":3', 1), encoding="utf-8")
               p = subprocess.run(["aisec-eval", "audit-verify", str(audit_log), "--signing-key-env", "AISEC_DEMO_AUDIT", "--anchor-file", str(anchor_tampered), "--anchor-signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
               assert p.returncode == 2 and "审计锚点签名校验失败" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              auto_log = root / "audit-auto.jsonl"
+              for auto_idx, auto_ts in enumerate(["2026-12-31T10:00:00Z", "2026-12-31T10:05:00Z"], 1):
+                  p = subprocess.run(["aisec-eval", "audit-append", str(auto_log), "--event", f"auto-entry-{auto_idx}", "--timestamp", auto_ts, "--signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              with tempfile.TemporaryDirectory() as auto_td:
+                  auto_dir = Path(auto_td) / "anchors"
+                  def run_auto(now, *extra, log_path=None):
+                      cmd = ["aisec-eval", "audit-anchor-auto", str(log_path or auto_log), "--anchor-dir", str(auto_dir), "--interval-seconds", "3600", "--now", now, "--signing-key-env", "AISEC_DEMO_AUDIT"]
+                      cmd += list(extra) + ["--json"]
+                      return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  p = run_auto("2026-12-31T10:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa1 = json.loads(p.stdout)
+                  assert aa1["ok"] is True and aa1["due"] is True and aa1["anchored"] is True and aa1["anchor"]["entries"] == 2, aa1
+                  auto_first = auto_dir / "auto-anchor-20261231T101000Z.json"
+                  assert auto_first.is_file() and audit_key not in auto_first.read_text(encoding="utf-8"), "auto anchor missing or leaked key"
+                  p = run_auto("2026-12-31T10:30:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa2 = json.loads(p.stdout)
+                  assert aa2["ok"] is True and aa2["due"] is False and aa2["anchored"] is False and aa2["reason"] == "not_due", aa2
+                  p = run_auto("2026-12-31T11:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa3 = json.loads(p.stdout)
+                  assert aa3["ok"] is True and aa3["anchored"] is True and aa3["pruned"] == [], aa3
+                  p = subprocess.run(["aisec-eval", "audit-append", str(auto_log), "--event", "auto-entry-3", "--timestamp", "2026-12-31T12:05:00Z", "--signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  p = run_auto("2026-12-31T13:10:00Z", "--retention", "2")
+                  assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                  aa4 = json.loads(p.stdout)
+                  assert aa4["ok"] is True and aa4["anchored"] is True and aa4["anchor"]["entries"] == 3 and len(aa4["pruned"]) == 1, aa4
+                  assert sorted(x.name for x in auto_dir.glob("auto-anchor-*.json")) == ["auto-anchor-20261231T111000Z.json", "auto-anchor-20261231T131000Z.json"], list(auto_dir.iterdir())
+                  p = subprocess.run(["aisec-eval", "audit-anchor-auto", str(auto_log), "--anchor-dir", str(root / "inside-anchors"), "--interval-seconds", "3600", "--now", "2026-12-31T13:10:00Z", "--signing-key-env", "AISEC_DEMO_AUDIT", "--json"], capture_output=True, text=True, encoding="utf-8", env=audit_env)
+                  assert p.returncode == 2 and "位于审计日志目录之外" in p.stderr and not (root / "inside-anchors").exists(), (p.returncode, p.stdout, p.stderr)
+                  auto_truncated = root / "audit-auto-truncated.jsonl"
+                  auto_truncated.write_bytes(auto_log.read_bytes().splitlines(keepends=True)[0])
+                  p = run_auto("2026-12-31T14:10:00Z", log_path=auto_truncated)
+                  assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+                  aat = json.loads(p.stdout)
+                  assert aat["ok"] is False and aat["anchored"] is False and aat["reason"] == "anchor_verification_failed" and any("前缀与锚点不匹配" in e for e in aat["errors"]), aat
+                  print("demo auto anchor gate OK")
               print("demo audit log gate OK")
           print("key revocation gate (demo) OK")
           PY

@@ -29,7 +29,7 @@ import json
 import os
 import re
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,10 @@ AUDIT_LOG_MAX_ENTRIES = 100000
 AUDIT_LINE_MAX_BYTES = 64 * 1024
 AUDIT_EVENT_MAX_CHARS = 200
 AUDIT_NOTE_MAX_CHARS = 2000
+AUDIT_ANCHOR_AUTO_MIN_INTERVAL_SECONDS = 60
+AUDIT_ANCHOR_AUTO_MAX_INTERVAL_SECONDS = 366 * 24 * 60 * 60
+AUDIT_ANCHOR_AUTO_MAX_RETENTION = 10000
+AUDIT_ANCHOR_AUTO_PREFIX = "auto-anchor-"
 GENESIS_HASH = "0" * 64
 
 _HMAC_ALGORITHM = "hmac-sha256"
@@ -63,6 +67,7 @@ _KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _HMAC_SIGNATURE_RE = re.compile(r"^[0-9a-f]{64}$")
 _ED25519_SIGNATURE_RE = re.compile(r"^[0-9a-f]{128}$")
 _TIMESTAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+_AUTO_ANCHOR_NAME_RE = re.compile(r"^auto-anchor-[0-9]{8}T[0-9]{6}Z\.json$")
 
 _ENTRY_REQUIRED_KEYS = {
     "schema_version",
@@ -853,6 +858,274 @@ def create_audit_anchor(
         "signature_key_id": signature["key_id"],
         "signature_verified": True,
     }
+
+
+def _list_auto_anchor_files(anchor_dir: Path) -> list[Path]:
+    try:
+        entries = list(anchor_dir.iterdir())
+    except OSError as exc:
+        raise AuditLogError(f"无法读取自动锚点目录 {anchor_dir}：{exc}") from exc
+    selected: list[Path] = []
+    for entry in entries:
+        if not entry.name.startswith(AUDIT_ANCHOR_AUTO_PREFIX):
+            continue
+        if entry.is_symlink():
+            raise AuditLogError(f"自动锚点路径不能是符号链接：{entry}")
+        if not _AUTO_ANCHOR_NAME_RE.match(entry.name):
+            continue
+        if not entry.is_file():
+            raise AuditLogError(f"自动锚点路径不是普通文件：{entry}")
+        selected.append(entry)
+    selected.sort(key=lambda item: item.name)
+    return selected
+
+
+def _path_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _next_due_at(base: datetime, seconds: int) -> str | None:
+    try:
+        return _format_utc_timestamp(base + timedelta(seconds=seconds))
+    except OverflowError:
+        return None
+
+
+def run_scheduled_audit_anchor(
+    log_path: str | os.PathLike[str],
+    anchor_dir: str | os.PathLike[str],
+    *,
+    signing_key: bytes | str,
+    interval_seconds: int,
+    retention: int | None = None,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Create a signed anchor when the schedule is due, or report ``not_due``.
+
+    The command is a one-shot scheduler tick intended to be invoked by cron,
+    systemd timers or Windows Task Scheduler.  It uses the same signed anchor
+    format as :func:`create_audit_anchor`, stores only timestamped
+    ``auto-anchor-*.json`` files in a dedicated directory outside the log's
+    directory, serialises concurrent ticks with a host-local run lock and
+    never rewrites existing anchors.
+    """
+    validate_audit_signing_key(signing_key)
+    if (
+        isinstance(interval_seconds, bool)
+        or not isinstance(interval_seconds, int)
+        or interval_seconds < AUDIT_ANCHOR_AUTO_MIN_INTERVAL_SECONDS
+        or interval_seconds > AUDIT_ANCHOR_AUTO_MAX_INTERVAL_SECONDS
+    ):
+        raise AuditLogError(
+            "interval_seconds 必须是 "
+            f"{AUDIT_ANCHOR_AUTO_MIN_INTERVAL_SECONDS}.."
+            f"{AUDIT_ANCHOR_AUTO_MAX_INTERVAL_SECONDS} 的整数"
+        )
+    if retention is not None and (
+        isinstance(retention, bool)
+        or not isinstance(retention, int)
+        or retention < 1
+        or retention > AUDIT_ANCHOR_AUTO_MAX_RETENTION
+    ):
+        raise AuditLogError(
+            f"retention 必须是 1..{AUDIT_ANCHOR_AUTO_MAX_RETENTION} 的整数"
+        )
+    now_text = (
+        _format_utc_timestamp(_parse_utc_timestamp(now, "now"))
+        if now is not None
+        else _now_utc_timestamp()
+    )
+    now_dt = _parse_utc_timestamp(now_text, "now")
+    log = Path(log_path)
+    anchor_root = Path(anchor_dir)
+    if anchor_root.is_symlink():
+        raise AuditLogError(f"自动锚定目录不能是符号链接：{anchor_root}")
+    if anchor_root.exists() and not anchor_root.is_dir():
+        raise AuditLogError(f"自动锚定目录路径不是目录：{anchor_root}")
+    try:
+        log_parent = log.resolve(strict=False).parent
+        anchor_resolved = anchor_root.resolve(strict=False)
+    except OSError as exc:
+        raise AuditLogError(f"无法解析自动锚定路径：{exc}") from exc
+    if _path_within(anchor_resolved, log_parent):
+        raise AuditLogError(
+            "自动锚定目录必须位于审计日志目录之外"
+            f"（日志目录 {log_parent}，锚点目录 {anchor_resolved}）"
+        )
+    if not anchor_root.exists():
+        try:
+            anchor_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise AuditLogError(f"无法创建自动锚定目录 {anchor_root}：{exc}") from exc
+    if anchor_root.is_symlink() or not anchor_root.is_dir():
+        raise AuditLogError(f"自动锚定目录无效：{anchor_root}")
+
+    try:
+        lock = RunLock(anchor_root, "audit-anchor-auto", str(log.resolve()))
+        lock.acquire()
+    except (RunLockError, OSError) as exc:
+        raise AuditLogError(f"无法获取自动锚定运行锁：{exc}") from exc
+
+    def _report(
+        *,
+        ok: bool,
+        due: bool | None,
+        anchored: bool,
+        reason: str,
+        next_due_at: str | None = None,
+        latest_anchor: dict[str, Any] | None = None,
+        anchor: dict[str, Any] | None = None,
+        pruned: list[str] | None = None,
+        errors: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "ok": ok,
+            "log": str(log),
+            "anchor_dir": str(anchor_root),
+            "now": now_text,
+            "interval_seconds": interval_seconds,
+            "retention": retention,
+            "due": due,
+            "anchored": anchored,
+            "reason": reason,
+            "next_due_at": next_due_at,
+            "latest_anchor": latest_anchor,
+            "anchor": anchor,
+            "pruned": list(pruned or []),
+            "errors": list(errors or []),
+        }
+
+    try:
+        auto_files = _list_auto_anchor_files(anchor_root)
+        latest_path: Path | None = auto_files[-1] if auto_files else None
+        latest_summary: dict[str, Any] | None = None
+        latest_dt: datetime | None = None
+        try:
+            if latest_path is not None:
+                verification = verify_audit_log_file(
+                    log, anchor_path=latest_path, anchor_signing_key=signing_key
+                )
+                block = verification.get("anchor")
+                if isinstance(block, dict):
+                    latest_summary = {
+                        "anchor": str(latest_path),
+                        "file_sha256": block.get("file_sha256"),
+                        "anchored_at": block.get("anchored_at"),
+                        "entries": block.get("anchor_entries"),
+                        "log_size": block.get("anchor_log_size"),
+                        "prefix_sha256": block.get("anchor_prefix_sha256"),
+                        "head_hash": block.get("anchor_head_hash"),
+                    }
+            else:
+                verification = verify_audit_log_file(log)
+        except AuditLogError as exc:
+            return _report(
+                ok=False,
+                due=None,
+                anchored=False,
+                reason="anchor_verification_failed",
+                latest_anchor=latest_summary,
+                errors=[str(exc)],
+            )
+        if not verification["ok"]:
+            return _report(
+                ok=False,
+                due=None,
+                anchored=False,
+                reason="anchor_verification_failed",
+                latest_anchor=latest_summary,
+                errors=list(verification.get("errors") or ["审计日志或锚点校验失败"]),
+            )
+        if latest_summary is not None:
+            latest_dt = _parse_utc_timestamp(
+                latest_summary["anchored_at"], "最新锚点 anchored_at"
+            )
+            if now_dt < latest_dt:
+                return _report(
+                    ok=False,
+                    due=None,
+                    anchored=False,
+                    reason="clock_skew",
+                    latest_anchor=latest_summary,
+                    errors=[
+                        f"当前调度时间 {now_text} 早于最新锚点 anchored_at "
+                        f"{latest_summary['anchored_at']}"
+                    ],
+                )
+            due = (now_dt - latest_dt).total_seconds() >= interval_seconds
+            next_due_text = _next_due_at(latest_dt, interval_seconds)
+        else:
+            due = True
+            next_due_text = None
+        if not due:
+            return _report(
+                ok=True,
+                due=False,
+                anchored=False,
+                reason="not_due",
+                next_due_at=next_due_text,
+                latest_anchor=latest_summary,
+            )
+        compact_now = now_text.replace("-", "").replace(":", "")
+        output = anchor_root / f"{AUDIT_ANCHOR_AUTO_PREFIX}{compact_now}.json"
+        if output.exists() or output.is_symlink():
+            return _report(
+                ok=False,
+                due=True,
+                anchored=False,
+                reason="anchor_failed",
+                latest_anchor=latest_summary,
+                errors=[f"自动锚点文件已存在，拒绝覆盖：{output}"],
+            )
+        try:
+            created = create_audit_anchor(
+                log, output, signing_key=signing_key, anchored_at=now_text
+            )
+        except AuditLogError as exc:
+            return _report(
+                ok=False,
+                due=True,
+                anchored=False,
+                reason="anchor_failed",
+                latest_anchor=latest_summary,
+                errors=[str(exc)],
+            )
+        pruned: list[str] = []
+        prune_errors: list[str] = []
+        if retention is not None:
+            try:
+                after_files = _list_auto_anchor_files(anchor_root)
+            except AuditLogError as exc:
+                prune_errors.append(str(exc))
+                after_files = []
+            excess = max(0, len(after_files) - retention)
+            for old in after_files[:excess]:
+                if old == output:
+                    continue
+                try:
+                    old.unlink()
+                except OSError as exc:
+                    prune_errors.append(f"无法清理旧自动锚点 {old}：{exc}")
+                else:
+                    pruned.append(str(old))
+        next_after = _next_due_at(now_dt, interval_seconds)
+        return _report(
+            ok=not prune_errors,
+            due=True,
+            anchored=True,
+            reason="prune_failed" if prune_errors else "anchored",
+            next_due_at=next_after,
+            latest_anchor=latest_summary,
+            anchor=created,
+            pruned=pruned,
+            errors=prune_errors,
+        )
+    finally:
+        lock.release()
 
 
 def verify_audit_log_file(
