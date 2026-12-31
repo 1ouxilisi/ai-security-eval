@@ -41,6 +41,7 @@ from .key_policy import (
     KeyRevocationList,
     bind_key_revocation_policy,
     load_key_revocation_file,
+    validate_key_revocation_policy,
     write_key_revocation_file,
 )
 from .keys import KeyMaterialError, write_ed25519_keypair
@@ -830,6 +831,9 @@ def cmd_suite(args: argparse.Namespace) -> int:
         expected_baseline_manifest_sha256=args.expected_baseline_manifest_sha256,
         expected_baseline_manifest_key_id=args.expected_baseline_manifest_key_id,
         key_revocation_file=getattr(args, "key_revocation_file", None),
+        revocation_signing_key_env=getattr(
+            args, "revocation_signing_key_env", None
+        ),
     ))
 
 
@@ -907,10 +911,28 @@ def _load_key_revocation(
 ) -> tuple[KeyRevocationList | None, int | None]:
     """Load and validate --key-revocation-file before any verification work."""
     path_text = getattr(args, "key_revocation_file", None)
+    env_name = getattr(args, "revocation_signing_key_env", None)
     if not path_text:
+        if env_name:
+            print(
+                "错误：--revocation-signing-key-env 需要同时指定 --key-revocation-file",
+                file=sys.stderr,
+            )
+            return None, 2
         return None, None
+    revocation_key: bytes | None = None
+    if env_name:
+        raw_key = os.environ.get(env_name)
+        if not raw_key:
+            print(
+                f"错误：环境变量 {env_name} 未设置或为空（吊销列表签名验证密钥）",
+                file=sys.stderr,
+            )
+            return None, 2
+        revocation_key = raw_key.encode("utf-8")
     try:
         policy = load_key_revocation_file(path_text)
+        policy = validate_key_revocation_policy(policy, signing_key=revocation_key)
     except KeyRevocationError as exc:
         print(f"错误：--key-revocation-file 无效：{exc}", file=sys.stderr)
         return None, 2
@@ -1612,12 +1634,33 @@ def cmd_keygen(args: argparse.Namespace) -> int:
 
 
 def cmd_key_revoke(args: argparse.Namespace) -> int:
+    signing_key: bytes | None = None
+    if args.signing_key_env:
+        raw_key = os.environ.get(args.signing_key_env)
+        if not raw_key:
+            print(
+                f"错误：环境变量 {args.signing_key_env} 未设置或为空（吊销列表签名密钥）",
+                file=sys.stderr,
+            )
+            return 2
+        signing_key = raw_key.encode("utf-8")
+    if signing_key is None and (
+        args.issued_at is not None or args.valid_days is not None
+    ):
+        print(
+            "错误：--issued-at 或 --valid-days 需要同时通过 --signing-key-env 指定吊销列表签名密钥",
+            file=sys.stderr,
+        )
+        return 2
     try:
         report = write_key_revocation_file(
             args.output,
             args.key_id,
             reason=args.reason,
             replace=bool(args.replace),
+            signing_key=signing_key,
+            issued_at=args.issued_at,
+            valid_days=args.valid_days,
         )
     except KeyRevocationError as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -1625,12 +1668,15 @@ def cmd_key_revoke(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
+    suffix = ""
+    if report.get("next_update"):
+        suffix = f" 有效期至={report['next_update']}"
     print(
         f"吊销列表已更新：{report['revocation_file']} "
         f"已吊销={report['revoked_count']} "
         f"新增={len(report['added_key_ids'])} "
         f"已存在={len(report['existing_key_ids'])} "
-        f"sha256={report['file_sha256']}"
+        f"sha256={report['file_sha256']}{suffix}"
     )
     return 0
 
@@ -1643,6 +1689,15 @@ def _add_key_revocation_option(parser: argparse.ArgumentParser) -> None:
         help=(
             "密钥吊销列表 JSON（schema aisec-key-revocation-list/1）；"
             "本次命令的所有签名校验都会拒绝列表中的 key_id（需同时提供签名密钥环境变量）"
+        ),
+    )
+    parser.add_argument(
+        "--revocation-signing-key-env",
+        default=None,
+        metavar="VAR",
+        help=(
+            "吊销列表签名验证密钥所在环境变量（HMAC secret 或 Ed25519 公钥/私钥 spec）；"
+            "带 signature 的吊销列表必须提供，带有效期列表还会校验收签时间窗"
         ),
     )
 
@@ -1677,6 +1732,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="本次新增条目的吊销原因（可选，<=500 字符）")
     krp.add_argument("--replace", action="store_true",
                      help="覆盖已有文件，仅保留本次提供的 key_id")
+    krp.add_argument("--signing-key-env", default=None, metavar="VAR",
+                     help="吊销列表签名密钥所在环境变量（HMAC secret 或 Ed25519 私钥 spec）；提供时输出签名列表")
+    krp.add_argument("--issued-at", default=None, metavar="UTC",
+                     help="签名列表生效时间（UTC 秒级 YYYY-MM-DDTHH:MM:SSZ，默认当前时间）")
+    krp.add_argument("--valid-days", type=int, default=None, metavar="N",
+                     help="签名列表有效期天数（1..3650，默认 30）；到期后校验方 fail-closed")
     krp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
     krp.set_defaults(func=cmd_key_revoke)
 

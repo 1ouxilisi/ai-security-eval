@@ -1,4 +1,4 @@
-# 外部复现指南（0.55.0）
+# 外部复现指南（0.56.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.55.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.55.0
+pip install ai_security_eval-0.56.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.56.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-055 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-055\Scripts\python.exe dist\ai_security_eval-0.55.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-056 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-056\Scripts\python.exe dist\ai_security_eval-0.56.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-055\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-056\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.55.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.56.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换、0.54 的来源链祖先递归外部固定与 0.55 的签名密钥吊销列表
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换、0.54 的来源链祖先递归外部固定、0.55 的签名密钥吊销列表与 0.56 的签名且带有效期的吊销列表
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -628,19 +628,54 @@ aisec-eval key-revoke --output reports/revocations.json --key-id <新key_id> --r
 
 期望结果：第 1 步退出 0，JSON 含 `schema_version=aisec-key-revocation-list/1`、`revocation_file`、`file_sha256`、`revoked_count`、`added_key_ids`/`existing_key_ids` 与 `revoked_keys`；第 2 步当签名 `key_id` 被吊销时退出 1，报告 `signature.revoked=true`、`signature.verified=false`、`manifest_errors` 含「manifest 签名已被吊销（key_id=...，原因：...）」，顶层 `key_revocation={enabled,source,file_sha256,revoked_count,revoked_keys,matched_key_ids}`；未命中时退出 0、`signature.revoked=false` 且文本成功输出追加 `吊销列表=matched/revoked`；未启用 `--key-revocation-file` 时报告不出现 `key_revocation`，输出与 0.54.0 一致。仅带 `--key-revocation-file` 未提供 `--signing-key-env`（`ci`/`suite` 为未提供任何实际使用的签名密钥 env）、列表不存在/JSON 非法/未知字段/重复字段/重复 key_id/空 reason/超过 1 MiB 或 10,000 条、或以已被吊销的签名密钥继续签名均退出 2。`ci` 配置等价键为 `key_revocation_file`（相对配置文件目录解析）；`suite` 需提供实际使用的 `--manifest-signing-key-env` 或 `--baseline-signing-key-env`。吊销列表仅做本地 `key_id` 匹配，不提供在线 OCSP/CRL、分发、自动轮换或密钥托管，列表可信来源与更新时机由调用方负责。
 
+### 签名且带有效期的吊销列表（0.56.0）
+
+0.56.0 把 0.55.0 边界中的「吊销列表不提供有效期」升级：`aisec-key-revocation-list/1` 顶层可带可选 `issued_at`/`next_update`（UTC 秒级 `YYYY-MM-DDTHH:MM:SSZ`，必须成对且 `next_update > issued_at`）与 `signature={algorithm:"hmac-sha256"|"ed25519", key_id, value}`（带签名必须同时带有效期；签名覆盖去掉 `signature` 后的规范 JSON `ensure_ascii=False,sort_keys=True,separators=(",",":")`）；旧 0.55 无签名无时间戳列表保持完全兼容。
+
+```bash
+# 1) 用独立密钥签发带 30 天有效期的吊销列表（默认当前 UTC；--valid-days 1..3650）
+export AISEC_REVOKE_SIGN='@reports/ed25519-keys/ed25519-private.json'
+aisec-eval key-revoke --output reports/revocations-signed.json \
+  --key-id <要吊销的16位key_id> --reason "key rotated" \
+  --signing-key-env AISEC_REVOKE_SIGN --valid-days 30 --json
+# JSON 含 issued_at/next_update/signature_algorithm/signature_key_id/signature_verified=true
+
+# 2) 验签时同时提供签名验证密钥；有效期按本机 UTC 校验
+export AISEC_REVOKE_VERIFY='@reports/ed25519-keys/ed25519-public.json'
+aisec-eval verify-manifest reports/ci-signed-manifest.json \
+  --require-status passed --require-signature --signing-key-env AISEC_VERIFY_KEY \
+  --key-revocation-file reports/revocations-signed.json \
+  --revocation-signing-key-env AISEC_REVOKE_VERIFY --json
+
+# 3) 更新既有签名列表必须用同一签名密钥校验旧签名；--replace 可用新密钥重建实现轮换
+aisec-eval key-revoke --output reports/revocations-signed.json \
+  --key-id <另一key_id> --signing-key-env AISEC_REVOKE_SIGN --json
+aisec-eval key-revoke --output reports/revocations-signed.json \
+  --key-id <另一key_id> --signing-key-env AISEC_REVOKE_NEW_KEY --replace --json
+
+# 4) 过期列表 fail-closed：--issued-at 固定签发时刻 + --valid-days 1 生成已过期列表
+aisec-eval key-revoke --output reports/revocations-expired.json --key-id <key_id> \
+  --signing-key-env AISEC_REVOKE_SIGN --issued-at 2020-01-01T00:00:00Z --valid-days 1 --json
+aisec-eval verify-manifest reports/ci-signed-manifest.json \
+  --signing-key-env AISEC_VERIFY_KEY --key-revocation-file reports/revocations-expired.json \
+  --revocation-signing-key-env AISEC_REVOKE_VERIFY --json   # 退出 2，错误含「吊销列表已过期」
+```
+
+期望结果：第 1 步退出 0，签名列表在基础字段外含 `issued_at`/`next_update`/`signature_algorithm`/`signature_key_id`/`signature_verified=true`，文本摘要追加 `有效期至=...`；第 2 步报告 `key_revocation` 在旧 6 键基础上追加 `issued_at`/`next_update` 与 `signature={algorithm,key_id,verified:true}`；签名 `key_id` 被吊销时仍退出 1 且 `key_revocation.signature.verified=true`；未传 `--revocation-signing-key-env` 退出 2 且错误含「吊销列表已签名，必须通过 --revocation-signing-key-env 提供验证密钥」；错误验证密钥/签名不符、带签名缺有效期、时间戳格式非法或 `next_update <= issued_at` 均退出 2；`now < issued_at` 退出 2 且错误含「吊销列表尚未生效」，`now >= next_update` 退出 2 且错误含「吊销列表已过期」。仅传 `--issued-at`/`--valid-days` 而无 `--signing-key-env` 退出 2；已有签名列表无签名密钥更新退出 2 且提示必须提供签名密钥；未签名列表提供 `--revocation-signing-key-env` 退出 2；旧 0.55 无签名列表不带验证密钥时行为与 0.55.0 一致。7 个验签入口（`verify-manifest`/`verify-lineage-snapshot`/`sign-lineage-snapshot`/`bundle`/`verify-bundle`/`ci`/`suite`）使用同一 `--revocation-signing-key-env` 语义，CI 配置等价键 `revocation_signing_key_env` 需同时设置 `key_revocation_file`。有效期依赖本机 UTC 时钟，列表与验证密钥的分发/更新时机由调用方负责；仍不提供在线分发/CRL/OCSP、可信时间戳、不可变审计日志、HSM 或自动轮换。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.55.0 .
-docker run --rm ai-security-eval:0.55.0 --version
-docker run --rm ai-security-eval:0.55.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.55.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.56.0 .
+docker run --rm ai-security-eval:0.56.0 --version
+docker run --rm ai-security-eval:0.56.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.56.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.55.0-py3-none-any.whl ai_security_eval-0.54.0.tar.gz
+sha256sum ai_security_eval-0.56.0-py3-none-any.whl ai_security_eval-0.56.0.tar.gz
 ```
 
-本版本（0.55.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.59 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.56.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.60 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

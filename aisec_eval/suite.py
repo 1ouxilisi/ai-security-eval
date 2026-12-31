@@ -37,6 +37,7 @@ from .key_policy import (
     bind_key_revocation_policy,
     key_revocation_policy,
     load_key_revocation_file,
+    validate_key_revocation_policy,
 )
 from .keys import KeyMaterialError, validate_signing_key_material
 from .locking import RunLock, RunLockError
@@ -2318,6 +2319,7 @@ def run_suite(
     expected_baseline_manifest_key_id: str | None = None,
     repeat: int | None = None,
     key_revocation_file: str | None = None,
+    revocation_signing_key_env: str | None = None,
 ) -> int:
     """Load a suite config, pre-validate all targets, then execute (or resume) targets."""
     try:
@@ -2326,9 +2328,29 @@ def run_suite(
         print(f"[suite] 配置错误：{exc}", file=sys.stderr)
         return 2
     revocation_policy = None
+    revocation_key: bytes | None = None
+    if revocation_signing_key_env:
+        if not key_revocation_file:
+            print(
+                "[suite] 配置错误：--revocation-signing-key-env 需要同时指定 --key-revocation-file",
+                file=sys.stderr,
+            )
+            return 2
+        raw_key = os.environ.get(revocation_signing_key_env)
+        if not raw_key:
+            print(
+                "[suite] 配置错误：环境变量 "
+                f"{revocation_signing_key_env} 未设置或为空（吊销列表签名验证密钥）",
+                file=sys.stderr,
+            )
+            return 2
+        revocation_key = raw_key.encode("utf-8")
     if key_revocation_file:
         try:
             revocation_policy = load_key_revocation_file(key_revocation_file)
+            revocation_policy = validate_key_revocation_policy(
+                revocation_policy, signing_key=revocation_key
+            )
         except KeyRevocationError as exc:
             print(
                 f"[suite] 配置错误：--key-revocation-file 无效：{exc}",

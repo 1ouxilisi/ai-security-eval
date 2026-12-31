@@ -38,6 +38,7 @@ STRING_KEYS = {
     "retest_from", "retest_from_manifest", "retest_signing_key_env",
     "retest_manifest_sha256", "retest_manifest_key_id",
     "retest_verdicts", "lineage_root", "key_revocation_file",
+    "revocation_signing_key_env",
 }
 BOOL_KEYS = {
     "redact_evidence", "resume", "allow_partial", "require_coverage",
@@ -249,6 +250,11 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
                     raise CIConfigError(
                         "retest_signing_key_env 必须是合法的环境变量名（字母/数字/下划线）"
                     )
+            elif key == "revocation_signing_key_env":
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", text):
+                    raise CIConfigError(
+                        "revocation_signing_key_env 必须是合法的环境变量名（字母/数字/下划线）"
+                    )
             elif key == "baseline_manifest_sha256":
                 try:
                     text = normalize_expected_manifest_sha256(text)
@@ -355,6 +361,10 @@ def load_ci_config(path: str | Path) -> dict[str, Any]:
         raise CIConfigError(
             "retest_signing_key_env 需要同时设置 retest_from_manifest"
         )
+    if values.get("revocation_signing_key_env") and not values.get("key_revocation_file"):
+        raise CIConfigError(
+            "revocation_signing_key_env 需要同时设置 key_revocation_file"
+        )
     if values.get("baseline_manifest_sha256") and not values.get("baseline_manifest"):
         raise CIConfigError("baseline_manifest_sha256 需要同时设置 baseline_manifest")
     if values.get("baseline_manifest_key_id") and not values.get("baseline_manifest"):
@@ -449,6 +459,7 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         "lineage_root": "--lineage-root",
         "lineage_max_depth": "--lineage-max-depth",
         "key_revocation_file": "--key-revocation-file",
+        "revocation_signing_key_env": "--revocation-signing-key-env",
     }
     for key, flag in option_map.items():
         if key in values:

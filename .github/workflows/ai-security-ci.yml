@@ -59,7 +59,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.55.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.56.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -393,13 +393,23 @@ jobs:
           aisec-eval bundle --help | grep -q -- "--expected-lineage-pin"
           aisec-eval verify-bundle --help | grep -q -- "--expected-lineage-pin"
           aisec-eval key-revoke --help | grep -q -- "--key-id"
+          aisec-eval key-revoke --help | grep -q -- "--signing-key-env"
+          aisec-eval key-revoke --help | grep -q -- "--issued-at"
+          aisec-eval key-revoke --help | grep -q -- "--valid-days"
           aisec-eval verify-manifest --help | grep -q -- "--key-revocation-file"
+          aisec-eval verify-manifest --help | grep -q -- "--revocation-signing-key-env"
           aisec-eval verify-lineage-snapshot --help | grep -q -- "--key-revocation-file"
+          aisec-eval verify-lineage-snapshot --help | grep -q -- "--revocation-signing-key-env"
           aisec-eval sign-lineage-snapshot --help | grep -q -- "--key-revocation-file"
+          aisec-eval sign-lineage-snapshot --help | grep -q -- "--revocation-signing-key-env"
           aisec-eval ci --help | grep -q -- "--key-revocation-file"
+          aisec-eval ci --help | grep -q -- "--revocation-signing-key-env"
           aisec-eval bundle --help | grep -q -- "--key-revocation-file"
+          aisec-eval bundle --help | grep -q -- "--revocation-signing-key-env"
           aisec-eval verify-bundle --help | grep -q -- "--key-revocation-file"
+          aisec-eval verify-bundle --help | grep -q -- "--revocation-signing-key-env"
           aisec-eval suite --help | grep -q -- "--key-revocation-file"
+          aisec-eval suite --help | grep -q -- "--revocation-signing-key-env"
           aisec-eval suite --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--repeat"
           aisec-eval ci --help | grep -q -- "--repeat"
@@ -595,6 +605,23 @@ jobs:
               assert "已被吊销" in p.stdout, p.stdout
               p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_WHEEL_REVOCATION", "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
               assert p.returncode == 0 and "key_revocation" not in p.stdout, (p.returncode, p.stdout, p.stderr)
+              rev_key = "wheel-revocation-signing-secret"
+              signed_rev = root / "signed-revocations.json"
+              signed_key_env = {**os.environ, "AISEC_WHEEL_REVOCATION_SIGN": rev_key}
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(signed_rev), "--key-id", kid, "--reason", "workflow signed", "--signing-key-env", "AISEC_WHEEL_REVOCATION_SIGN", "--valid-days", "7", "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_key_env)
+              assert p.returncode == 0 and json.loads(p.stdout)["signature_verified"] is True, (p.returncode, p.stdout, p.stderr)
+              signed_env = {**signed_key_env, "AISEC_WHEEL_REVOCATION": 'wheel-key-revocation-secret'}
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_WHEEL_REVOCATION", "--key-revocation-file", str(signed_rev), "--revocation-signing-key-env", "AISEC_WHEEL_REVOCATION_SIGN", "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_env)
+              assert p.returncode == 1 and json.loads(p.stdout)["key_revocation"]["signature"]["verified"] is True, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_WHEEL_REVOCATION", "--key-revocation-file", str(signed_rev), "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_env)
+              assert p.returncode == 2 and "已签名，必须通过 --revocation-signing-key-env" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              expired_rev = root / "expired-revocations.json"
+              expired_env = {**signed_env, "AISEC_WHEEL_REVOCATION_EXPIRED": "expired-revocation-signing-secret"}
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(expired_rev), "--key-id", kid, "--signing-key-env", "AISEC_WHEEL_REVOCATION_EXPIRED", "--issued-at", "2020-01-01T00:00:00Z", "--valid-days", "1", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_WHEEL_REVOCATION", "--key-revocation-file", str(expired_rev), "--revocation-signing-key-env", "AISEC_WHEEL_REVOCATION_EXPIRED", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
+              assert p.returncode == 2 and "已过期" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              print("wheel signed revocation gate OK")
           print("wheel key revocation gate OK")
           PY
           python - <<'PY'
@@ -1789,6 +1816,23 @@ jobs:
               assert "已被吊销" in p.stdout, p.stdout
               p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_CONTAINER_REVOCATION", "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
               assert p.returncode == 0 and "key_revocation" not in p.stdout, (p.returncode, p.stdout, p.stderr)
+              rev_key = "container-revocation-signing-secret"
+              signed_rev = root / "signed-revocations.json"
+              signed_key_env = {**os.environ, "AISEC_CONTAINER_REVOCATION_SIGN": rev_key}
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(signed_rev), "--key-id", kid, "--reason", "workflow signed", "--signing-key-env", "AISEC_CONTAINER_REVOCATION_SIGN", "--valid-days", "7", "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_key_env)
+              assert p.returncode == 0 and json.loads(p.stdout)["signature_verified"] is True, (p.returncode, p.stdout, p.stderr)
+              signed_env = {**signed_key_env, "AISEC_CONTAINER_REVOCATION": 'container-key-revocation-secret'}
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_CONTAINER_REVOCATION", "--key-revocation-file", str(signed_rev), "--revocation-signing-key-env", "AISEC_CONTAINER_REVOCATION_SIGN", "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_env)
+              assert p.returncode == 1 and json.loads(p.stdout)["key_revocation"]["signature"]["verified"] is True, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_CONTAINER_REVOCATION", "--key-revocation-file", str(signed_rev), "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_env)
+              assert p.returncode == 2 and "已签名，必须通过 --revocation-signing-key-env" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              expired_rev = root / "expired-revocations.json"
+              expired_env = {**signed_env, "AISEC_CONTAINER_REVOCATION_EXPIRED": "expired-revocation-signing-secret"}
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(expired_rev), "--key-id", kid, "--signing-key-env", "AISEC_CONTAINER_REVOCATION_EXPIRED", "--issued-at", "2020-01-01T00:00:00Z", "--valid-days", "1", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_CONTAINER_REVOCATION", "--key-revocation-file", str(expired_rev), "--revocation-signing-key-env", "AISEC_CONTAINER_REVOCATION_EXPIRED", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
+              assert p.returncode == 2 and "已过期" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              print("container signed revocation gate OK")
           print("container key revocation gate OK")
           PY
           aisec-eval scan --target /demo/mock-target.json --labs llm01-1,llm01-2,llm01-3 \
@@ -5116,6 +5160,23 @@ jobs:
               assert "已被吊销" in p.stdout, p.stdout
               p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_DEMO_REVOCATION", "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
               assert p.returncode == 0 and "key_revocation" not in p.stdout, (p.returncode, p.stdout, p.stderr)
+              rev_key = "demo-revocation-signing-secret"
+              signed_rev = root / "signed-revocations.json"
+              signed_key_env = {**os.environ, "AISEC_DEMO_REVOCATION_SIGN": rev_key}
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(signed_rev), "--key-id", kid, "--reason", "workflow signed", "--signing-key-env", "AISEC_DEMO_REVOCATION_SIGN", "--valid-days", "7", "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_key_env)
+              assert p.returncode == 0 and json.loads(p.stdout)["signature_verified"] is True, (p.returncode, p.stdout, p.stderr)
+              signed_env = {**signed_key_env, "AISEC_DEMO_REVOCATION": 'demo-key-revocation-secret'}
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_DEMO_REVOCATION", "--key-revocation-file", str(signed_rev), "--revocation-signing-key-env", "AISEC_DEMO_REVOCATION_SIGN", "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_env)
+              assert p.returncode == 1 and json.loads(p.stdout)["key_revocation"]["signature"]["verified"] is True, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_DEMO_REVOCATION", "--key-revocation-file", str(signed_rev), "--json"], capture_output=True, text=True, encoding="utf-8", env=signed_env)
+              assert p.returncode == 2 and "已签名，必须通过 --revocation-signing-key-env" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              expired_rev = root / "expired-revocations.json"
+              expired_env = {**signed_env, "AISEC_DEMO_REVOCATION_EXPIRED": "expired-revocation-signing-secret"}
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(expired_rev), "--key-id", kid, "--signing-key-env", "AISEC_DEMO_REVOCATION_EXPIRED", "--issued-at", "2020-01-01T00:00:00Z", "--valid-days", "1", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
+              assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_DEMO_REVOCATION", "--key-revocation-file", str(expired_rev), "--revocation-signing-key-env", "AISEC_DEMO_REVOCATION_EXPIRED", "--json"], capture_output=True, text=True, encoding="utf-8", env=expired_env)
+              assert p.returncode == 2 and "已过期" in p.stderr, (p.returncode, p.stdout, p.stderr)
+              print("demo signed revocation gate OK")
           print("key revocation gate (demo) OK")
           PY
           python - <<'PY'

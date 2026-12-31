@@ -26,6 +26,7 @@ from .key_policy import (
     bind_key_revocation_policy,
     key_revocation_policy,
     load_key_revocation_file,
+    validate_key_revocation_policy,
 )
 from .keys import KeyMaterialError, validate_signing_key_material
 from .lineage import (
@@ -230,10 +231,30 @@ def run_ci(args: Any) -> int:
     """Run the end-to-end production CI pipeline and return an exit code."""
     numeric_errors = _numeric_arg_errors(args, CI_NUMERIC_CHECKS)
     revocation_file_arg = getattr(args, "key_revocation_file", None)
+    revocation_key_env = getattr(args, "revocation_signing_key_env", None)
+    revocation_key: bytes | None = None
+    if revocation_key_env:
+        if not revocation_file_arg:
+            print(
+                "[ci] 配置错误：--revocation-signing-key-env 需要同时指定 --key-revocation-file",
+                file=sys.stderr,
+            )
+            return 2
+        raw_key = os.environ.get(revocation_key_env)
+        if not raw_key:
+            print(
+                f"[ci] 配置错误：环境变量 {revocation_key_env} 未设置或为空（吊销列表签名验证密钥）",
+                file=sys.stderr,
+            )
+            return 2
+        revocation_key = raw_key.encode("utf-8")
     revocation_policy = None
     if revocation_file_arg:
         try:
             revocation_policy = load_key_revocation_file(revocation_file_arg)
+            revocation_policy = validate_key_revocation_policy(
+                revocation_policy, signing_key=revocation_key
+            )
         except KeyRevocationError as exc:
             print(
                 f"[ci] 配置错误：--key-revocation-file 无效：{exc}",
