@@ -33,6 +33,7 @@ from .lineage import (
     verify_lineage_snapshot,
 )
 from .engine import CheckpointError, ScanEngine, build_tasks, normalize_shard, select_shard_tasks
+from .keys import KeyMaterialError, write_ed25519_keypair
 from .locking import RunLock, RunLockError
 from .merging import merge_reports
 from .models import MAX_REPEAT, ScanReport
@@ -893,7 +894,7 @@ def cmd_validate_target(args: argparse.Namespace) -> int:
 def _load_signing_key(
     args: argparse.Namespace, *, key_label: str = "manifest 签名密钥"
 ) -> tuple[bytes | None, int | None]:
-    """Read the optional HMAC signing key from the environment variable."""
+    """Read a signing/verification key from the env (HMAC secret or Ed25519 key spec)."""
     signing_key: bytes | None = None
     if args.signing_key_env:
         raw_key = os.environ.get(args.signing_key_env)
@@ -1482,6 +1483,27 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_keygen(args: argparse.Namespace) -> int:
+    try:
+        report = write_ed25519_keypair(args.out_dir, force=bool(args.force))
+    except KeyMaterialError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"已生成 Ed25519 密钥对：key_id={report['key_id']} "
+        f"私钥文件={report['private_key_file']} "
+        f"公钥文件={report['public_key_file']}"
+    )
+    print(
+        "用法：签名环境变量填 @<私钥文件>，验签环境变量填 @<公钥文件>；"
+        "轮换验签可用逗号分隔多个公钥文件。"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="aisec-eval",
@@ -1489,6 +1511,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
+
+    kgp = sub.add_parser(
+        "keygen",
+        help="生成 Ed25519 非对称签名密钥对（私钥/公钥 JSON；签名用私钥，验签只需公钥）",
+    )
+    kgp.add_argument("--out-dir", required=True, metavar="DIR",
+                     help="输出目录（写入 ed25519-private.json 与 ed25519-public.json）")
+    kgp.add_argument("--force", action="store_true", help="覆盖已存在的密钥文件")
+    kgp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
+    kgp.set_defaults(func=cmd_keygen)
 
     cp = sub.add_parser("catalog", aliases=["list"], help="查看/筛选实验目录")
     cp.add_argument("--catalog", default=str(DEFAULT_CATALOG))
@@ -1647,7 +1679,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="基线 CI manifest 路径：先校验清单/产物/可选签名，再用其中已验真的合并报告执行 diff 增量门禁（不能与 --baseline 或 --retest-from 同时使用）")
     cp.add_argument("--require-baseline-signature", dest="baseline_require_signature",
                     action="store_true", default=None,
-                    help="要求基线 CI manifest 必须带有效 HMAC 签名（覆盖配置 baseline_require_signature）")
+                    help="要求基线 CI manifest 必须带有效签名（HMAC-SHA256 或 Ed25519）（覆盖配置 baseline_require_signature）")
     cp.add_argument("--no-require-baseline-signature", dest="baseline_require_signature",
                     action="store_false",
                     help="关闭配置中的 baseline_require_signature")
@@ -1663,7 +1695,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="选择性复测源 CI manifest 路径：先校验清单/产物/可选签名，再用其中已验真的合并报告确定复测范围（不能与 --retest-from/--labs/--owasp/--surface/--search/--baseline/--baseline-manifest 同时使用）")
     cp.add_argument("--require-retest-signature", dest="retest_require_signature",
                     action="store_true", default=None,
-                    help="要求复测源 CI manifest 必须带有效 HMAC 签名（覆盖配置 retest_require_signature）")
+                    help="要求复测源 CI manifest 必须带有效签名（HMAC-SHA256 或 Ed25519）（覆盖配置 retest_require_signature）")
     cp.add_argument("--no-require-retest-signature", dest="retest_require_signature",
                     action="store_false",
                     help="关闭配置中的 retest_require_signature")
@@ -1683,7 +1715,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="配合 --check-lineage：在指定目录下按相对路径/文件名查找重定位后的外部来源清单")
     cp.add_argument("--require-lineage-signature", dest="require_lineage_signature",
                     action="store_true", default=None,
-                    help="配合 --check-lineage：要求来源链中每个外部来源清单都带有有效 HMAC 签名（复用对应来源签名密钥）")
+                    help="配合 --check-lineage：要求来源链中每个外部来源清单都带有有效签名（HMAC-SHA256 或 Ed25519）（复用对应来源签名密钥）")
     cp.add_argument("--no-require-lineage-signature", dest="require_lineage_signature",
                     action="store_false",
                     help="关闭配置中的 require_lineage_signature")
@@ -1700,7 +1732,7 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--cases-dir", default=None)
     cp.add_argument("--dry-run", action="store_true", help="只打印分片与执行计划，不发请求")
     cp.add_argument("--manifest-signing-key-env", default=None, metavar="VAR",
-                    help="从该环境变量读取 HMAC-SHA256 密钥，为最终 manifest 签名（密钥不写入日志/manifest）")
+                    help="从该环境变量读取 HMAC-SHA256 密钥或 Ed25519 私钥引用（@私钥.json / ed25519-private:...），为最终 manifest 签名（密钥不写入日志/manifest）")
     cp.set_defaults(func=cmd_ci)
 
     sp = sub.add_parser(
@@ -1740,18 +1772,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="基线回归门禁策略：vulnerable/any/never（默认 vulnerable，覆盖配置 fail_on_new）")
     sp.add_argument("--require-baseline-signature", dest="baseline_require_signature",
                     action="store_true", default=None,
-                    help="要求基线 suite manifest 必须带有效 HMAC 签名（覆盖配置 baseline_require_signature）")
+                    help="要求基线 suite manifest 必须带有效签名（HMAC-SHA256 或 Ed25519）（覆盖配置 baseline_require_signature）")
     sp.add_argument("--no-require-baseline-signature", dest="baseline_require_signature",
                     action="store_false",
                     help="关闭配置中的 baseline_require_signature")
     sp.add_argument("--baseline-signing-key-env", default=None, metavar="VAR",
-                    help="从该环境变量读取基线 manifest 验签密钥（默认复用 --manifest-signing-key-env）")
+                    help="从该环境变量读取基线 manifest 验签密钥（HMAC 密钥或 Ed25519 公钥引用，轮换可逗号分隔多个公钥；默认复用 --manifest-signing-key-env）")
     sp.add_argument("--expected-baseline-manifest-sha256", default=None, metavar="HEX",
                     help="外部固定的基线 suite manifest 文件原始字节 SHA-256（64 位十六进制，可带 sha256: 前缀）；不一致则以配置错误退出 2")
     sp.add_argument("--expected-baseline-manifest-key-id", default=None, metavar="KEYID",
-                    help="外部固定的基线 suite manifest 签名 key_id（16 位十六进制），隐含要求有效且已验证的基线 HMAC 签名（需提供基线验签密钥）")
+                    help="外部固定的基线 suite manifest 签名 key_id（16 位十六进制），隐含要求有效且已验证的基线签名（HMAC-SHA256 或 Ed25519）（需提供基线验签密钥）")
     sp.add_argument("--manifest-signing-key-env", default=None, metavar="VAR",
-                    help="从该环境变量读取 HMAC-SHA256 密钥，同时签名 suite manifest 与各目标 manifest")
+                    help="从该环境变量读取 HMAC-SHA256 密钥或 Ed25519 私钥引用（@私钥.json / ed25519-private:...），同时签名 suite manifest 与各目标 manifest")
     sp.add_argument("--dry-run", action="store_true",
                     help="只预验证并打印套件执行计划，不写文件、不发请求（--resume 时显示复用/重跑计划）")
     sp.add_argument("--resume", action="store_true",
@@ -1769,7 +1801,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mp = sub.add_parser(
         "verify-manifest", aliases=["verify"],
-        help="校验 CI/suite manifest 状态、清单一致性与产物大小/SHA-256（可选 HMAC 签名校验）",
+        help="校验 CI/suite manifest 状态、清单一致性与产物大小/SHA-256（可选 HMAC/Ed25519 签名校验）",
     )
     mp.add_argument("manifest", help="ci-<run>-manifest.json 或 suite-<run>-manifest.json 路径")
     mp.add_argument("--artifact-root", default=None,
@@ -1779,7 +1811,7 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument("--allow-running", action="store_true",
                     help="允许校验 status=running 的运行中 manifest")
     mp.add_argument("--signing-key-env", default=None, metavar="VAR",
-                    help="从该环境变量读取 HMAC 签名密钥并验证 manifest 签名")
+                    help="从该环境变量读取 HMAC 验证密钥或 Ed25519 公钥引用（@公钥.json / ed25519-public:...；轮换可逗号分隔多个公钥）并验证 manifest 签名")
     mp.add_argument("--require-signature", action="store_true",
                     help="要求 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
     mp.add_argument("--expected-manifest-sha256", default=None, metavar="HEX",
@@ -1791,7 +1823,7 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument("--lineage-root", default=None, metavar="DIR",
                     help="配合 --check-lineage：在指定目录下按相对路径/文件名查找重定位后的外部来源清单")
     mp.add_argument("--require-lineage-signature", action="store_true",
-                    help="配合 --check-lineage：要求每个外部来源清单都带有有效 HMAC 签名")
+                    help="配合 --check-lineage：要求每个外部来源清单都带有有效签名（HMAC-SHA256 或 Ed25519）")
     mp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
                     help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     mp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
@@ -1799,13 +1831,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     vlsp = sub.add_parser(
         "verify-lineage-snapshot",
-        help="独立校验导出的来源链快照目录（索引/文件哈希/来源清单与产物/可选 HMAC 签名）",
+        help="独立校验导出的来源链快照目录（索引/文件哈希/来源清单与产物/可选 HMAC 或 Ed25519 签名）",
     )
     vlsp.add_argument("directory", help="包含 lineage-snapshot.json 的来源链快照目录")
     vlsp.add_argument("--signing-key-env", default=None, metavar="VAR",
-                      help="从该环境变量读取 HMAC 签名密钥并验证快照内来源清单签名")
+                      help="从该环境变量读取 HMAC 验证密钥或 Ed25519 公钥引用（可逗号分隔多个公钥）并验证快照内来源清单与索引签名")
     vlsp.add_argument("--require-lineage-signature", action="store_true",
-                      help="要求快照内每个来源清单都带有效 HMAC 签名（需同时指定 --signing-key-env）")
+                      help="要求快照内每个来源清单都带有效签名（HMAC-SHA256 或 Ed25519）（需同时指定 --signing-key-env）")
     vlsp.add_argument("--require-index-signature", action="store_true",
                       help="要求快照根目录存在有效的 lineage-snapshot.sig.json 索引签名（需同时指定 --signing-key-env）")
     vlsp.add_argument("--expected-index-sha256", default=None, metavar="HEX",
@@ -1817,11 +1849,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     slsp = sub.add_parser(
         "sign-lineage-snapshot",
-        help="对已通过校验的来源链快照索引生成分离 HMAC-SHA256 签名（lineage-snapshot.sig.json）",
+        help="对已通过校验的来源链快照索引生成分离 HMAC-SHA256 或 Ed25519 签名（lineage-snapshot.sig.json）",
     )
     slsp.add_argument("directory", help="包含 lineage-snapshot.json 的来源链快照目录")
     slsp.add_argument("--signing-key-env", default=None, metavar="VAR",
-                      help="从该环境变量读取 HMAC 签名密钥并写入 snapshot index 分离签名（必需）")
+                      help="从该环境变量读取 HMAC 密钥或 Ed25519 私钥引用（@私钥.json / ed25519-private:...）并写入 snapshot index 分离签名（必需）")
     slsp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
     slsp.set_defaults(func=cmd_sign_lineage_snapshot)
 
@@ -1835,7 +1867,7 @@ def build_parser() -> argparse.ArgumentParser:
     bp.add_argument("--artifact-root", default=None,
                     help="旧版清单绝对路径失效时，从该目录按文件名定位产物")
     bp.add_argument("--signing-key-env", default=None, metavar="VAR",
-                    help="从该环境变量读取 HMAC 签名密钥并在打包前验证 manifest 签名")
+                    help="从该环境变量读取 HMAC 验证密钥或 Ed25519 公钥引用（可逗号分隔多个公钥）并在打包前验证 manifest 签名")
     bp.add_argument("--require-signature", action="store_true",
                     help="要求 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
     bp.add_argument("--check-lineage", action="store_true",
@@ -1845,7 +1877,7 @@ def build_parser() -> argparse.ArgumentParser:
     bp.add_argument("--lineage-root", default=None, metavar="DIR",
                     help="配合 --check-lineage：在指定目录下按相对路径/文件名查找重定位后的外部来源清单")
     bp.add_argument("--require-lineage-signature", action="store_true",
-                    help="配合 --check-lineage：要求每个外部来源清单都带有有效 HMAC 签名（复用 --signing-key-env）")
+                    help="配合 --check-lineage：要求每个外部来源清单都带有有效签名（HMAC-SHA256 或 Ed25519）（复用 --signing-key-env）")
     bp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
                     help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     bp.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES,
@@ -1855,7 +1887,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     vbp = sub.add_parser(
         "verify-bundle",
-        help="安全校验 ZIP bundle（可选校验期望 SHA-256、内嵌 manifest 固定、状态与 HMAC 签名）",
+        help="安全校验 ZIP bundle（可选校验期望 SHA-256、内嵌 manifest 固定、状态与 HMAC/Ed25519 签名）",
     )
     vbp.add_argument("bundle", help="bundle zip 路径")
     vbp.add_argument("--expected-sha256", default=None, metavar="HEX",
@@ -1869,7 +1901,7 @@ def build_parser() -> argparse.ArgumentParser:
     vbp.add_argument("--allow-running", action="store_true",
                      help="允许校验 status=running 的运行中 manifest")
     vbp.add_argument("--signing-key-env", default=None, metavar="VAR",
-                     help="从该环境变量读取 HMAC 签名密钥并验证内嵌 manifest 签名")
+                     help="从该环境变量读取 HMAC 验证密钥或 Ed25519 公钥引用（可逗号分隔多个公钥）并验证内嵌 manifest 签名")
     vbp.add_argument("--require-signature", action="store_true",
                      help="要求内嵌 manifest 必须带有有效 HMAC 签名（需同时指定 --signing-key-env）")
     vbp.add_argument("--check-lineage", action="store_true",
@@ -1877,7 +1909,7 @@ def build_parser() -> argparse.ArgumentParser:
     vbp.add_argument("--lineage-root", default=None, metavar="DIR",
                      help="配合 --check-lineage：在指定目录下按相对路径/文件名查找外部来源清单（覆盖内嵌来源链快照）")
     vbp.add_argument("--require-lineage-signature", action="store_true",
-                     help="配合 --check-lineage：要求每个外部来源清单都带有有效 HMAC 签名（复用 --signing-key-env）")
+                     help="配合 --check-lineage：要求每个外部来源清单都带有有效签名（HMAC-SHA256 或 Ed25519）（复用 --signing-key-env）")
     vbp.add_argument("--lineage-max-depth", type=int, default=None, metavar="N",
                      help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     vbp.add_argument("--extract-lineage", default=None, metavar="DIR",

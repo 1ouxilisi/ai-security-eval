@@ -32,6 +32,7 @@ import yaml
 
 from .atomic import atomic_write_bytes, atomic_write_text
 from .ci_config import CIConfigError, SECRET_KEY_FRAGMENTS, load_ci_config
+from .keys import KeyMaterialError, validate_signing_key_material
 from .locking import RunLock, RunLockError
 from .models import MAX_REPEAT, local_now
 from .suite_baseline import (
@@ -2502,6 +2503,11 @@ def run_suite(
             )
             return 2
         signing_key = raw_key.encode("utf-8")
+        try:
+            validate_signing_key_material(signing_key)
+        except KeyMaterialError as exc:
+            print(f"[suite] 配置错误：manifest 签名密钥无效：{exc}", file=sys.stderr)
+            return 2
     baseline_signing_key: bytes | None = None
     if baseline_signing_key_env:
         raw_baseline_key = os.environ.get(baseline_signing_key_env)

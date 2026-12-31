@@ -1,4 +1,4 @@
-# 外部复现指南（0.52.0）
+# 外部复现指南（0.53.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.52.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.52.0
+pip install ai_security_eval-0.53.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.53.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-052 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-052\Scripts\python.exe dist\ai_security_eval-0.52.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-053 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-053\Scripts\python.exe dist\ai_security_eval-0.53.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-052\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-053\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.52.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.53.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定与 0.52 的 suite 基线 manifest 外部固定
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -522,6 +522,52 @@ AISEC_BASELINE_KEY='<hmac-key>' aisec-eval suite --config suite-pinned.yml \
 ```
 
 期望结果：第 30、31 步退出 0 且零请求，`--dry-run` 计划新增 `expected_baseline_manifest_sha256`、`expected_baseline_manifest_key_id` 与 `baseline_manifest_pinning={expected_manifest_sha256, expected_manifest_key_id, sha256_matches: true, key_id_matches: true}`，`baseline_require_signature=true`；SHA-256 支持 `sha256:` 前缀、忽略大小写与首尾空白，key_id 忽略大小写；仅固定 SHA-256 时 `expected_manifest_key_id/key_id_matches` 为 `null`，仅固定 key_id 时 `expected_manifest_sha256/sha256_matches` 为 `null` 且仍隐含要求有效 HMAC 签名（须由 `--baseline-signing-key-env` 或回退 `--manifest-signing-key-env` 提供密钥）。实际运行（不带 `--dry-run`）成功后，去证据基线快照 `suite-<run>-baseline.json` 顶层与当前 suite manifest 的 `suite_baseline` 溯源对象都包含同一可选 `manifest_pinning` 四字段，且当前 manifest 可被 `verify-manifest --require-status passed --require-signature` 及 `bundle`/`verify-bundle` 链校验通过；篡改快照或 `suite_baseline` 内的 `manifest_pinning`（字段白名单、格式、固定项对应的 matches 必须为 true、未固定项必须为 null、固定 SHA-256 与 `source_manifest_sha256` 一致）会使校验 `ok=false` 退出 1。把基线 suite manifest 替换为另一份自身一致甚至同密钥签名合法的 manifest 时 `sha256_matches=false`；换签名者时 `key_id_matches=false` 或签名校验失败，均在创建输出、写 manifest、加锁与调用目标 CI 前报 `[suite] 配置错误：基线不可用：...` 退出 2；非法 SHA-256/key_id、未启用 baseline（`--baseline` 或配置 `baseline`）却携带 pin、key_id pin 缺签名密钥 env（`--baseline-signing-key-env` 与 `--manifest-signing-key-env` 都未提供或 env 缺失/为空）同样退出 2 且不创建任何输出。未传任何 pin 时 `suite` 输出、去证据快照字段、suite manifest、日志与退出码与 0.51.0 完全一致；固定只约束本次消费的顶层基线 suite manifest，不递归固定其嵌套目标 manifest 或其 lineage 祖先；仍属共享 HMAC + 带外固定值信任模型。
+
+### Ed25519 非对称签名与密钥轮换（0.53.0）
+
+`keygen` 生成独立的私钥/公钥 JSON 文件；签发方环境变量填私钥引用，验证方只需公钥引用，验证方不再需要持有签发密钥。轮换时由验证方在环境变量中逗号分隔配置多个候选公钥，新旧私钥签发的 manifest/快照索引可同时验证：
+
+```bash
+# 1) 生成 Ed25519 密钥对（已存在且不带 --force 退出 2，不覆盖；--force 覆盖生成新密钥）
+aisec-eval keygen --out-dir reports/ed25519-keys --json
+export AISEC_ED_SIGN='@reports/ed25519-keys/ed25519-private.json'      # 仅签名：单个私钥
+export AISEC_ED_VERIFY='@reports/ed25519-keys/ed25519-public.json'    # 仅验签：公钥即可（也接受私钥，会派生公钥）
+
+# 2) 用私钥签发 CI manifest，验证方只用公钥验签（mock server / mock-target 环境同前）
+aisec-eval ci --target examples/mock-target.json --labs llm01-1 \
+  --skip-preflight --run-id ed-signed --output-dir reports --manifest-signing-key-env AISEC_ED_SIGN
+aisec-eval verify-manifest reports/ci-ed-signed-manifest.json \
+  --require-status passed --require-signature --signing-key-env AISEC_ED_VERIFY --json
+
+# 3) 验证密钥逗号分隔多个公钥：旧签名继续被接受，新密钥签发后无需立刻撤掉旧公钥
+aisec-eval keygen --out-dir reports/ed25519-next-keys --json
+export AISEC_ED_ROTATE='@reports/ed25519-next-keys/ed25519-public.json,@reports/ed25519-keys/ed25519-public.json'
+aisec-eval verify-manifest reports/ci-ed-signed-manifest.json \
+  --require-status passed --require-signature --signing-key-env AISEC_ED_ROTATE --json
+# 把环境变量 AISEC_ED_VERIFY 换成其它公钥，或改动 manifest 任一字段，验签退出 1
+
+# 4) verify-manifest --require-signature 输出的 manifest 签名为：
+# {"algorithm":"ed25519","key_id":"<16位hex>","value":"<128位hex>"}
+
+# 5) 来源链快照索引签名同样支持 Ed25519（来源清单验签复用 verify-manifest）
+aisec-eval sign-lineage-snapshot reports/<lineage-snapshot> --signing-key-env AISEC_ED_SIGN --json
+aisec-eval verify-lineage-snapshot reports/<lineage-snapshot> \
+  --require-index-signature --require-lineage-signature --signing-key-env AISEC_ED_VERIFY --json
+
+# 6) bundle / verify-bundle 使用同一密钥引用环境变量（验签命令填公钥）
+aisec-eval bundle reports/ci-ed-signed-manifest.json --output reports/ci-ed-bundle.zip \
+  --signing-key-env AISEC_ED_SIGN --require-signature
+aisec-eval verify-bundle reports/ci-ed-bundle.zip --require-status passed \
+  --require-signature --signing-key-env AISEC_ED_VERIFY --json
+```
+
+密钥文件与引用口径：
+- `ed25519-private.json` 含 `schema_version=aisec-ed25519-key/1`、`algorithm=ed25519`、`key_id`（64 位十六进制公钥 SHA-256 的前 16 位）、`private_key`（32 字节 seed 的标准 base64）、`public_key`（32 字节公钥标准 base64）；`ed25519-public.json` 仅含 `schema_version/algorithm/key_id/public_key`。POSIX 上私钥文件权限 0600、公钥 0644；工具不打印私钥/seed，私钥文件需自行妥善保管，不要提交到仓库。
+- 环境变量除 `@<密钥 JSON 文件>` 外，也支持内联 `ed25519-private:<base64 32 字节 seed>` 与 `ed25519-public:<base64 32 字节公钥>`；以 `@` 或 `ed25519-` 开头的值按 Ed25519 处理，其它原始字符串继续按 HMAC-SHA256 密钥处理。
+- 签名只接受单个私钥：传公钥、逗号多密钥或非法密钥材料会失败；验签接受一个或多个逗号分隔的公钥/私钥引用（去重后作为候选），按签名 `key_id` 选择候选公钥并验证 128 位签名字节。签名 `key_id` 与提供的公钥不匹配、错误公钥、内容篡改、非法 128 位 hex 均 fail-closed 退出 1；验证密钥文件缺失、JSON/字段/base64/公私钥不一致等归为「Ed25519 验证密钥无效」并使校验 `ok=false` 退出 1；签名文件缺失或损坏按原有快照索引签名错误处理。
+- 覆盖范围：manifest `signature`（`ci`/`suite` 签发，`verify-manifest`/`bundle`/`verify-bundle`/来源链递归验签验证）与来源链快照索引 `lineage-snapshot.sig.json`（`sign-lineage-snapshot` 签发、`verify-lineage-snapshot` 验证）。`--expected-manifest-key-id`、`--expected-index-key-id` 等带外 key_id 固定会与 Ed25519 签名 `key_id` 比对；`--expected-*-sha256` 仍固定原始字节。
+- 兼容性：不提供 Ed25519 密钥引用时，所有命令的输出、manifest/快照字段、错误文案与退出码保持 0.52.0 行为（旧 manifest/快照继续用 HMAC 密钥验证）；不同算法通过 `signature.algorithm` 明确区分，不支持用 HMAC 密钥验证 Ed25519 签名或反向混用。
+- 边界：工具仍不提供私钥托管/HSM、证书链、自动吊销、自动轮换或公钥分发；多公钥轮换是验证方配置行为。
 
 ## 4. 验证 Docker 镜像
 

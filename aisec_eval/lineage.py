@@ -19,6 +19,15 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .keys import (
+    ED25519_SIGNING_ALGORITHM,
+    KeyMaterialError,
+    ed25519_sign,
+    key_material_algorithm,
+    parse_ed25519_signing_key,
+    verify_ed25519_bytes,
+)
+
 DEFAULT_LINEAGE_MAX_DEPTH = 16
 LINEAGE_MAX_DEPTH_LIMIT = 32
 LINEAGE_ROOT_SNAPSHOT_INDEX = "lineage-snapshot.json"
@@ -28,6 +37,7 @@ LINEAGE_ROOT_SNAPSHOT_SIGNATURE = "lineage-snapshot.sig.json"
 LINEAGE_ROOT_SNAPSHOT_SIGNATURE_SCHEMA = "aisec-lineage-snapshot-signature/1"
 SNAPSHOT_SIGNING_ALGORITHM = "hmac-sha256"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ED25519_SIGNATURE_RE = re.compile(r"^[0-9a-f]{128}$")
 _SNAPSHOT_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _SNAPSHOT_INDEX_KEYS = {"schema_version", "sources"}
 _SNAPSHOT_INDEX_SIGNATURE_KEYS = {
@@ -486,7 +496,10 @@ def verify_lineage_snapshot(
                                 "来源链快照索引签名 schema_version 非法："
                                 f"{sig_schema!r}"
                             )
-                        if algorithm != SNAPSHOT_SIGNING_ALGORITHM:
+                        if algorithm not in (
+                            SNAPSHOT_SIGNING_ALGORITHM,
+                            ED25519_SIGNING_ALGORITHM,
+                        ):
                             sig_errors.append(
                                 f"不支持的快照索引签名算法：{algorithm!r}"
                             )
@@ -519,7 +532,12 @@ def verify_lineage_snapshot(
                                     f"快照索引签名 {label} 与当前快照不一致"
                                     f"（签名 {count}，实际 {actual}）"
                                 )
-                        if not isinstance(value, str) or not _SHA256_RE.match(value):
+                        value_pattern = (
+                            _ED25519_SIGNATURE_RE
+                            if algorithm == ED25519_SIGNING_ALGORITHM
+                            else _SHA256_RE
+                        )
+                        if not isinstance(value, str) or not value_pattern.match(value):
                             sig_errors.append("来源链快照索引签名 value 非法")
                         if signing_key is None:
                             if effective_require_index_signature:
@@ -534,31 +552,49 @@ def verify_lineage_snapshot(
                                     "快照索引：签名未验证（未提供签名密钥）"
                                 )
                         elif not sig_errors:
-                            key_bytes = (
-                                signing_key.encode("utf-8")
-                                if isinstance(signing_key, str)
-                                else signing_key
+                            payload = snapshot_index_signature_payload(
+                                index_sha256=report["index_sha256"],
+                                source_count=report["source_count"],
+                                file_count=report["file_count"],
                             )
-                            if not key_bytes:
-                                sig_report["verified"] = False
-                                sig_errors.append("签名密钥不能为空")
-                            else:
-                                expected_value = hmac.new(
-                                    key_bytes,
-                                    snapshot_index_signature_payload(
-                                        index_sha256=report["index_sha256"],
-                                        source_count=report["source_count"],
-                                        file_count=report["file_count"],
-                                    ),
-                                    hashlib.sha256,
-                                ).hexdigest()
-                                if hmac.compare_digest(value, expected_value):
+                            if algorithm == ED25519_SIGNING_ALGORITHM:
+                                ok_sig, sig_detail = verify_ed25519_bytes(
+                                    signing_key, key_id, value, payload
+                                )
+                                if ok_sig:
                                     sig_report["verified"] = True
                                 else:
                                     sig_report["verified"] = False
-                                    sig_errors.append(
-                                        "快照索引签名校验失败（索引可能被篡改或密钥不匹配）"
-                                    )
+                                    if sig_detail and "验证密钥无效" in sig_detail:
+                                        sig_errors.append(
+                                            f"快照索引签名验证失败：{sig_detail}"
+                                        )
+                                    else:
+                                        sig_errors.append(
+                                            "快照索引签名校验失败（索引可能被篡改或密钥不匹配）"
+                                        )
+                            else:
+                                key_bytes = (
+                                    signing_key.encode("utf-8")
+                                    if isinstance(signing_key, str)
+                                    else signing_key
+                                )
+                                if not key_bytes:
+                                    sig_report["verified"] = False
+                                    sig_errors.append("签名密钥不能为空")
+                                else:
+                                    expected_value = hmac.new(
+                                        key_bytes,
+                                        payload,
+                                        hashlib.sha256,
+                                    ).hexdigest()
+                                    if hmac.compare_digest(value, expected_value):
+                                        sig_report["verified"] = True
+                                    else:
+                                        sig_report["verified"] = False
+                                        sig_errors.append(
+                                            "快照索引签名校验失败（索引可能被篡改或密钥不匹配）"
+                                        )
                         else:
                             sig_report["verified"] = False
                 elif parsed_sig is not None:
@@ -763,19 +799,30 @@ def verify_lineage_snapshot(
 def sign_lineage_snapshot(
     root: Path | str, key: bytes | str
 ) -> dict[str, Any]:
-    """Create a detached HMAC-SHA256 signature for a lineage snapshot index.
+    """Create a detached HMAC-SHA256 or Ed25519 signature for a snapshot index.
 
     The snapshot is fully verified (without requiring manifest signatures or an
     index signature) before anything is written.  The detached signature file
     ``lineage-snapshot.sig.json`` lives next to ``lineage-snapshot.json`` and
-    covers the raw index SHA-256 plus schema/source/file counts.
+    covers the raw index SHA-256 plus schema/source/file counts.  Raw secrets
+    produce ``hmac-sha256``; ``@key.json`` or ``ed25519-private:...``
+    key material produces an ``ed25519`` signature from the private seed.
     """
     root_path = Path(root)
     if not root_path.is_dir():
         raise LineageSnapshotSigningError(
             f"来源链快照目录不存在或不是目录：{root_path}"
         )
-    key_bytes = _snapshot_signing_key_bytes(key)
+    use_ed25519 = key_material_algorithm(key) == ED25519_SIGNING_ALGORITHM
+    ed_spec = None
+    key_bytes = b""
+    if use_ed25519:
+        try:
+            ed_spec = parse_ed25519_signing_key(key)
+        except KeyMaterialError as exc:
+            raise LineageSnapshotSigningError(str(exc)) from exc
+    else:
+        key_bytes = _snapshot_signing_key_bytes(key)
     report = verify_lineage_snapshot(root_path)
     if not report.get("ok"):
         messages = [str(item) for item in report.get("errors", [])]
@@ -799,19 +846,27 @@ def sign_lineage_snapshot(
         or file_count < 0
     ):
         raise LineageSnapshotSigningError("来源链快照报告缺少可签名的索引信息")
-    value = hmac.new(
-        key_bytes,
-        snapshot_index_signature_payload(
-            index_sha256=index_sha,
-            source_count=source_count,
-            file_count=file_count,
-        ),
-        hashlib.sha256,
-    ).hexdigest()
-    key_id = hashlib.sha256(key_bytes).hexdigest()[:16]
+    payload = snapshot_index_signature_payload(
+        index_sha256=index_sha,
+        source_count=source_count,
+        file_count=file_count,
+    )
+    if use_ed25519:
+        assert ed_spec is not None and ed_spec.seed is not None
+        algorithm = ED25519_SIGNING_ALGORITHM
+        key_id = ed_spec.key_id
+        value = ed25519_sign(ed_spec.seed, payload).hex()
+    else:
+        algorithm = SNAPSHOT_SIGNING_ALGORITHM
+        value = hmac.new(
+            key_bytes,
+            payload,
+            hashlib.sha256,
+        ).hexdigest()
+        key_id = hashlib.sha256(key_bytes).hexdigest()[:16]
     signature_obj = {
         "schema_version": LINEAGE_ROOT_SNAPSHOT_SIGNATURE_SCHEMA,
-        "algorithm": SNAPSHOT_SIGNING_ALGORITHM,
+        "algorithm": algorithm,
         "key_id": key_id,
         "index_sha256": index_sha,
         "source_count": source_count,
@@ -850,7 +905,7 @@ def sign_lineage_snapshot(
         "source_count": source_count,
         "file_count": file_count,
         "signature": {
-            "algorithm": SNAPSHOT_SIGNING_ALGORITHM,
+            "algorithm": algorithm,
             "key_id": key_id,
             "value": value,
         },

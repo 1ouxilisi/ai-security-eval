@@ -21,6 +21,7 @@ from .ci_baseline import (
 from .cli import CI_NUMERIC_CHECKS, _numeric_arg_errors, _parse_csv, main as cli_main
 from .diffing import diff_reports, record_key, validate_baseline_identity
 from .engine import build_tasks
+from .keys import KeyMaterialError, validate_signing_key_material
 from .lineage import DEFAULT_LINEAGE_MAX_DEPTH, LINEAGE_MAX_DEPTH_LIMIT
 from .merging import expected_payload_keys
 from .locking import RunLock, RunLockError
@@ -464,6 +465,11 @@ def run_ci(args: Any) -> int:
             )
             return 2
         signing_key = raw_signing_key.encode("utf-8")
+        try:
+            validate_signing_key_material(signing_key)
+        except KeyMaterialError as exc:
+            print(f"[ci] 配置错误：manifest 签名密钥无效：{exc}", file=sys.stderr)
+            return 2
 
     retest_info: dict[str, Any] | None = None
     retest_manifest_info: dict[str, Any] | None = None

@@ -59,7 +59,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.52.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.53.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -442,6 +442,72 @@ jobs:
           aisec-eval verify-lineage-snapshot --help | grep -q -- "--expected-index-sha256"
           aisec-eval verify-lineage-snapshot --help | grep -q -- "--expected-index-key-id"
           aisec-eval sign-lineage-snapshot --help | grep -q -- "--signing-key-env"
+          aisec-eval keygen --help | grep -q -- "--out-dir"
+          aisec-eval keygen --help | grep -q -- "--force"
+          aisec-eval keygen --help | grep -q -- "--json"
+          python - <<'PY'
+          import base64, json, pathlib, subprocess, tempfile
+          from aisec_eval.keys import ed25519_public_from_seed, ed25519_sign, ed25519_verify, write_ed25519_keypair
+          from aisec_eval.verification import sign_manifest, verify_manifest_signature
+
+          seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+          assert ed25519_public_from_seed(seed).hex() == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+          sig_hex = ed25519_sign(seed, b"").hex()
+          assert sig_hex == (
+              "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+              "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+          )
+          assert ed25519_verify(ed25519_public_from_seed(seed), b"", bytes.fromhex(sig_hex)) is True
+          assert ed25519_verify(ed25519_public_from_seed(seed), b"x", bytes.fromhex(sig_hex)) is False
+
+          with tempfile.TemporaryDirectory() as td:
+              base = pathlib.Path(td)
+              d = base / "keys"
+              p = subprocess.run(["aisec-eval", "keygen", "--out-dir", str(d), "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 0, p.stderr
+              report = json.loads(p.stdout)
+              priv_path = d / "ed25519-private.json"
+              pub_path = d / "ed25519-public.json"
+              priv_doc = json.loads(priv_path.read_text(encoding="utf-8"))
+              pub_doc = json.loads(pub_path.read_text(encoding="utf-8"))
+              assert report["ok"] is True and report["algorithm"] == "ed25519" and report["schema_version"] == "aisec-ed25519-key/1"
+              assert len(report["key_id"]) == 16 and report["key_id"] == priv_doc["key_id"] == pub_doc["key_id"]
+              assert priv_doc["schema_version"] == "aisec-ed25519-key/1" and priv_doc["algorithm"] == "ed25519"
+              assert "private_key" in priv_doc and "private_key" not in pub_doc
+              assert len(base64.b64decode(priv_doc["private_key"])) == 32 and len(base64.b64decode(pub_doc["public_key"])) == 32
+              assert priv_path.stat().st_mode & 0o777 == 0o600 and pub_path.stat().st_mode & 0o777 == 0o644
+              assert priv_doc["private_key"] not in p.stdout
+              before = priv_path.read_bytes()
+              again = subprocess.run(["aisec-eval", "keygen", "--out-dir", str(d)], capture_output=True, text=True, encoding="utf-8")
+              assert again.returncode == 2 and "已存在" in again.stderr and priv_path.read_bytes() == before
+              manifest = {"schema_version": "1.0", "run_id": "wheel-ed", "artifacts": {}}
+              priv_spec = "@" + str(priv_path)
+              pub_spec = "@" + str(pub_path)
+              sig = sign_manifest(manifest, priv_spec)
+              assert sig["algorithm"] == "ed25519" and sig["key_id"] == report["key_id"] and len(sig["value"]) == 128
+              signed = {**manifest, "signature": sig}
+              assert verify_manifest_signature(signed, pub_spec) == (True, None)
+              assert verify_manifest_signature(signed, "ed25519-public:" + pub_doc["public_key"]) == (True, None)
+              wrong = base / "wrong"
+              write_ed25519_keypair(wrong)
+              wrong_pub = "@" + str(wrong / "ed25519-public.json")
+              ok, err = verify_manifest_signature(signed, wrong_pub)
+              assert ok is False and "key_id 与提供的公钥不匹配" in err, err
+              assert verify_manifest_signature(signed, wrong_pub + "," + pub_spec) == (True, None)
+              ok, err = verify_manifest_signature({**signed, "run_id": "wheel-ed-evil"}, pub_spec)
+              assert ok is False and "签名校验失败" in err, err
+              try:
+                  sign_manifest(manifest, pub_spec)
+              except Exception as exc:
+                  assert "私钥" in str(exc), exc
+              else:
+                  raise AssertionError("public key signed manifest")
+              assert sign_manifest(manifest, "wheel-hmac-secret")["algorithm"] == "hmac-sha256"
+              forced = subprocess.run(["aisec-eval", "keygen", "--out-dir", str(d), "--force", "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert forced.returncode == 0 and json.loads(forced.stdout)["key_id"] != report["key_id"]
+              assert json.loads(priv_path.read_text(encoding="utf-8"))["key_id"] == json.loads(forced.stdout)["key_id"]
+          print("wheel Ed25519 keygen/sign/verify/rotation OK")
+          PY
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
           from aisec_eval.merging import expected_payload_keys
@@ -1485,6 +1551,78 @@ jobs:
           )
           for secret in ("container-smoke-secret-key", "container-smoke-wrong-key"):
               assert secret not in audit_text, secret
+          ed_dir = pathlib.Path("/tmp/container-ed-keys")
+          ed_sign = "@" + str(ed_dir / "ed25519-private.json")
+          ed_verify = "@" + str(ed_dir / "ed25519-public.json")
+          proc = subprocess.run(["aisec-eval", "keygen", "--out-dir", str(ed_dir), "--json"], capture_output=True, text=True, encoding="utf-8")
+          assert proc.returncode == 0, proc.stderr
+          ed_report = json.loads(proc.stdout)
+          priv_doc = json.loads((ed_dir / "ed25519-private.json").read_text(encoding="utf-8"))
+          pub_doc = json.loads((ed_dir / "ed25519-public.json").read_text(encoding="utf-8"))
+          assert ed_report["algorithm"] == "ed25519" and len(ed_report["key_id"]) == 16
+          assert priv_doc["key_id"] == pub_doc["key_id"] == ed_report["key_id"]
+          assert "private_key" not in pub_doc and priv_doc["private_key"] not in proc.stdout
+          assert os.stat(ed_dir / "ed25519-private.json").st_mode & 0o777 == 0o600
+          ed_before = (ed_dir / "ed25519-private.json").read_bytes()
+          dup = subprocess.run(["aisec-eval", "keygen", "--out-dir", str(ed_dir)], capture_output=True, text=True, encoding="utf-8")
+          assert dup.returncode == 2 and "已存在" in dup.stderr and (ed_dir / "ed25519-private.json").read_bytes() == ed_before
+          ed_env = dict(os.environ)
+          ed_env["AISEC_CONTAINER_ED_SIGN"] = ed_sign
+          ed_env["AISEC_CONTAINER_ED_VERIFY"] = ed_verify
+          proc = subprocess.run([
+              "aisec-eval", "ci", "--target", "/demo/mock-target.json", "--labs", "llm01-1",
+              "--run-id", "container-ed25519", "--output-dir", "/tmp/reports", "--formats", "json",
+              "--timeout", "20", "--retries", "0", "--workers", "1", "--skip-preflight", "--fail-on", "never",
+              "--manifest-signing-key-env", "AISEC_CONTAINER_ED_SIGN",
+          ], capture_output=True, text=True, encoding="utf-8", env=ed_env)
+          assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+          ed_manifest = root / "ci-container-ed25519-manifest.json"
+          ed_raw = ed_manifest.read_text(encoding="utf-8")
+          ed_obj = json.loads(ed_raw)
+          assert ed_obj["signature"]["algorithm"] == "ed25519" and ed_obj["signature"]["key_id"] == ed_report["key_id"] and len(ed_obj["signature"]["value"]) == 128
+          assert priv_doc["private_key"] not in ed_raw and ed_sign not in ed_raw
+
+          def verify_ed(path, key_env_name, key_val):
+              env = dict(os.environ)
+              env[key_env_name] = key_val
+              p = subprocess.run([
+                  "aisec-eval", "verify-manifest", str(path), "--require-status", "passed",
+                  "--require-signature", "--signing-key-env", key_env_name, "--json",
+              ], capture_output=True, text=True, encoding="utf-8", env=env)
+              return p.returncode, p.stdout, p.stderr
+
+          rc, out, err = verify_ed(ed_manifest, "AISEC_CONTAINER_ED_VERIFY", ed_verify)
+          assert rc == 0, (rc, out, err)
+          ver = json.loads(out)
+          assert ver["ok"] is True and ver["signature"]["algorithm"] == "ed25519" and ver["signature"]["verified"] is True, ver
+          rc, out, err = verify_ed(ed_manifest, "AISEC_CONTAINER_ED_INLINE", "ed25519-public:" + pub_doc["public_key"])
+          assert rc == 0, (rc, out, err)
+          wrong_dir = pathlib.Path("/tmp/container-ed-wrong")
+          subprocess.run(["aisec-eval", "keygen", "--out-dir", str(wrong_dir), "--json"], check=True, capture_output=True, text=True, encoding="utf-8")
+          rc, out, err = verify_ed(ed_manifest, "AISEC_CONTAINER_ED_WRONG", "@" + str(wrong_dir / "ed25519-public.json"))
+          assert rc == 1 and "key_id 与提供的公钥不匹配" in (out + err), (rc, out, err)
+          next_dir = pathlib.Path("/tmp/container-ed-keys-next")
+          next_report = json.loads(subprocess.run(["aisec-eval", "keygen", "--out-dir", str(next_dir), "--json"], check=True, capture_output=True, text=True, encoding="utf-8").stdout)
+          assert next_report["key_id"] != ed_report["key_id"]
+          rc, out, err = verify_ed(ed_manifest, "AISEC_CONTAINER_ED_ROTATE", "@" + str(next_dir / "ed25519-public.json") + "," + ed_verify)
+          assert rc == 0, (rc, out, err)
+          tampered = json.loads(ed_raw)
+          tampered["run_id"] = "container-ed25519-evil"
+          tampered_path = pathlib.Path("/tmp/container-ed-tampered.json")
+          tampered_path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+          rc, out, err = verify_ed(tampered_path, "AISEC_CONTAINER_ED_VERIFY", ed_verify)
+          assert rc == 1 and "签名校验失败" in (out + err), (rc, out, err)
+          bad_env = dict(os.environ)
+          bad_env["AISEC_CONTAINER_ED_BAD"] = "@" + str(ed_dir / "ed25519-public.json")
+          proc = subprocess.run([
+              "aisec-eval", "ci", "--target", "/demo/mock-target.json", "--labs", "llm01-1",
+              "--run-id", "container-ed-public-sign", "--output-dir", "/tmp/reports", "--formats", "json",
+              "--timeout", "20", "--retries", "0", "--workers", "1", "--skip-preflight", "--fail-on", "never",
+              "--manifest-signing-key-env", "AISEC_CONTAINER_ED_BAD",
+          ], capture_output=True, text=True, encoding="utf-8", env=bad_env)
+          assert proc.returncode == 2 and "manifest 签名密钥无效" in proc.stderr and "私钥" in proc.stderr, (proc.returncode, proc.stdout, proc.stderr)
+          assert not (root / "ci-container-ed-public-sign-manifest.json").exists()
+          print("container Ed25519 keygen/sign/verify/rotation gate OK")
           print("container suite baseline manifest pin gate OK")
           PY
           aisec-eval scan --target /demo/mock-target.json --labs llm01-1,llm01-2,llm01-3 \
@@ -4658,6 +4796,83 @@ jobs:
           )
           for secret in ("suite-demo-signing-secret", "wrong-suite-secret"):
               assert secret not in audit_text, secret
+          ed_dir = root / "ed25519-keys"
+          ed_manifest = root / "ci-demo-ed25519-manifest.json"
+          ed_tampered_path = root / "ed-tampered-manifest.json"
+          ed_env = {"AISEC_DEMO_ED_SIGN": "@" + str(ed_dir / "ed25519-private.json"), "AISEC_DEMO_ED_VERIFY": "@" + str(ed_dir / "ed25519-public.json")}
+
+          def run_ed(argv, extra_env=None):
+              env = dict(os.environ)
+              env.update(extra_env or {})
+              p = subprocess.run(["aisec-eval", *argv], capture_output=True, text=True, encoding="utf-8", env=env)
+              return p.returncode, p.stdout, p.stderr
+
+          rc, out, err = run_ed(["keygen", "--out-dir", str(ed_dir), "--json"])
+          assert rc == 0, (rc, out, err)
+          ed_report = json.loads(out)
+          priv_doc = json.loads((ed_dir / "ed25519-private.json").read_text(encoding="utf-8"))
+          pub_doc = json.loads((ed_dir / "ed25519-public.json").read_text(encoding="utf-8"))
+          assert ed_report["algorithm"] == "ed25519" and len(ed_report["key_id"]) == 16
+          assert priv_doc["key_id"] == pub_doc["key_id"] == ed_report["key_id"]
+          assert "private_key" not in pub_doc and priv_doc["private_key"] not in out
+          assert os.stat(ed_dir / "ed25519-private.json").st_mode & 0o777 == 0o600
+          ed_before = (ed_dir / "ed25519-private.json").read_bytes()
+          rc, out, err = run_ed(["keygen", "--out-dir", str(ed_dir)])
+          assert rc == 2 and "已存在" in err and (ed_dir / "ed25519-private.json").read_bytes() == ed_before, (rc, out, err)
+
+          rc, out, err = run_ed([
+              "ci", "--target", "examples/mock-target.json", "--labs", "llm01-1",
+              "--run-id", "demo-ed25519", "--output-dir", str(root), "--formats", "json",
+              "--timeout", "20", "--retries", "0", "--workers", "1", "--skip-preflight", "--fail-on", "never",
+              "--manifest-signing-key-env", "AISEC_DEMO_ED_SIGN",
+          ], ed_env)
+          assert rc == 0, (rc, out, err)
+          ed_raw = ed_manifest.read_text(encoding="utf-8")
+          ed_obj = json.loads(ed_raw)
+          assert ed_obj["signature"]["algorithm"] == "ed25519" and ed_obj["signature"]["key_id"] == ed_report["key_id"] and len(ed_obj["signature"]["value"]) == 128
+          assert priv_doc["private_key"] not in ed_raw and ed_env["AISEC_DEMO_ED_SIGN"] not in ed_raw
+
+          def verify_ed_with(env, path, key_env_name, key_val, *extra):
+              merged = dict(env)
+              merged[key_env_name] = key_val
+              p = subprocess.run([
+                  "aisec-eval", "verify-manifest", str(path), "--require-status", "passed",
+                  "--require-signature", "--signing-key-env", key_env_name, "--json", *extra,
+              ], capture_output=True, text=True, encoding="utf-8", env={**os.environ, **merged})
+              return p.returncode, p.stdout, p.stderr
+
+          rc, out, err = verify_ed_with(ed_env, ed_manifest, "AISEC_DEMO_ED_VERIFY", ed_env["AISEC_DEMO_ED_VERIFY"],
+                                        "--expected-manifest-key-id", ed_report["key_id"])
+          assert rc == 0, (rc, out, err)
+          ver = json.loads(out)
+          assert ver["ok"] is True and ver["signature"]["algorithm"] == "ed25519" and ver["signature"]["verified"] is True, ver
+          assert ver["manifest_pinning"]["key_id_matches"] is True, ver
+          rc, out, err = verify_ed_with({}, ed_manifest, "AISEC_DEMO_ED_INLINE", "ed25519-public:" + pub_doc["public_key"])
+          assert rc == 0, (rc, out, err)
+          next_dir = root / "ed25519-keys-next"
+          rc, out, err = run_ed(["keygen", "--out-dir", str(next_dir), "--json"])
+          assert rc == 0, (rc, out, err)
+          next_report = json.loads(out)
+          assert next_report["key_id"] != ed_report["key_id"]
+          rc, out, err = verify_ed_with({}, ed_manifest, "AISEC_DEMO_ED_WRONG", "@" + str(next_dir / "ed25519-public.json"))
+          assert rc == 1 and "key_id 与提供的公钥不匹配" in (out + err), (rc, out, err)
+          rc, out, err = verify_ed_with({}, ed_manifest, "AISEC_DEMO_ED_ROTATE",
+                                        "@" + str(next_dir / "ed25519-public.json") + ",@" + str(ed_dir / "ed25519-public.json"))
+          assert rc == 0, (rc, out, err)
+          tampered = json.loads(ed_raw)
+          tampered["run_id"] = "demo-ed25519-evil"
+          ed_tampered_path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+          rc, out, err = verify_ed_with({}, ed_tampered_path, "AISEC_DEMO_ED_VERIFY", ed_env["AISEC_DEMO_ED_VERIFY"])
+          assert rc == 1 and "签名校验失败" in (out + err), (rc, out, err)
+          rc, out, err = run_ed([
+              "ci", "--target", "examples/mock-target.json", "--labs", "llm01-1",
+              "--run-id", "demo-ed-public-sign", "--output-dir", str(root), "--formats", "json",
+              "--timeout", "20", "--retries", "0", "--workers", "1", "--skip-preflight", "--fail-on", "never",
+              "--manifest-signing-key-env", "AISEC_DEMO_ED_PUBLIC",
+          ], {"AISEC_DEMO_ED_PUBLIC": "@" + str(ed_dir / "ed25519-public.json")})
+          assert rc == 2 and "manifest 签名密钥无效" in err and "私钥" in err, (rc, out, err)
+          assert not (root / "ci-demo-ed-public-sign-manifest.json").exists()
+          print("Ed25519 keygen/sign/verify/rotation gate (demo) OK")
           print("suite baseline manifest pin gate (demo) OK")
           PY
           python - <<'PY'

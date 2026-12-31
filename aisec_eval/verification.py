@@ -1,4 +1,10 @@
-"""CI manifest verification, artifact integrity checks and optional HMAC signing.
+"""CI manifest verification, artifact integrity checks and optional signing.
+
+Signatures default to HMAC-SHA256 for backwards compatibility.  Ed25519 is
+also supported: private-key material (``@private.json`` or
+``ed25519-private:...``) creates deterministic asymmetric signatures and public
+keys (``@public.json`` or ``ed25519-public:...``) verify them without holding
+a signing secret.  A comma separated public-key list enables rotation.
 
 The verifier is intentionally standalone (stdlib only) so it can be used by
 CI jobs and by downstream consumers that only have the downloaded manifest and
@@ -16,6 +22,13 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .keys import (
+    ED25519_SIGNING_ALGORITHM,
+    KeyMaterialError,
+    key_material_algorithm,
+    sign_ed25519_bytes,
+    verify_ed25519_bytes,
+)
 from .lineage import (
     DEFAULT_LINEAGE_MAX_DEPTH,
     check_manifest_lineage,
@@ -28,6 +41,7 @@ MANIFEST_STATUSES = ("running", "passed", "failed", "interrupted")
 MANIFEST_FORMATS = ("json", "md", "html", "junit", "sarif")
 SIGNING_ALGORITHM = "hmac-sha256"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ED25519_SIGNATURE_RE = re.compile(r"^[0-9a-f]{128}$")
 _MANIFEST_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
@@ -72,7 +86,22 @@ def manifest_canonical_bytes(manifest: dict[str, Any]) -> bytes:
 
 
 def sign_manifest(manifest: dict[str, Any], key: bytes | str) -> dict[str, str]:
-    """Return an HMAC-SHA256 signature object for *manifest*."""
+    """Return a signature object for *manifest* (HMAC-SHA256 or Ed25519).
+
+    Raw secrets keep producing ``hmac-sha256`` signatures.  Key material
+    starting with ``@`` (JSON key file), ``ed25519-private:`` or
+    ``ed25519-public:`` selects Ed25519; signing requires a private key.
+    """
+    if key_material_algorithm(key) == ED25519_SIGNING_ALGORITHM:
+        try:
+            key_id, value = sign_ed25519_bytes(key, manifest_canonical_bytes(manifest))
+        except KeyMaterialError as exc:
+            raise ManifestSigningError(str(exc)) from exc
+        return {
+            "algorithm": ED25519_SIGNING_ALGORITHM,
+            "key_id": key_id,
+            "value": value,
+        }
     if isinstance(key, str):
         key = key.encode("utf-8")
     if not key:
@@ -90,6 +119,16 @@ def verify_manifest_signature(
     if not isinstance(sig, dict):
         return False, "manifest 缺少签名字段"
     algorithm = sig.get("algorithm")
+    if algorithm == ED25519_SIGNING_ALGORITHM:
+        key_id = sig.get("key_id")
+        if not isinstance(key_id, str) or not _MANIFEST_KEY_ID_RE.match(key_id):
+            return False, "manifest 签名字段格式无效"
+        value = sig.get("value")
+        if not isinstance(value, str) or not _ED25519_SIGNATURE_RE.match(value):
+            return False, "manifest 签名字段格式无效"
+        return verify_ed25519_bytes(
+            key, key_id, value, manifest_canonical_bytes(manifest)
+        )
     if algorithm != SIGNING_ALGORITHM:
         return False, f"不支持的 manifest 签名算法：{algorithm!r}"
     value = sig.get("value")
@@ -845,12 +884,20 @@ def verify_manifest(
                 if not ok_sig:
                     manifest_errors.append(sig_err or "manifest 签名校验失败")
     elif effective_require_signature:
+        signature_label = (
+            "Ed25519"
+            if signing_key is not None
+            and key_material_algorithm(signing_key) == ED25519_SIGNING_ALGORITHM
+            else "HMAC"
+        )
         if pinned_key_id is not None:
             manifest_errors.append(
-                "manifest 缺少 HMAC 签名（--expected-manifest-key-id 需要有效签名）"
+                f"manifest 缺少 {signature_label} 签名（--expected-manifest-key-id 需要有效签名）"
             )
         else:
-            manifest_errors.append("manifest 缺少 HMAC 签名（--require-signature）")
+            manifest_errors.append(
+                f"manifest 缺少 {signature_label} 签名（--require-signature）"
+            )
         sig_report["verified"] = False
 
     if pin_report is not None and pinned_key_id is not None:
