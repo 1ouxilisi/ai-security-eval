@@ -301,7 +301,7 @@ jobs:
                   "key_id_matches": True,
               }
               sp_snapshot = {
-                  "schema_version": "aisec-suite-baseline-snapshot/1",
+                  "schema_version": "1.0",
                   "manifest_type": "suite-baseline-snapshot",
                   "source_run_id": "base",
                   "source_manifest_sha256": sp_sha,
