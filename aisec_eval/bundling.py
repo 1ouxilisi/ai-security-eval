@@ -133,6 +133,9 @@ def _failed_creation_report(manifest_report: dict[str, Any], errors: list[str]) 
     lineage = manifest_report.get("lineage")
     if isinstance(lineage, dict):
         report["lineage"] = lineage
+    key_revocation = manifest_report.get("key_revocation")
+    if isinstance(key_revocation, dict):
+        report["key_revocation"] = key_revocation
     return report
 
 
@@ -570,6 +573,9 @@ def create_bundle(
     lineage = manifest_report.get("lineage")
     if isinstance(lineage, dict):
         result["lineage"] = lineage
+    key_revocation = manifest_report.get("key_revocation")
+    if isinstance(key_revocation, dict):
+        result["key_revocation"] = key_revocation
     if snapshot_index is not None:
         result["lineage_snapshot"] = {
             "embedded": True,
@@ -1136,6 +1142,9 @@ def verify_bundle(
             manifest_pinning = manifest_report.get("manifest_pinning")
             if isinstance(manifest_pinning, dict):
                 report["manifest_pinning"] = manifest_pinning
+            key_revocation = manifest_report.get("key_revocation")
+            if isinstance(key_revocation, dict):
+                report["key_revocation"] = key_revocation
             report["warnings"] = list(manifest_report.get("warnings", []))
             lineage = manifest_report.get("lineage")
             if isinstance(lineage, dict):

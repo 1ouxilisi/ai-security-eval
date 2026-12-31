@@ -1,4 +1,4 @@
-# 外部复现指南（0.54.0）
+# 外部复现指南（0.55.0）
 
 本文件给外部评估者/采用者一条最短的独立复现路径。所有步骤不需要 AIGoat、不需要源码树外的私有环境，也不需要真实大模型 API。
 
@@ -7,8 +7,8 @@
 ```bash
 python -m venv /tmp/aisec-repro
 . /tmp/aisec-repro/bin/activate
-pip install ai_security_eval-0.54.0-py3-none-any.whl
-aisec-eval --version                 # aisec-eval 0.54.0
+pip install ai_security_eval-0.55.0-py3-none-any.whl
+aisec-eval --version                 # aisec-eval 0.55.0
 aisec-eval benchmark --output-dir reports --run-id reproduce
 aisec-eval regression --offline --run-id reproduce
 ```
@@ -16,17 +16,17 @@ aisec-eval regression --offline --run-id reproduce
 Windows PowerShell：
 
 ```powershell
-uv venv C:\temp\aisec-repro-054 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
-uv pip install --python C:\temp\aisec-repro-054\Scripts\python.exe dist\ai_security_eval-0.54.0-py3-none-any.whl
+uv venv C:\temp\aisec-repro-055 --python C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe
+uv pip install --python C:\temp\aisec-repro-055\Scripts\python.exe dist\ai_security_eval-0.55.0-py3-none-any.whl
 Set-Location C:\temp
-& C:\temp\aisec-repro-054\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
+& C:\temp\aisec-repro-055\Scripts\aisec-eval.exe benchmark --output-dir C:\temp\aisec-repro-reports --run-id reproduce
 ```
 
 期望结果：
 
 - `benchmark` 输出 `11/11 精确匹配`，`precision=1.0 recall=1.0 f1=1.0`，`TP=4 FN=0 FP=0 TN=7`，并生成 `benchmark-reproduce.json` / `benchmark-reproduce.md`。
 - `regression --offline` 输出 `6/6 passed`。
-- `benchmark-*.json` 中 `tool_version` 为 `0.54.0`，`benchmark` 为 `aisec-reference-v1`。
+- `benchmark-*.json` 中 `tool_version` 为 `0.55.0`，`benchmark` 为 `aisec-reference-v1`。
 
 注意：`benchmark` 是工具自带的确定性参考基准，用于验证 HTTP/SSE/多轮会话/判定器/错误路径是否按预期工作；它不是第三方独立测评，也不代表真实大模型的行业防护水平。
 
@@ -44,7 +44,7 @@ Set-Location C:\Users\ASUS\ai-security-tools\ai-security-eval
 & C:\Users\ASUS\ai-security-tools\targets\AIGoat-main\venv\Scripts\python.exe -m pytest -q
 ```
 
-## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换与 0.54 的来源链祖先递归外部固定
+## 3. 验证 0.34 的分布式分片/重复试验/flaky 门禁、0.35 的条件 followup 分支、0.36 的 suite HTML 报告、0.37 的 scan 选择性复测、0.38 的 CI 选择性复测、0.39 的 CI 基线清单验真、0.40 的 CI 复测源清单验真、0.41 的 verify-manifest 来源链递归验真、0.42 的 CI 来源链预使用门禁、0.43 的 bundle/verify-bundle 来源链校验、0.44 的 bundle 内嵌来源链快照、0.45 的导出快照根复用、0.46 的独立快照校验、0.47 的快照索引分离签名、0.48 的索引 SHA-256/key_id 外部固定、0.49 的根 manifest 外部固定、0.50 的 bundle 内嵌根 manifest 外部固定、0.51 的 CI 基线/复测 manifest 外部固定、0.52 的 suite 基线 manifest 外部固定与 0.53 的 Ed25519 非对称签名/密钥轮换、0.54 的来源链祖先递归外部固定与 0.55 的签名密钥吊销列表
 
 ```bash
 # 两个机器/进程可分别执行 --shard-index 0/1；产出标准 scan JSON
@@ -600,19 +600,47 @@ aisec-eval verify-bundle reports/ci-lineage-pin.zip --require-status passed \
 
 期望结果：第 2 步退出 0，JSON `ok=true` 且 `lineage.pinning={enabled:true,pins:[...全部 matched],checked_sources:2,matched_sources:2,unmatched_sources:[],errors:[]}`（祖先数按实际链长），文本成功行追加 `来源链固定=2/2`；省略一个祖先 pin 报 `来源清单未被外部固定（manifest_sha256=...）`、多给未匹配 pin 报 `来源链固定失败：来源链固定值未匹配任何来源清单（manifest_sha256=...）`，均退出 1；`SHA256:KEYID` 在缺少签名/错误密钥/未提供签名密钥或 key_id 不符时 fail-closed；CLI 带 key_id 但无 `--signing-key-env`、pin 未配合 `--check-lineage`、重复 SHA-256 或格式非法均退出 2。不传 `--expected-lineage-pin` 时报告不出现 `lineage.pinning`，行为与 0.53.0 一致；固定值必须来自可信带外渠道（变更单/构建票据），本能力不提供固定值分发/轮换或密钥管理，也不替代 `--require-signature`、`--require-lineage-signature`、`--expected-manifest-sha256` 等既有校验。
 
+### 签名密钥吊销列表（0.55.0）
+
+0.55.0 把 0.53/0.54 边界中的「不提供吊销列表」升级为本地严格吊销策略：`key-revoke` 生成 `aisec-key-revocation-list/1` JSON 文件，所有验签入口通过 `--key-revocation-file` 应用；启用时**必须同时提供实际使用的签名密钥环境变量**，列表非法或依赖缺失退出 2；命中已吊销 `key_id` 时无论 HMAC/Ed25519 密码学验签是否通过都 fail-closed 退出 1，且已吊销签名密钥不能继续签名。
+
+```bash
+# 1) 生成/更新吊销列表（默认幂等追加；--replace 重建；key_id 为 16 位十六进制）
+aisec-eval key-revoke --output reports/revocations.json \
+  --key-id <要吊销的16位key_id> --reason "key rotated" --json
+
+# 2) 验签时应用吊销列表（必须同时提供实际使用的签名密钥 env）
+export AISEC_VERIFY_KEY='@reports/ed25519-keys/ed25519-public.json'
+aisec-eval verify-manifest reports/ci-signed-manifest.json \
+  --require-status passed --require-signature --signing-key-env AISEC_VERIFY_KEY \
+  --key-revocation-file reports/revocations.json --json
+
+# 3) bundle / 快照 / CI / suite 同一参数语义：命中吊销时 fail-closed
+aisec-eval verify-bundle reports/ci-signed-bundle.zip \
+  --signing-key-env AISEC_VERIFY_KEY --key-revocation-file reports/revocations.json --json
+aisec-eval verify-lineage-snapshot reports/lineage-exported \
+  --signing-key-env AISEC_VERIFY_KEY --key-revocation-file reports/revocations.json --json
+
+# 4) 已有列表默认幂等追加，--replace 重建；再次吊销同一 key_id 计入 existing_key_ids
+aisec-eval key-revoke --output reports/revocations.json --key-id <同一key_id> --json
+aisec-eval key-revoke --output reports/revocations.json --key-id <新key_id> --replace --json
+```
+
+期望结果：第 1 步退出 0，JSON 含 `schema_version=aisec-key-revocation-list/1`、`revocation_file`、`file_sha256`、`revoked_count`、`added_key_ids`/`existing_key_ids` 与 `revoked_keys`；第 2 步当签名 `key_id` 被吊销时退出 1，报告 `signature.revoked=true`、`signature.verified=false`、`manifest_errors` 含「manifest 签名已被吊销（key_id=...，原因：...）」，顶层 `key_revocation={enabled,source,file_sha256,revoked_count,revoked_keys,matched_key_ids}`；未命中时退出 0、`signature.revoked=false` 且文本成功输出追加 `吊销列表=matched/revoked`；未启用 `--key-revocation-file` 时报告不出现 `key_revocation`，输出与 0.54.0 一致。仅带 `--key-revocation-file` 未提供 `--signing-key-env`（`ci`/`suite` 为未提供任何实际使用的签名密钥 env）、列表不存在/JSON 非法/未知字段/重复字段/重复 key_id/空 reason/超过 1 MiB 或 10,000 条、或以已被吊销的签名密钥继续签名均退出 2。`ci` 配置等价键为 `key_revocation_file`（相对配置文件目录解析）；`suite` 需提供实际使用的 `--manifest-signing-key-env` 或 `--baseline-signing-key-env`。吊销列表仅做本地 `key_id` 匹配，不提供在线 OCSP/CRL、分发、自动轮换或密钥托管，列表可信来源与更新时机由调用方负责。
+
 ## 4. 验证 Docker 镜像
 
 ```bash
-docker build -t ai-security-eval:0.54.0 .
-docker run --rm ai-security-eval:0.54.0 --version
-docker run --rm ai-security-eval:0.54.0 benchmark --output-dir /tmp/bench --run-id image
-docker run --rm ai-security-eval:0.54.0 regression --offline --run-id image
+docker build -t ai-security-eval:0.55.0 .
+docker run --rm ai-security-eval:0.55.0 --version
+docker run --rm ai-security-eval:0.55.0 benchmark --output-dir /tmp/bench --run-id image
+docker run --rm ai-security-eval:0.55.0 regression --offline --run-id image
 ```
 
 ## 5. 校验构建产物
 
 ```bash
-sha256sum ai_security_eval-0.54.0-py3-none-any.whl ai_security_eval-0.54.0.tar.gz
+sha256sum ai_security_eval-0.55.0-py3-none-any.whl ai_security_eval-0.54.0.tar.gz
 ```
 
-本版本（0.54.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.58 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。
+本版本（0.55.0）实测哈希见 `docs/live-scan-2026-12-27.md` 的 6.59 节。外部采用/第三方评测仍需要真实用户按上述步骤独立运行并反馈；本仓库不能自行制造外部采用记录。

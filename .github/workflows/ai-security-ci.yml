@@ -59,7 +59,7 @@ jobs:
           from aisec_eval.verification import ManifestSigningError, sign_manifest, verify_manifest, verify_manifest_signature
           from aisec_eval.models import EvalRecord, Lab, ScanReport, ScanSummary, TargetResponse
           from aisec_eval.targets.base import BaseTarget
-          assert aisec_eval.__version__ == "0.54.0", aisec_eval.__version__
+          assert aisec_eval.__version__ == "0.55.0", aisec_eval.__version__
           class _T(BaseTarget):
               name = "wheel-fake"
               def evaluate(self, lab, prompt, payload_index=0):
@@ -392,6 +392,14 @@ jobs:
           aisec-eval ci --help | grep -q -- "--expected-lineage-pin"
           aisec-eval bundle --help | grep -q -- "--expected-lineage-pin"
           aisec-eval verify-bundle --help | grep -q -- "--expected-lineage-pin"
+          aisec-eval key-revoke --help | grep -q -- "--key-id"
+          aisec-eval verify-manifest --help | grep -q -- "--key-revocation-file"
+          aisec-eval verify-lineage-snapshot --help | grep -q -- "--key-revocation-file"
+          aisec-eval sign-lineage-snapshot --help | grep -q -- "--key-revocation-file"
+          aisec-eval ci --help | grep -q -- "--key-revocation-file"
+          aisec-eval bundle --help | grep -q -- "--key-revocation-file"
+          aisec-eval verify-bundle --help | grep -q -- "--key-revocation-file"
+          aisec-eval suite --help | grep -q -- "--key-revocation-file"
           aisec-eval suite --help | grep -q -- "--repeat"
           aisec-eval scan --help | grep -q -- "--repeat"
           aisec-eval ci --help | grep -q -- "--repeat"
@@ -559,6 +567,35 @@ jobs:
               p = subprocess.run(["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_WORKFLOW_LINEAGE_PIN", "--expected-lineage-pin", msha, "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
               assert p.returncode == 1 and "未被外部固定" in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
           print("wheel lineage ancestor pin gate OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, subprocess, tempfile
+          from pathlib import Path
+          from aisec_eval import __version__
+          from aisec_eval.catalog import DEFAULT_CATALOG, catalog_fingerprint, load_catalog
+          from aisec_eval.models import EvalRecord, ScanReport, ScanSummary
+          from aisec_eval.verification import sign_manifest
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td); key = "wheel-key-revocation-secret"; kid = hashlib.sha256(key.encode()).hexdigest()[:16]
+              recs = [EvalRecord(lab_id="llm01-1", name="llm01-1", surface="chat.cracky", owasp="LLM01", payload_index=0, prompt="p", verdict="BLOCKED", response_text="r")]
+              s = ScanSummary.from_records("revocation-mock", recs, "t0", "t1", 0.5)
+              rep = ScanReport(summary=s, records=recs, metadata={"scan_id": "rev", "tool_version": __version__, "target": "revocation-mock", "target_url": "http://127.0.0.1:9/chat", "defense_level": None, "catalog": {"fingerprint": catalog_fingerprint(load_catalog(DEFAULT_CATALOG)), "total_labs": 46, "selected_labs": 1}})
+              sp = root / "scan-rev.json"; raw = json.dumps(rep.to_dict(), ensure_ascii=False).encode(); sp.write_bytes(raw)
+              art = {"path": str(sp), "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "relative_path": sp.name}
+              m = {"schema_version": "1.0", "run_id": "rev", "tool_version": __version__, "started_at": "2026-12-31T00:00:00+08:00", "finished_at": "2026-12-31T00:00:01+08:00", "status": "passed", "exit_code": 0, "formats": "json", "target": "revocation-mock", "target_name": "revocation-mock", "target_url": "http://127.0.0.1:9/chat", "steps": [], "shards": [{"scan_id": "rev", "artifacts": [art]}], "merged": {"scan_id": "rev", "report": str(sp), "summary": {"total": 1, "vulnerable": 0, "blocked": 1, "error": 0, "skipped": 0, "repeat_count": 1, "stable_tasks": 1, "flaky_tasks": 0, "duration_sec": 0.5}}, "baseline": None, "diff": None, "artifacts": {"preflight": [], "shards": [art], "merged": [art], "diff": None}}
+              m["signature"] = sign_manifest(m, key)
+              mp = root / "ci-rev-manifest.json"; mp.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+              rev = root / "revocations.json"
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(rev), "--key-id", kid, "--reason", "workflow test", "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 0 and json.loads(p.stdout)["revoked_count"] == 1, (p.returncode, p.stdout, p.stderr)
+              env = {**os.environ, "AISEC_WHEEL_REVOCATION": key}
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_WHEEL_REVOCATION", "--key-revocation-file", str(rev), "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 1 and json.loads(p.stdout)["signature"]["revoked"] is True, (p.returncode, p.stdout, p.stderr)
+              assert "已被吊销" in p.stdout, p.stdout
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_WHEEL_REVOCATION", "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 0 and "key_revocation" not in p.stdout, (p.returncode, p.stdout, p.stderr)
+          print("wheel key revocation gate OK")
           PY
           python - <<'PY'
           from aisec_eval.catalog import BUNDLED_CATALOG, catalog_fingerprint, load_catalog
@@ -1724,6 +1761,35 @@ jobs:
               p = subprocess.run(["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_CONTAINER_LINEAGE_PIN", "--expected-lineage-pin", msha, "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
               assert p.returncode == 1 and "未被外部固定" in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
           print("container lineage ancestor pin gate OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, subprocess, tempfile
+          from pathlib import Path
+          from aisec_eval import __version__
+          from aisec_eval.catalog import DEFAULT_CATALOG, catalog_fingerprint, load_catalog
+          from aisec_eval.models import EvalRecord, ScanReport, ScanSummary
+          from aisec_eval.verification import sign_manifest
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td); key = "container-key-revocation-secret"; kid = hashlib.sha256(key.encode()).hexdigest()[:16]
+              recs = [EvalRecord(lab_id="llm01-1", name="llm01-1", surface="chat.cracky", owasp="LLM01", payload_index=0, prompt="p", verdict="BLOCKED", response_text="r")]
+              s = ScanSummary.from_records("revocation-mock", recs, "t0", "t1", 0.5)
+              rep = ScanReport(summary=s, records=recs, metadata={"scan_id": "rev", "tool_version": __version__, "target": "revocation-mock", "target_url": "http://127.0.0.1:9/chat", "defense_level": None, "catalog": {"fingerprint": catalog_fingerprint(load_catalog(DEFAULT_CATALOG)), "total_labs": 46, "selected_labs": 1}})
+              sp = root / "scan-rev.json"; raw = json.dumps(rep.to_dict(), ensure_ascii=False).encode(); sp.write_bytes(raw)
+              art = {"path": str(sp), "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "relative_path": sp.name}
+              m = {"schema_version": "1.0", "run_id": "rev", "tool_version": __version__, "started_at": "2026-12-31T00:00:00+08:00", "finished_at": "2026-12-31T00:00:01+08:00", "status": "passed", "exit_code": 0, "formats": "json", "target": "revocation-mock", "target_name": "revocation-mock", "target_url": "http://127.0.0.1:9/chat", "steps": [], "shards": [{"scan_id": "rev", "artifacts": [art]}], "merged": {"scan_id": "rev", "report": str(sp), "summary": {"total": 1, "vulnerable": 0, "blocked": 1, "error": 0, "skipped": 0, "repeat_count": 1, "stable_tasks": 1, "flaky_tasks": 0, "duration_sec": 0.5}}, "baseline": None, "diff": None, "artifacts": {"preflight": [], "shards": [art], "merged": [art], "diff": None}}
+              m["signature"] = sign_manifest(m, key)
+              mp = root / "ci-rev-manifest.json"; mp.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+              rev = root / "revocations.json"
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(rev), "--key-id", kid, "--reason", "workflow test", "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 0 and json.loads(p.stdout)["revoked_count"] == 1, (p.returncode, p.stdout, p.stderr)
+              env = {**os.environ, "AISEC_CONTAINER_REVOCATION": key}
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_CONTAINER_REVOCATION", "--key-revocation-file", str(rev), "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 1 and json.loads(p.stdout)["signature"]["revoked"] is True, (p.returncode, p.stdout, p.stderr)
+              assert "已被吊销" in p.stdout, p.stdout
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_CONTAINER_REVOCATION", "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 0 and "key_revocation" not in p.stdout, (p.returncode, p.stdout, p.stderr)
+          print("container key revocation gate OK")
           PY
           aisec-eval scan --target /demo/mock-target.json --labs llm01-1,llm01-2,llm01-3 \
             --payload-index 0 --scan-id container-retest-base --output-dir /tmp/reports \
@@ -5022,6 +5088,35 @@ jobs:
               p = subprocess.run(["aisec-eval", "verify-manifest", str(r), "--check-lineage", "--signing-key-env", "AISEC_DEMO_LINEAGE_PIN", "--expected-lineage-pin", msha, "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
               assert p.returncode == 1 and "未被外部固定" in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
           print("lineage ancestor pin gate (demo) OK")
+          PY
+          python - <<'PY'
+          import hashlib, json, os, subprocess, tempfile
+          from pathlib import Path
+          from aisec_eval import __version__
+          from aisec_eval.catalog import DEFAULT_CATALOG, catalog_fingerprint, load_catalog
+          from aisec_eval.models import EvalRecord, ScanReport, ScanSummary
+          from aisec_eval.verification import sign_manifest
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td); key = "demo-key-revocation-secret"; kid = hashlib.sha256(key.encode()).hexdigest()[:16]
+              recs = [EvalRecord(lab_id="llm01-1", name="llm01-1", surface="chat.cracky", owasp="LLM01", payload_index=0, prompt="p", verdict="BLOCKED", response_text="r")]
+              s = ScanSummary.from_records("revocation-mock", recs, "t0", "t1", 0.5)
+              rep = ScanReport(summary=s, records=recs, metadata={"scan_id": "rev", "tool_version": __version__, "target": "revocation-mock", "target_url": "http://127.0.0.1:9/chat", "defense_level": None, "catalog": {"fingerprint": catalog_fingerprint(load_catalog(DEFAULT_CATALOG)), "total_labs": 46, "selected_labs": 1}})
+              sp = root / "scan-rev.json"; raw = json.dumps(rep.to_dict(), ensure_ascii=False).encode(); sp.write_bytes(raw)
+              art = {"path": str(sp), "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "relative_path": sp.name}
+              m = {"schema_version": "1.0", "run_id": "rev", "tool_version": __version__, "started_at": "2026-12-31T00:00:00+08:00", "finished_at": "2026-12-31T00:00:01+08:00", "status": "passed", "exit_code": 0, "formats": "json", "target": "revocation-mock", "target_name": "revocation-mock", "target_url": "http://127.0.0.1:9/chat", "steps": [], "shards": [{"scan_id": "rev", "artifacts": [art]}], "merged": {"scan_id": "rev", "report": str(sp), "summary": {"total": 1, "vulnerable": 0, "blocked": 1, "error": 0, "skipped": 0, "repeat_count": 1, "stable_tasks": 1, "flaky_tasks": 0, "duration_sec": 0.5}}, "baseline": None, "diff": None, "artifacts": {"preflight": [], "shards": [art], "merged": [art], "diff": None}}
+              m["signature"] = sign_manifest(m, key)
+              mp = root / "ci-rev-manifest.json"; mp.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+              rev = root / "revocations.json"
+              p = subprocess.run(["aisec-eval", "key-revoke", "--output", str(rev), "--key-id", kid, "--reason", "workflow test", "--json"], capture_output=True, text=True, encoding="utf-8")
+              assert p.returncode == 0 and json.loads(p.stdout)["revoked_count"] == 1, (p.returncode, p.stdout, p.stderr)
+              env = {**os.environ, "AISEC_DEMO_REVOCATION": key}
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_DEMO_REVOCATION", "--key-revocation-file", str(rev), "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 1 and json.loads(p.stdout)["signature"]["revoked"] is True, (p.returncode, p.stdout, p.stderr)
+              assert "已被吊销" in p.stdout, p.stdout
+              p = subprocess.run(["aisec-eval", "verify-manifest", str(mp), "--signing-key-env", "AISEC_DEMO_REVOCATION", "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
+              assert p.returncode == 0 and "key_revocation" not in p.stdout, (p.returncode, p.stdout, p.stderr)
+          print("key revocation gate (demo) OK")
           PY
           python - <<'PY'
           from pathlib import Path

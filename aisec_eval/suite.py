@@ -32,6 +32,12 @@ import yaml
 
 from .atomic import atomic_write_bytes, atomic_write_text
 from .ci_config import CIConfigError, SECRET_KEY_FRAGMENTS, load_ci_config
+from .key_policy import (
+    KeyRevocationError,
+    bind_key_revocation_policy,
+    key_revocation_policy,
+    load_key_revocation_file,
+)
 from .keys import KeyMaterialError, validate_signing_key_material
 from .locking import RunLock, RunLockError
 from .models import MAX_REPEAT, local_now
@@ -2311,6 +2317,7 @@ def run_suite(
     expected_baseline_manifest_sha256: str | None = None,
     expected_baseline_manifest_key_id: str | None = None,
     repeat: int | None = None,
+    key_revocation_file: str | None = None,
 ) -> int:
     """Load a suite config, pre-validate all targets, then execute (or resume) targets."""
     try:
@@ -2318,6 +2325,16 @@ def run_suite(
     except SuiteConfigError as exc:
         print(f"[suite] 配置错误：{exc}", file=sys.stderr)
         return 2
+    revocation_policy = None
+    if key_revocation_file:
+        try:
+            revocation_policy = load_key_revocation_file(key_revocation_file)
+        except KeyRevocationError as exc:
+            print(
+                f"[suite] 配置错误：--key-revocation-file 无效：{exc}",
+                file=sys.stderr,
+            )
+            return 2
 
     out_dir = Path(output_dir) if output_dir else Path(cfg["output_dir"] or DEFAULT_SUITE_OUTPUT_DIR)
     raw_run_id = run_id if run_id is not None else cfg["run_id"]
@@ -2502,7 +2519,12 @@ def run_suite(
                 file=sys.stderr,
             )
             return 2
-        signing_key = raw_key.encode("utf-8")
+        raw_signing_key_bytes = raw_key.encode("utf-8")
+        signing_key = (
+            bind_key_revocation_policy(raw_signing_key_bytes, revocation_policy)
+            if revocation_policy is not None
+            else raw_signing_key_bytes
+        )
         try:
             validate_signing_key_material(signing_key)
         except KeyMaterialError as exc:
@@ -2517,7 +2539,14 @@ def run_suite(
                 file=sys.stderr,
             )
             return 2
-        baseline_signing_key = raw_baseline_key.encode("utf-8")
+        raw_baseline_key_bytes = raw_baseline_key.encode("utf-8")
+        baseline_signing_key = (
+            bind_key_revocation_policy(
+                raw_baseline_key_bytes, revocation_policy
+            )
+            if revocation_policy is not None
+            else raw_baseline_key_bytes
+        )
     elif manifest_signing_key_env:
         baseline_signing_key = signing_key
     if effective_baseline and effective_baseline_key_pin is not None and baseline_signing_key is None:
@@ -2534,6 +2563,17 @@ def run_suite(
         print(
             "[suite] 配置错误：启用 baseline_require_signature 时必须提供 "
             "--baseline-signing-key-env 或 --manifest-signing-key-env",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        revocation_policy is not None
+        and key_revocation_policy(signing_key) is None
+        and key_revocation_policy(baseline_signing_key) is None
+    ):
+        print(
+            "[suite] 配置错误：启用 --key-revocation-file 时必须提供实际使用的 "
+            "--manifest-signing-key-env 或 --baseline-signing-key-env",
             file=sys.stderr,
         )
         return 2

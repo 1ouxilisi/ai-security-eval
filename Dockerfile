@@ -13,7 +13,7 @@ RUN python -m pip install --no-cache-dir build \
 
 FROM python:3.11-slim
 
-ARG AISEC_VERSION=0.54.0
+ARG AISEC_VERSION=0.55.0
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \

@@ -19,6 +19,13 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .key_policy import (
+    format_revoked_key_error,
+    key_revocation_policy,
+    mark_revoked_match,
+    revoked_entry_for_key,
+    unwrap_key_material,
+)
 from .keys import (
     ED25519_SIGNING_ALGORITHM,
     KeyMaterialError,
@@ -376,6 +383,7 @@ def normalize_expected_index_key_id(value: str) -> str:
 
 
 def _snapshot_signing_key_bytes(key: bytes | str) -> bytes:
+    key = unwrap_key_material(key)
     if isinstance(key, str):
         key = key.encode("utf-8")
     if not key:
@@ -465,6 +473,11 @@ def verify_lineage_snapshot(
         },
         "sources": [],
     }
+    revocation_report: dict[str, Any] | None = None
+    revocation_policy = key_revocation_policy(signing_key)
+    if revocation_policy is not None:
+        revocation_report = revocation_policy.to_report()
+        report["key_revocation"] = revocation_report
     errors: list[str] = report["errors"]
     warnings: list[str] = report["warnings"]
     if not root_path.is_dir():
@@ -599,7 +612,28 @@ def verify_lineage_snapshot(
                         )
                         if not isinstance(value, str) or not value_pattern.match(value):
                             sig_errors.append("来源链快照索引签名 value 非法")
-                        if signing_key is None:
+                        revoked = None
+                        if (
+                            signing_key is not None
+                            and isinstance(key_id, str)
+                            and _SNAPSHOT_KEY_ID_RE.match(key_id.strip().lower())
+                        ):
+                            revoked = revoked_entry_for_key(signing_key, key_id)
+                        if revocation_policy is not None:
+                            sig_report["revoked"] = False
+                        if revoked is not None:
+                            sig_report["revoked"] = True
+                            sig_report["verified"] = False
+                            sig_errors.append(
+                                format_revoked_key_error(
+                                    "来源链快照索引签名", revoked
+                                )
+                            )
+                            if revocation_report is not None:
+                                mark_revoked_match(
+                                    revocation_report, revoked.key_id
+                                )
+                        elif signing_key is None:
                             if effective_require_index_signature:
                                 if not any(
                                     "未提供签名密钥" in e for e in sig_errors
@@ -634,10 +668,11 @@ def verify_lineage_snapshot(
                                             "快照索引签名校验失败（索引可能被篡改或密钥不匹配）"
                                         )
                             else:
+                                raw_key = unwrap_key_material(signing_key)
                                 key_bytes = (
-                                    signing_key.encode("utf-8")
-                                    if isinstance(signing_key, str)
-                                    else signing_key
+                                    raw_key.encode("utf-8")
+                                    if isinstance(raw_key, str)
+                                    else raw_key
                                 )
                                 if not key_bytes:
                                     sig_report["verified"] = False
@@ -804,13 +839,24 @@ def verify_lineage_snapshot(
         entry["failed"] = int(nested.get("failed", 0) or 0)
         sig = nested.get("signature")
         if isinstance(sig, dict):
-            entry["signature"] = {
+            source_signature = {
                 "present": bool(sig.get("present")),
                 "required": bool(sig.get("required")),
                 "verified": sig.get("verified"),
                 "algorithm": sig.get("algorithm"),
                 "key_id": sig.get("key_id"),
             }
+            if "revoked" in sig:
+                source_signature["revoked"] = sig.get("revoked")
+            entry["signature"] = source_signature
+        nested_revocation = nested.get("key_revocation")
+        if (
+            revocation_report is not None
+            and isinstance(nested_revocation, dict)
+        ):
+            for matched_key_id in nested_revocation.get("matched_key_ids", []):
+                if isinstance(matched_key_id, str):
+                    mark_revoked_match(revocation_report, matched_key_id)
         for warning in nested.get("warnings", []):
             message = f"来源 {entry['id'] if entry['id'] is not None else idx}：{warning}"
             if message not in warnings:
@@ -924,6 +970,11 @@ def sign_lineage_snapshot(
             hashlib.sha256,
         ).hexdigest()
         key_id = hashlib.sha256(key_bytes).hexdigest()[:16]
+        revoked = revoked_entry_for_key(key, key_id)
+        if revoked is not None:
+            raise LineageSnapshotSigningError(
+                format_revoked_key_error("来源链快照签名密钥", revoked)
+            )
     signature_obj = {
         "schema_version": LINEAGE_ROOT_SNAPSHOT_SIGNATURE_SCHEMA,
         "algorithm": algorithm,

@@ -36,6 +36,13 @@ from .lineage import (
     verify_lineage_snapshot,
 )
 from .engine import CheckpointError, ScanEngine, build_tasks, normalize_shard, select_shard_tasks
+from .key_policy import (
+    KeyRevocationError,
+    KeyRevocationList,
+    bind_key_revocation_policy,
+    load_key_revocation_file,
+    write_key_revocation_file,
+)
 from .keys import KeyMaterialError, write_ed25519_keypair
 from .locking import RunLock, RunLockError
 from .merging import merge_reports
@@ -822,6 +829,7 @@ def cmd_suite(args: argparse.Namespace) -> int:
         baseline_signing_key_env=args.baseline_signing_key_env,
         expected_baseline_manifest_sha256=args.expected_baseline_manifest_sha256,
         expected_baseline_manifest_key_id=args.expected_baseline_manifest_key_id,
+        key_revocation_file=getattr(args, "key_revocation_file", None),
     ))
 
 
@@ -894,6 +902,21 @@ def cmd_validate_target(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
+def _load_key_revocation(
+    args: argparse.Namespace,
+) -> tuple[KeyRevocationList | None, int | None]:
+    """Load and validate --key-revocation-file before any verification work."""
+    path_text = getattr(args, "key_revocation_file", None)
+    if not path_text:
+        return None, None
+    try:
+        policy = load_key_revocation_file(path_text)
+    except KeyRevocationError as exc:
+        print(f"错误：--key-revocation-file 无效：{exc}", file=sys.stderr)
+        return None, 2
+    return policy, None
+
+
 def _load_signing_key(
     args: argparse.Namespace, *, key_label: str = "manifest 签名密钥"
 ) -> tuple[bytes | None, int | None]:
@@ -914,6 +937,15 @@ def _load_signing_key(
             file=sys.stderr,
         )
         return None, 2
+    revocation_policy = getattr(args, "_key_revocation_policy", None)
+    if revocation_policy is not None:
+        if signing_key is None:
+            print(
+                "错误：--key-revocation-file 需要同时通过 --signing-key-env 指定签名密钥环境变量",
+                file=sys.stderr,
+            )
+            return None, 2
+        signing_key = bind_key_revocation_policy(signing_key, revocation_policy)
     return signing_key, None
 
 
@@ -981,6 +1013,17 @@ def _lineage_pin_text(lineage: object) -> str:
     )
 
 
+def _revocation_text(report: object) -> str:
+    if not isinstance(report, dict):
+        return ""
+    rev = report.get("key_revocation")
+    if not isinstance(rev, dict) or rev.get("enabled") is not True:
+        return ""
+    matched = rev.get("matched_key_ids")
+    matched_count = len(matched) if isinstance(matched, list) else 0
+    return f" 吊销列表={matched_count}/{rev.get('revoked_count', 0)}"
+
+
 def _require_lineage_signing_key(
     args: argparse.Namespace, signing_key: bytes | None
 ) -> int | None:
@@ -1034,6 +1077,10 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
     lineage_options, error_code = _parse_lineage_options(args)
     if error_code is not None:
         return error_code
+    revocation_policy, error_code = _load_key_revocation(args)
+    if error_code is not None:
+        return error_code
+    args._key_revocation_policy = revocation_policy
     signing_key, error_code = _load_signing_key(args)
     if error_code is not None:
         return error_code
@@ -1092,7 +1139,8 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
                 pin_text = " 清单固定=" + ",".join(pin_parts)
         print(
             f"校验通过：run_id={report['run_id']} status={report['status']} "
-            f"产物 {report['passed']}/{report['checked']}{sig_text}{lineage_text}{pin_text} "
+            f"产物 {report['passed']}/{report['checked']}{sig_text}{lineage_text}{pin_text}"
+            f"{_revocation_text(report)} "
             f"manifest={report['manifest']}"
         )
         for warning in report.get("warnings", []):
@@ -1137,6 +1185,10 @@ def cmd_verify_lineage_snapshot(args: argparse.Namespace) -> int:
         except LineageSnapshotPinError as exc:
             print(f"错误：--expected-index-key-id 无效：{exc}", file=sys.stderr)
             return 2
+    revocation_policy, error_code = _load_key_revocation(args)
+    if error_code is not None:
+        return error_code
+    args._key_revocation_policy = revocation_policy
     signing_key, error_code = _load_signing_key(args)
     if error_code is not None:
         return error_code
@@ -1191,6 +1243,7 @@ def cmd_verify_lineage_snapshot(args: argparse.Namespace) -> int:
         print(
             f"来源链快照校验通过：来源={report['verified']}/{report['checked']} "
             f"文件={report['file_count']} 目录={report['root']}{index_sig_text}{pin_text}"
+            f"{_revocation_text(report)}"
         )
         for warning in report.get("warnings", []):
             print(f"警告：{warning}", file=sys.stderr)
@@ -1229,6 +1282,10 @@ def cmd_sign_lineage_snapshot(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    revocation_policy, error_code = _load_key_revocation(args)
+    if error_code is not None:
+        return error_code
+    args._key_revocation_policy = revocation_policy
     signing_key, error_code = _load_signing_key(
         args, key_label="来源链快照签名密钥"
     )
@@ -1276,6 +1333,10 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     if args.embed_lineage and not args.check_lineage:
         print("错误：--embed-lineage 需要同时指定 --check-lineage", file=sys.stderr)
         return 2
+    revocation_policy, error_code = _load_key_revocation(args)
+    if error_code is not None:
+        return error_code
+    args._key_revocation_policy = revocation_policy
     signing_key, error_code = _load_signing_key(args)
     if error_code is not None:
         return error_code
@@ -1402,6 +1463,10 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+    revocation_policy, error_code = _load_key_revocation(args)
+    if error_code is not None:
+        return error_code
+    args._key_revocation_policy = revocation_policy
     signing_key, error_code = _load_signing_key(args)
     if error_code is not None:
         return error_code
@@ -1481,7 +1546,7 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         print(
             f"bundle 校验通过：run_id={report['run_id']} status={report['status']} "
             f"条目={report['entry_count']} 产物={report['passed']}/{report['checked']}"
-            f"{sig_text}{lineage_text}{pin_text}{snapshot_text}{extracted_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
+            f"{sig_text}{lineage_text}{pin_text}{_revocation_text(report)}{snapshot_text}{extracted_text} bundle_sha256={report['bundle_sha256']} bundle={report['bundle']}"
         )
         return 0
     manifest_report = report.get("manifest") or {}
@@ -1546,6 +1611,42 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_key_revoke(args: argparse.Namespace) -> int:
+    try:
+        report = write_key_revocation_file(
+            args.output,
+            args.key_id,
+            reason=args.reason,
+            replace=bool(args.replace),
+        )
+    except KeyRevocationError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"吊销列表已更新：{report['revocation_file']} "
+        f"已吊销={report['revoked_count']} "
+        f"新增={len(report['added_key_ids'])} "
+        f"已存在={len(report['existing_key_ids'])} "
+        f"sha256={report['file_sha256']}"
+    )
+    return 0
+
+
+def _add_key_revocation_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--key-revocation-file",
+        default=None,
+        metavar="FILE",
+        help=(
+            "密钥吊销列表 JSON（schema aisec-key-revocation-list/1）；"
+            "本次命令的所有签名校验都会拒绝列表中的 key_id（需同时提供签名密钥环境变量）"
+        ),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="aisec-eval",
@@ -1563,6 +1664,21 @@ def build_parser() -> argparse.ArgumentParser:
     kgp.add_argument("--force", action="store_true", help="覆盖已存在的密钥文件")
     kgp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
     kgp.set_defaults(func=cmd_keygen)
+
+    krp = sub.add_parser(
+        "key-revoke",
+        help="创建或追加签名密钥吊销列表（按 key_id 拒绝已吊销的 HMAC/Ed25519 签名）",
+    )
+    krp.add_argument("--output", required=True, metavar="FILE",
+                     help="吊销列表 JSON 输出路径（已存在时默认追加；需为合法吊销列表）")
+    krp.add_argument("--key-id", action="append", required=True, metavar="KEYID",
+                     help="要吊销的 16 位十六进制 key_id（可重复）")
+    krp.add_argument("--reason", default=None, metavar="TEXT",
+                     help="本次新增条目的吊销原因（可选，<=500 字符）")
+    krp.add_argument("--replace", action="store_true",
+                     help="覆盖已有文件，仅保留本次提供的 key_id")
+    krp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
+    krp.set_defaults(func=cmd_key_revoke)
 
     cp = sub.add_parser("catalog", aliases=["list"], help="查看/筛选实验目录")
     cp.add_argument("--catalog", default=str(DEFAULT_CATALOG))
@@ -1777,6 +1893,7 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--dry-run", action="store_true", help="只打印分片与执行计划，不发请求")
     cp.add_argument("--manifest-signing-key-env", default=None, metavar="VAR",
                     help="从该环境变量读取 HMAC-SHA256 密钥或 Ed25519 私钥引用（@私钥.json / ed25519-private:...），为最终 manifest 签名（密钥不写入日志/manifest）")
+    _add_key_revocation_option(cp)
     cp.set_defaults(func=cmd_ci)
 
     sp = sub.add_parser(
@@ -1832,6 +1949,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="只预验证并打印套件执行计划，不写文件、不发请求（--resume 时显示复用/重跑计划）")
     sp.add_argument("--resume", action="store_true",
                     help="续跑已有 suite：校验原 manifest/config 指纹/计划后复用 passed 目标，清理并重跑其余目标")
+    _add_key_revocation_option(sp)
     sp.set_defaults(func=cmd_suite)
 
     vp = sub.add_parser("validate-target", help="校验通用 HTTP 目标配置（可选 --live 发探测请求）")
@@ -1872,6 +1990,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"配合 --check-lineage：来源链最大深度（默认 {DEFAULT_LINEAGE_MAX_DEPTH}，范围 1..{LINEAGE_MAX_DEPTH_LIMIT}）")
     mp.add_argument("--expected-lineage-pin", action="append", default=None, metavar="PIN",
                     help="配合 --check-lineage：外部固定一个来源清单祖先（格式 SHA256 或 SHA256:KEYID，可重复；必须覆盖全部祖先且每个固定值都被使用，key_id 固定需提供 --signing-key-env）")
+    _add_key_revocation_option(mp)
     mp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
     mp.set_defaults(func=cmd_verify_manifest)
 
@@ -1890,6 +2009,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="外部固定的 lineage-snapshot.json 原始字节 SHA-256（64 位十六进制，可带 sha256: 前缀），不一致则校验失败")
     vlsp.add_argument("--expected-index-key-id", default=None, metavar="KEYID",
                       help="外部固定的索引签名 key_id（16 位十六进制），隐含要求有效且已验证的索引签名（需同时指定 --signing-key-env）")
+    _add_key_revocation_option(vlsp)
     vlsp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
     vlsp.set_defaults(func=cmd_verify_lineage_snapshot)
 
@@ -1900,6 +2020,7 @@ def build_parser() -> argparse.ArgumentParser:
     slsp.add_argument("directory", help="包含 lineage-snapshot.json 的来源链快照目录")
     slsp.add_argument("--signing-key-env", default=None, metavar="VAR",
                       help="从该环境变量读取 HMAC 密钥或 Ed25519 私钥引用（@私钥.json / ed25519-private:...）并写入 snapshot index 分离签名（必需）")
+    _add_key_revocation_option(slsp)
     slsp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
     slsp.set_defaults(func=cmd_sign_lineage_snapshot)
 
@@ -1930,6 +2051,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="配合 --check-lineage：外部固定一个来源清单祖先（格式 SHA256 或 SHA256:KEYID，可重复；必须覆盖全部祖先且每个固定值都被使用，key_id 固定需提供 --signing-key-env）")
     bp.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES,
                     help=f"解压后内容大小上限字节数（默认 {DEFAULT_MAX_BUNDLE_BYTES}）")
+    _add_key_revocation_option(bp)
     bp.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
     bp.set_defaults(func=cmd_bundle)
 
@@ -1966,6 +2088,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="配合 --check-lineage：验证通过后把内嵌来源链快照导出到新目录 DIR（需同时使用内嵌快照且不能指定 --lineage-root；该目录可直接作为 --lineage-root 快照根复用）")
     vbp.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES,
                      help=f"解压后内容大小上限字节数（默认 {DEFAULT_MAX_BUNDLE_BYTES}）")
+    _add_key_revocation_option(vbp)
     vbp.add_argument("--json", action="store_true", help="输出结构化 JSON 校验报告")
     vbp.set_defaults(func=cmd_verify_bundle)
     return p

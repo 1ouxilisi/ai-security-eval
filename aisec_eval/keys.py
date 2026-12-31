@@ -21,6 +21,12 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .key_policy import (
+    format_revoked_key_error,
+    revoked_entry_for_key,
+    unwrap_key_material,
+)
+
 ED25519_KEY_SCHEMA = "aisec-ed25519-key/1"
 ED25519_SIGNING_ALGORITHM = "ed25519"
 ED25519_PRIVATE_PREFIX = "ed25519-private:"
@@ -226,7 +232,8 @@ class Ed25519KeySpec:
 
 def key_material_algorithm(key: bytes | str) -> str:
     """Return ``ed25519`` for key specs/paths, otherwise ``hmac-sha256``."""
-    raw = key if isinstance(key, bytes) else str(key).encode("utf-8")
+    raw_key = unwrap_key_material(key)
+    raw = raw_key if isinstance(raw_key, bytes) else str(raw_key).encode("utf-8")
     if raw.startswith(
         (
             ED25519_PRIVATE_PREFIX.encode("ascii"),
@@ -344,6 +351,7 @@ def _load_key_spec_token(token: str) -> Ed25519KeySpec:
 
 
 def _split_key_specs(key: bytes | str) -> list[str]:
+    key = unwrap_key_material(key)
     if isinstance(key, bytes):
         try:
             text = key.decode("utf-8")
@@ -369,6 +377,9 @@ def parse_ed25519_signing_key(key: bytes | str) -> Ed25519KeySpec:
     spec = _load_key_spec_token(tokens[0])
     if spec.kind != "private" or spec.seed is None:
         raise KeyMaterialError("Ed25519 签名需要私钥（公钥只能用于验签）")
+    revoked = revoked_entry_for_key(key, spec.key_id)
+    if revoked is not None:
+        raise KeyMaterialError(format_revoked_key_error("Ed25519 签名密钥", revoked))
     return spec
 
 
@@ -398,11 +409,15 @@ def verify_ed25519_bytes(
         return False, "Ed25519 签名 key_id 必须是 16 位十六进制字符串"
     if not isinstance(signature_hex, str) or not _SIGNATURE_RE.match(signature_hex.lower()):
         return False, "Ed25519 签名字段格式无效（需要 128 位十六进制）"
+    normalized_key_id = key_id.lower()
+    revoked = revoked_entry_for_key(key, normalized_key_id)
+    if revoked is not None:
+        return False, format_revoked_key_error("Ed25519 签名", revoked)
+    key = unwrap_key_material(key)
     try:
         specs = parse_ed25519_verification_keys(key)
     except KeyMaterialError as exc:
         return False, f"Ed25519 验证密钥无效：{exc}"
-    normalized_key_id = key_id.lower()
     candidates = [spec for spec in specs if spec.key_id == normalized_key_id]
     if not candidates:
         provided = ", ".join(sorted({spec.key_id for spec in specs}))
@@ -474,7 +489,15 @@ def validate_signing_key_material(key: bytes | str) -> None:
     must resolve to exactly one valid private key (public keys and malformed
     files raise :class:`KeyMaterialError`).
     """
+    raw_key = unwrap_key_material(key)
     if key_material_algorithm(key) != ED25519_SIGNING_ALGORITHM:
+        raw_bytes = (
+            raw_key if isinstance(raw_key, bytes) else str(raw_key).encode("utf-8")
+        )
+        key_id = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        revoked = revoked_entry_for_key(key, key_id)
+        if revoked is not None:
+            raise KeyMaterialError(format_revoked_key_error("签名密钥", revoked))
         return
     parse_ed25519_signing_key(key)
 

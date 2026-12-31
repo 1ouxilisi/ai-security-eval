@@ -29,6 +29,13 @@ from .keys import (
     sign_ed25519_bytes,
     verify_ed25519_bytes,
 )
+from .key_policy import (
+    format_revoked_key_error,
+    key_revocation_policy,
+    mark_revoked_match,
+    revoked_entry_for_key,
+    unwrap_key_material,
+)
 from .lineage import (
     DEFAULT_LINEAGE_MAX_DEPTH,
     LineagePinError,
@@ -94,6 +101,7 @@ def sign_manifest(manifest: dict[str, Any], key: bytes | str) -> dict[str, str]:
     starting with ``@`` (JSON key file), ``ed25519-private:`` or
     ``ed25519-public:`` selects Ed25519; signing requires a private key.
     """
+    original_key = key
     if key_material_algorithm(key) == ED25519_SIGNING_ALGORITHM:
         try:
             key_id, value = sign_ed25519_bytes(key, manifest_canonical_bytes(manifest))
@@ -104,12 +112,18 @@ def sign_manifest(manifest: dict[str, Any], key: bytes | str) -> dict[str, str]:
             "key_id": key_id,
             "value": value,
         }
-    if isinstance(key, str):
-        key = key.encode("utf-8")
-    if not key:
+    raw_key = unwrap_key_material(key)
+    if isinstance(raw_key, str):
+        raw_key = raw_key.encode("utf-8")
+    if not raw_key:
         raise ManifestSigningError("签名密钥不能为空")
-    value = hmac.new(key, manifest_canonical_bytes(manifest), hashlib.sha256).hexdigest()
-    key_id = hashlib.sha256(key).hexdigest()[:16]
+    value = hmac.new(raw_key, manifest_canonical_bytes(manifest), hashlib.sha256).hexdigest()
+    key_id = hashlib.sha256(raw_key).hexdigest()[:16]
+    revoked = revoked_entry_for_key(original_key, key_id)
+    if revoked is not None:
+        raise ManifestSigningError(
+            format_revoked_key_error("manifest 签名密钥", revoked)
+        )
     return {"algorithm": SIGNING_ALGORITHM, "key_id": key_id, "value": value}
 
 
@@ -136,11 +150,15 @@ def verify_manifest_signature(
     value = sig.get("value")
     if not isinstance(value, str) or not _SHA256_RE.match(value):
         return False, "manifest 签名字段格式无效"
-    if isinstance(key, str):
-        key = key.encode("utf-8")
-    if not key:
+    revoked = revoked_entry_for_key(key, sig.get("key_id"))
+    if revoked is not None:
+        return False, format_revoked_key_error("manifest 签名", revoked)
+    raw_key = unwrap_key_material(key)
+    if isinstance(raw_key, str):
+        raw_key = raw_key.encode("utf-8")
+    if not raw_key:
         return False, "签名密钥不能为空"
-    expected = hmac.new(key, manifest_canonical_bytes(manifest), hashlib.sha256).hexdigest()
+    expected = hmac.new(raw_key, manifest_canonical_bytes(manifest), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(value, expected):
         return False, "manifest 签名校验失败（manifest 可能被篡改或密钥不匹配）"
     return True, None
@@ -764,6 +782,11 @@ def verify_manifest(
             "key_id": None,
         },
     }
+    revocation_report: dict[str, Any] | None = None
+    revocation_policy = key_revocation_policy(signing_key)
+    if revocation_policy is not None:
+        revocation_report = revocation_policy.to_report()
+        report["key_revocation"] = revocation_report
     manifest_errors: list[str] = report["manifest_errors"]
     artifact_errors: list[dict[str, Any]] = report["artifact_errors"]
 
@@ -892,7 +915,24 @@ def verify_manifest(
             manifest_errors.append("manifest 签名字段必须是对象")
             sig_report["verified"] = False
         else:
-            if signing_key is None:
+            if revocation_policy is not None:
+                sig_report["revoked"] = False
+            sig_key_text = sig_report.get("key_id")
+            revoked = None
+            if (
+                isinstance(sig_key_text, str)
+                and _MANIFEST_KEY_ID_RE.match(sig_key_text.strip().lower())
+            ):
+                revoked = revoked_entry_for_key(signing_key, sig_key_text)
+            if revoked is not None:
+                sig_report["revoked"] = True
+                sig_report["verified"] = False
+                manifest_errors.append(
+                    format_revoked_key_error("manifest 签名", revoked)
+                )
+                if revocation_report is not None:
+                    mark_revoked_match(revocation_report, revoked.key_id)
+            elif signing_key is None:
                 if effective_require_signature:
                     manifest_errors.append("manifest 含签名，但未提供签名密钥，无法完成强制签名校验")
                 else:

@@ -2,6 +2,31 @@
 
 本项目从 0.32.0 起维护 Git 版本库、标签与发布说明；早期版本记录以 README 与 `docs/live-scan-2026-12-27.md` 为准。
 
+## 0.55.0 — 2026-12-31
+
+### 签名密钥吊销列表（把「不提供吊销列表」升级）
+
+- 新增 `aisec_eval/key_policy.py`（371 行 / 13,984 bytes）：严格 JSON 吊销列表 schema `aisec-key-revocation-list/1`（顶层字段仅 `schema_version`、`revoked_keys`；条目字段仅 `key_id` 与可选 `reason`）；`key_id` 必须为 16 位十六进制并归一化小写；拒绝重复 key_id、重复 JSON 字段、未知字段、空/超长 reason、超过 1 MiB 或 10,000 条；保存 `source` 与 `file_sha256`；`write_key_revocation_file` 通过同目录临时文件 + fsync + `os.replace` 原子创建/追加/替换，已存在 key_id 幂等报告；`PolicyBoundKey` 包装器把吊销策略绑定到签名密钥，低侵入穿透现有递归来源链、bundle、快照、CI 与 suite 验签调用；提供 `unwrap_key_material`、`key_revocation_policy`、`revoked_entry_for_key`、`format_revoked_key_error`、`mark_revoked_match` 等辅助。
+- 密钥与验签链路：
+  - `keys.py`：所有密钥解析/算法判断 unwrap 策略包装；`parse_ed25519_signing_key` / `validate_signing_key_material` 对已吊销签名密钥抛 `KeyMaterialError`；`verify_ed25519_bytes` 对已吊销 `key_id` 返回失败。
+  - `verification.py`：`sign_manifest` 拒绝已吊销 HMAC/Ed25519 签名密钥；`verify_manifest` 识别 `signature.key_id` 已被吊销时 fail-closed：`signature.revoked=true`、`signature.verified=false`、`manifest_errors` 含「manifest 签名已被吊销（key_id=...，原因：...）」，顶层 `key_revocation={enabled,source,file_sha256,revoked_count,revoked_keys,matched_key_ids}`；嵌套来源 manifest 自动继承包装策略。
+  - `lineage.py`：`verify_lineage_snapshot` 初始化 `key_revocation`，索引签名与来源 manifest 签名均拒绝已吊销 `key_id`（索引错误入 `index_signature.errors`，来源错误入 `sources[i].errors` / `manifest_errors`，`matched_key_ids` 聚合索引与来源匹配）；`sign_lineage_snapshot` 拒绝已吊销签名密钥；`_snapshot_signing_key_bytes` unwrap。
+  - `bundling.py`：将 `manifest_report.key_revocation` 复制到 `_failed_creation_report`、`create_bundle` 结果和 `verify_bundle` 顶层报告。
+  - `cli.py`：新增 `key-revoke --output FILE --key-id KEYID... [--reason TEXT] [--replace] [--json]`；`verify-manifest`、`verify-lineage-snapshot`、`sign-lineage-snapshot`、`bundle`、`verify-bundle`、`ci`、`suite` 新增 `--key-revocation-file FILE`；`_load_key_revocation` 对格式错误退出 2；`_load_signing_key` 绑定吊销策略，指定吊销文件但未提供 `--signing-key-env` 退出 2；`_revocation_text` 在 verify-manifest / verify-lineage-snapshot / verify-bundle 文本成功输出追加 `吊销列表=matched/revoked`；`cmd_suite` 透传 `key_revocation_file`。
+  - `ci_config.py`：新增配置键 `key_revocation_file`（`STRING_KEYS`、`PATH_INPUT_KEYS=file`、option map 到 `--key-revocation-file`）。
+  - `pipeline.py`：`run_ci` 开头加载吊销列表（无效退出 2「--key-revocation-file 无效」）；包装 manifest/retest/baseline 实际加载密钥（已吊销签名密钥在 `validate_signing_key_material` 阶段退出 2「manifest 签名密钥无效：签名密钥已被吊销（key_id=...，原因：...）」）；启用策略但三个密钥均未实际加载退出 2「必须提供实际使用的签名密钥环境变量」。
+  - `suite.py`：`run_suite(..., key_revocation_file=None)` 加载并校验策略（无效退出 2）；包装 manifest/baseline 密钥；已吊销签名密钥退出 2；无实际绑定密钥退出 2「必须提供实际使用的 --manifest-signing-key-env 或 --baseline-signing-key-env」。
+- 语义：命中已吊销 `key_id` 时即使密码学验签通过也 fail-closed（退出 1），已吊销签名密钥不能继续签名（退出 2）；启用时报告带 `key_revocation` 块（`signature.revoked` 仅在启用策略时出现），未启用时报告不出现 `key_revocation`，输出/退出码/行为与 0.54.0 一致。清单与吊销列表分发、更新时机和可信来源由调用方负责；不提供在线 OCSP/CRL、不可变审计日志、HSM 或自动轮换。
+- 版本与测试：`aisec_eval/__init__.py`、`pyproject.toml`、`Dockerfile`（`ARG AISEC_VERSION=0.55.0`）、`aisec_eval/http.py`（User-Agent）更新到 `0.55.0`；旧版本断言测试同步到 `0.55.0`；新增 `tests/test_release_055.py`（716 行 / 27,474 bytes，5 项测试）覆盖吊销列表 schema 与 `key-revoke` CLI、HMAC+Ed25519 manifest 吊销、Ed25519 混合密钥来源链 bundle/快照索引与来源签名分别吊销、CI/suite/config 禁用与配置映射、版本断言。全量 `pytest tests` → **488 passed / 481.558s (0:08:01)**（JUnit `tests=488 failures=0 errors=0 skipped=0`，`C:/temp/pytest-055-final.xml`；日志 `C:/temp/pytest-055-final.log`）。
+- 文档：`README.md` 969 行 / 357,620 bytes；`docs/reproduction.md` 646 行 / 62,869 bytes；`.github/workflows/ai-security-ci.yml` 5,138 行 / 326,397 bytes（版本断言、help 检查与 wheel/container/demo 三处密钥吊销门禁；YAML/AST 检查 102 个 `python - <<'PY'` 块通过，`bash -n` 11 个脚本通过，日志 `C:/temp/workflow-055-check.log`）。
+- 构建产物与实测：
+  - wheel `dist/ai_security_eval-0.55.0-py3-none-any.whl`：388,325 bytes，SHA-256 `02b85514753689a4bdad907dea6e6a892e7ae94e41f045c7d5cf8eb969ea1cef`，51 个条目、无 tests/、无 `__pycache__`，含 `key_policy.py`，METADATA `Version: 0.55.0` 且 README 正文为 0.55.0。
+  - sdist 实测哈希与条目见 `docs/live-scan-2026-12-27.md` 6.59（0.55.0 发布顺序先构建 sdist，6.59 节在 sdist 后追加）。
+  - clean venv wheel E2E（`e2e_wheel_055.py`，3,164 行 / 165,953 bytes，19 个既有步骤 + `key_revocation_list` 新步骤）：全部通过，`C:/temp/aisec-wheel-e2e-055-summary.json` 363 行 / 12,755 bytes，日志 `C:/temp/aisec-wheel-e2e-055.log` 15,299 行 / 650,960 bytes；新步骤验证 8 个命令 help 标志、`key-revoke` 创建/幂等追加、已吊销 Ed25519 manifest 退出 1（`signature.revoked=true`、`verified=false`、`key_revocation.matched_key_ids` 匹配、错误含吊销原因）、不传吊销列表退出 0 且无 `key_revocation`、缺签名密钥 env 退出 2、坏列表退出 2、被吊销签名密钥 `ci` 退出 2 且零请求、`verify-bundle` 吊销退出 1、密钥引用不泄漏。
+  - Docker 镜像 `ai-security-eval:0.55.0`：ID `sha256:e7516f8e8b394bd1bdd2d30ef90f1c121f26a54f9d2b46e9d209bcd753780882`，大小 47,865,215 bytes，创建于 `2026-12-31T13:34:11.836913265+08:00`，`aisec-eval --version` 输出 `aisec-eval 0.55.0`。
+  - 容器 smoke（工作流抽出的 `container-smoke.sh`，2,125 行 / 117,264 bytes；staging `/demo` 含 `examples/` 与 waiver）：退出 0，132 行 / 8,073 bytes 日志 `C:/temp/aisec-container-smoke-055.log`，末尾输出 `container key revocation gate OK`，0.54 祖先固定及 0.53 Ed25519 门禁均保持通过。
+  - WSL Ubuntu / Python 3.12.3 demo-e2e（`run-demo-e2e.sh` 2,334 行 / 122,873 bytes，venv `/tmp/aisec-venv-055`，工作目录 `/tmp/aisec-demo-e2e-055`）：退出 0，205 行 / 15,295 bytes 日志 `C:/temp/aisec-demo-e2e-055-linux.log`，含 `key revocation gate (demo) OK` 与 `atomic artifact cleanup OK`。
+
 ## 0.54.0 — 2026-12-31
 
 ### 来源链祖先递归外部固定（--expected-lineage-pin，可重复）

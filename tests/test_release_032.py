@@ -285,7 +285,7 @@ def test_benchmark_cli_runs_full_reference_matrix(tmp_path):
     data = json.loads((out / "benchmark-ci.json").read_text(encoding="utf-8"))
     assert data["schema_version"] == BENCHMARK_SCHEMA
     assert data["benchmark"] == BENCHMARK_ID
-    assert data["tool_version"] == "0.54.0"
+    assert data["tool_version"] == "0.55.0"
     metrics = data["metrics"]
     assert metrics["total"] == 11 and metrics["exact_matches"] == 11 and metrics["mismatches"] == 0
     assert metrics["vulnerable_expected"] == 4 and metrics["vulnerable_detected"] == 4

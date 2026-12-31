@@ -37,7 +37,7 @@ STRING_KEYS = {
     "waivers", "fail_on_new", "fail_on", "cases_dir",
     "retest_from", "retest_from_manifest", "retest_signing_key_env",
     "retest_manifest_sha256", "retest_manifest_key_id",
-    "retest_verdicts", "lineage_root",
+    "retest_verdicts", "lineage_root", "key_revocation_file",
 }
 BOOL_KEYS = {
     "redact_evidence", "resume", "allow_partial", "require_coverage",
@@ -65,6 +65,7 @@ PATH_INPUT_KEYS = {
     "retest_from": "file",
     "retest_from_manifest": "file",
     "lineage_root": "dir",
+    "key_revocation_file": "file",
 }
 
 
@@ -447,6 +448,7 @@ def ci_config_to_argv(config: dict[str, Any]) -> list[str]:
         "cases_dir": "--cases-dir",
         "lineage_root": "--lineage-root",
         "lineage_max_depth": "--lineage-max-depth",
+        "key_revocation_file": "--key-revocation-file",
     }
     for key, flag in option_map.items():
         if key in values:

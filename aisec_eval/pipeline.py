@@ -21,6 +21,12 @@ from .ci_baseline import (
 from .cli import CI_NUMERIC_CHECKS, _numeric_arg_errors, _parse_csv, main as cli_main
 from .diffing import diff_reports, record_key, validate_baseline_identity
 from .engine import build_tasks
+from .key_policy import (
+    KeyRevocationError,
+    bind_key_revocation_policy,
+    key_revocation_policy,
+    load_key_revocation_file,
+)
 from .keys import KeyMaterialError, validate_signing_key_material
 from .lineage import (
     DEFAULT_LINEAGE_MAX_DEPTH,
@@ -223,6 +229,17 @@ def _summary_dict(report: ScanReport) -> dict[str, Any]:
 def run_ci(args: Any) -> int:
     """Run the end-to-end production CI pipeline and return an exit code."""
     numeric_errors = _numeric_arg_errors(args, CI_NUMERIC_CHECKS)
+    revocation_file_arg = getattr(args, "key_revocation_file", None)
+    revocation_policy = None
+    if revocation_file_arg:
+        try:
+            revocation_policy = load_key_revocation_file(revocation_file_arg)
+        except KeyRevocationError as exc:
+            print(
+                f"[ci] 配置错误：--key-revocation-file 无效：{exc}",
+                file=sys.stderr,
+            )
+            return 2
     if args.repeat < 1 or args.repeat > MAX_REPEAT:
         numeric_errors.append(f"--repeat 必须在 1..{MAX_REPEAT} 之间：{args.repeat}")
     retest_from = getattr(args, "retest_from", None)
@@ -496,13 +513,19 @@ def run_ci(args: Any) -> int:
                 file=sys.stderr,
             )
             return 2
-        signing_key = raw_signing_key.encode("utf-8")
+        raw_signing_key_bytes = raw_signing_key.encode("utf-8")
+        signing_key = (
+            bind_key_revocation_policy(raw_signing_key_bytes, revocation_policy)
+            if revocation_policy is not None
+            else raw_signing_key_bytes
+        )
         try:
             validate_signing_key_material(signing_key)
         except KeyMaterialError as exc:
             print(f"[ci] 配置错误：manifest 签名密钥无效：{exc}", file=sys.stderr)
             return 2
 
+    retest_signing_key: bytes | None = None
     retest_info: dict[str, Any] | None = None
     retest_manifest_info: dict[str, Any] | None = None
     retest_manifest_raw: bytes | None = None
@@ -510,7 +533,7 @@ def run_ci(args: Any) -> int:
     if retest_from or retest_from_manifest:
         try:
             if retest_from_manifest:
-                retest_signing_key: bytes | None = None
+                retest_signing_key = None
                 if retest_key_env:
                     raw_retest_key = os.environ.get(retest_key_env)
                     if not raw_retest_key:
@@ -519,7 +542,14 @@ def run_ci(args: Any) -> int:
                             file=sys.stderr,
                         )
                         return 2
-                    retest_signing_key = raw_retest_key.encode("utf-8")
+                    raw_retest_key_bytes = raw_retest_key.encode("utf-8")
+                    retest_signing_key = (
+                        bind_key_revocation_policy(
+                            raw_retest_key_bytes, revocation_policy
+                        )
+                        if revocation_policy is not None
+                        else raw_retest_key_bytes
+                    )
                 elif signing_key is not None:
                     retest_signing_key = signing_key
                 if retest_require_signature and retest_signing_key is None:
@@ -598,7 +628,14 @@ def run_ci(args: Any) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            baseline_signing_key = raw_baseline_key.encode("utf-8")
+            raw_baseline_key_bytes = raw_baseline_key.encode("utf-8")
+            baseline_signing_key = (
+                bind_key_revocation_policy(
+                    raw_baseline_key_bytes, revocation_policy
+                )
+                if revocation_policy is not None
+                else raw_baseline_key_bytes
+            )
         elif signing_key is not None:
             baseline_signing_key = signing_key
         if baseline_require_signature and baseline_signing_key is None:
@@ -608,6 +645,18 @@ def run_ci(args: Any) -> int:
                 file=sys.stderr,
             )
             return 2
+
+    if (
+        revocation_policy is not None
+        and key_revocation_policy(signing_key) is None
+        and key_revocation_policy(baseline_signing_key) is None
+        and key_revocation_policy(retest_signing_key) is None
+    ):
+        print(
+            "[ci] 配置错误：启用 --key-revocation-file 时必须提供实际使用的签名密钥环境变量",
+            file=sys.stderr,
+        )
+        return 2
 
     if baseline_arg:
         try:

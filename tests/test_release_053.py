@@ -564,4 +564,4 @@ def test_ed25519_signing_key_prevalidated_before_requests(
 
 
 def test_version_053():
-    assert __version__ == "0.54.0"
+    assert __version__ == "0.55.0"
